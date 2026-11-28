@@ -48,19 +48,107 @@ _SENSITIVE_SUFFIXES = (
 )
 
 
-def sanitize_user_id(user_id: str) -> str:
-    """Convert a WeChat user ID to a filesystem-safe directory name.
+_WORKSPACE_MARKER = ".workspace"
 
-    Uses a short hash suffix for uniqueness while keeping a readable prefix.
+
+def _write_workspace_marker(base: str, name: str) -> None:
+    marker = os.path.join(base, _WORKSPACE_MARKER)
+    fd = os.open(
+        marker,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(name + "\n")
+    os.chmod(marker, 0o600)
+
+
+def _workspace_name_valid(name: str) -> bool:
+    """A marker may only name a direct child of session_base_dir."""
+    if not name or "\x00" in name:
+        return False
+    if os.path.isabs(name) or name != os.path.basename(name):
+        return False
+    return name not in (".", "..")
+
+
+def resolve_workspace_dir(base: str) -> str:
+    """Resolve THE single workspace under *base*, moving nothing.
+
+    Resolution order (zero-migration by design: pig/grok/codex bucket their
+    conversation history by the absolute cwd, so renaming the directory would
+    silently drop --continue/resume history):
+      1. marker file ``.workspace`` + existing dir  → use it
+      2. exactly one legacy user dir                → adopt it + write marker
+      3. several legacy dirs                        → newest mtime, warn (the
+         rest stay for the existing TTL cleaner)
+      4. none                                       → create ``main`` + marker
+
+    Raises ValueError on a malformed/escaping marker so a tampered marker can
+    never redirect HOME/cwd outside session_base_dir.
     """
-    h = hashlib.sha256(user_id.encode()).hexdigest()[:12]
-    safe = re.sub(r"[^a-zA-Z0-9_]", "_", user_id)[:48]
-    return f"{safe}_{h}"
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    os.chmod(base, 0o700)
+    marker = os.path.join(base, _WORKSPACE_MARKER)
+
+    if os.path.lexists(marker):
+        try:
+            mst = os.lstat(marker)
+        except OSError:
+            raise ValueError("cannot stat workspace marker")
+        if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
+            raise ValueError("workspace marker is not a regular file")
+        with open(marker, "r", encoding="utf-8") as f:
+            name = f.read(4097).strip()
+        if not _workspace_name_valid(name):
+            raise ValueError("invalid workspace marker content")
+        path = os.path.join(base, name)
+        try:
+            dst = os.lstat(path)
+        except OSError:
+            raise ValueError("workspace marker target is missing")
+        if not stat.S_ISDIR(dst.st_mode):
+            raise ValueError("workspace marker target is not a directory")
+        os.chmod(path, 0o700)
+        return path
+
+    candidates: list = []
+    for entry in os.listdir(base):
+        if entry.startswith("."):
+            continue
+        cand = os.path.join(base, entry)
+        try:
+            cst = os.lstat(cand)
+        except OSError:
+            continue
+        if stat.S_ISDIR(cst.st_mode):
+            candidates.append((cst.st_mtime, entry))
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        name = candidates[0][1]
+        if len(candidates) > 1:
+            logger.warning(
+                "Multiple historical session directories under %s; using %s "
+                "and leaving the rest (%s) to TTL cleanup",
+                base, name, ", ".join(n for _m, n in candidates[1:]),
+            )
+    else:
+        name = "main"
+    path = os.path.join(base, name)
+    if os.path.lexists(path):
+        pst = os.lstat(path)
+        if not stat.S_ISDIR(pst.st_mode):
+            raise ValueError("workspace target is not a directory")
+    else:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    _write_workspace_marker(base, name)
+    return path
 
 
-def get_session_dir(user_id: str) -> str:
-    """Get the per-user session directory path."""
-    return os.path.join(config.session_base_dir, sanitize_user_id(user_id))
+def get_session_dir() -> str:
+    """Get the single (process-wide) session workspace path."""
+    return resolve_workspace_dir(config.session_base_dir)
 
 
 def get_dsh_state_dir() -> str:
@@ -72,15 +160,26 @@ def get_dsh_state_dir() -> str:
     return os.path.join(parent, "dsh_state")
 
 
-def ensure_session_dir(user_id: str) -> str:
-    """Create per-user session dir with mode 0700 and return its path."""
-    path = get_session_dir(user_id)
+def ensure_session_dir() -> str:
+    """Ensure the single session workspace exists with mode 0700."""
+    return get_session_dir()
+
+
+def _workspace_child_names(base: str) -> list:
+    """Non-hidden direct child names of *base* (marker files start with '.')."""
     try:
-        os.makedirs(path, exist_ok=True)
-        os.chmod(path, 0o700)
-    except OSError as e:
-        logger.warning("Failed to ensure session dir %s: %s", path, e)
-    return path
+        return [n for n in os.listdir(base) if not n.startswith(".")]
+    except OSError:
+        return []
+
+
+def get_dsh_private_dir() -> str:
+    """Resolve THE bridge-private dsh directory (outside session_base_dir).
+
+    Same resolution rule as the session workspace, applied to dsh_state_dir and
+    kept as an independent marker so neither base can drift the other.
+    """
+    return resolve_workspace_dir(get_dsh_state_dir())
 
 
 def path_is_under(path: str, root: str) -> bool:
@@ -327,14 +426,10 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
             os.path.join(sess_real, "GEMINI.md"),
             os.path.join(sess_real, "AGENTS.md"),
         ]
-        # Real dsh per-user session id lives under dsh_state_dir
-        # (<dsh_state>/<sanitize_user_id(uid)>/dsh_session_id), not under
-        # session_dir — sess_real's basename IS sanitize_user_id(uid) since
-        # session_dir = session_base_dir/<sanitize_user_id(uid)>.
+        # Real dsh persistent session id lives under the bridge-private dsh
+        # state root (outside child cwd, see get_dsh_private_dir).
         secret_files.append(
-            os.path.join(
-                get_dsh_state_dir(), os.path.basename(sess_real), "dsh_session_id"
-            )
+            os.path.join(get_dsh_private_dir(), "dsh_session_id")
         )
     # Machine-wide host credentials — independent of session dir: the dsh
     # child reads the host DSH_HOME, and grok/codex children read the host
@@ -763,7 +858,7 @@ def _sanitize_prompt_at_paths(
     return _AT_TOKEN_RE.sub(_replace, prompt)
 
 
-def validate_add_dir(path: str, user_id: str) -> tuple[bool, str]:
+def validate_add_dir(path: str) -> tuple[bool, str]:
     """Validate /add-dir path: must exist as dir and sit under allowed roots.
 
     Session dir is always allowed; extra roots from config.add_dir_roots.
@@ -775,7 +870,7 @@ def validate_add_dir(path: str, user_id: str) -> tuple[bool, str]:
     expanded = os.path.expanduser(raw)
     if not os.path.isabs(expanded):
         # Relative paths resolve against session dir
-        expanded = os.path.join(get_session_dir(user_id), expanded)
+        expanded = os.path.join(get_session_dir(), expanded)
     try:
         resolved = os.path.realpath(expanded)
     except OSError as e:
@@ -783,7 +878,7 @@ def validate_add_dir(path: str, user_id: str) -> tuple[bool, str]:
     if not os.path.isdir(resolved):
         return False, "路径不存在或不是目录"
 
-    allowed_roots = [get_session_dir(user_id)]
+    allowed_roots = [get_session_dir()]
     for r in getattr(config, "add_dir_roots", []) or []:
         if r:
             allowed_roots.append(os.path.expanduser(r))
@@ -1397,59 +1492,6 @@ def format_upstream_retry_notice(retry_n: int, retry_max: int) -> str:
     )
 
 
-def format_upstream_cooldown_notice(seconds: int) -> str:
-    """B: global cooldown notice (sent before waiting out the cooldown)."""
-    secs = max(1, int(seconds))
-    return format_notice(
-        "上游冷却中",
-        f"约 {secs} 秒后自动继续。",
-    )
-
-
-class UpstreamGuard:
-    """Process-wide upstream throttle / jitter state (agy + grok + codex).
-
-    - global_cooldown_until: after any throttle, cool the whole process
-    - user_gap_until: after a user's throttle, silent min interval for that user
-    """
-
-    def __init__(self) -> None:
-        self.global_cooldown_until: float = 0.0
-        self.user_gap_until: dict = {}
-
-    def mark_throttle(self, user_id: str) -> None:
-        """Record a throttle signal: extend global cooldown + per-user gap."""
-        now = time.time()
-        cooldown = max(0, int(getattr(config, "upstream_cooldown", 20) or 0))
-        user_gap = max(0, int(getattr(config, "upstream_user_gap", 10) or 0))
-        if cooldown:
-            self.global_cooldown_until = max(
-                self.global_cooldown_until, now + cooldown
-            )
-        if user_id and user_gap:
-            prev = self.user_gap_until.get(user_id, 0.0)
-            self.user_gap_until[user_id] = max(prev, now + user_gap)
-
-    def clear_user_gap(self, user_id: str) -> None:
-        """Drop per-user gap after a successful (non-throttle) reply."""
-        if user_id:
-            self.user_gap_until.pop(user_id, None)
-
-    def global_remaining(self) -> float:
-        """Seconds left on the global cooldown (0 if idle)."""
-        return max(0.0, self.global_cooldown_until - time.time())
-
-    def user_gap_remaining(self, user_id: str) -> float:
-        """Seconds left on this user's silent gap (0 if idle)."""
-        if not user_id:
-            return 0.0
-        return max(0.0, self.user_gap_until.get(user_id, 0.0) - time.time())
-
-
-# Shared process-wide guard instance used by main._run_llm_with_guard
-upstream_guard = UpstreamGuard()
-
-
 # ---------------------------------------------------------------------------
 # Per-user preference persistence (per-backend model/effort/mode memory)
 # ---------------------------------------------------------------------------
@@ -1599,14 +1641,14 @@ def switch_backend_prefs(prefs: dict, new_backend: str) -> tuple[str, str]:
     return old, new_backend
 
 
-def update_active_prefs(user_id: str, **fields) -> dict:
+def update_active_prefs(**fields) -> dict:
     """Load prefs, update top-level fields, mirror into current backend memory, save.
 
     Use for /model, /fast, /planning and any backend-scoped preference change.
     Unknown keys are still written to the top level (e.g. add_dirs) but only
     model/effort/mode are mirrored into by_backend.
     """
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     for k, v in fields.items():
         if v is None:
             prefs[k] = "" if k in BACKEND_SCOPED_KEYS else v
@@ -1614,7 +1656,7 @@ def update_active_prefs(user_id: str, **fields) -> dict:
             prefs[k] = v
     if any(k in BACKEND_SCOPED_KEYS for k in fields):
         sync_active_to_memory(prefs)
-    save_prefs(user_id, prefs)
+    save_prefs(prefs)
     return prefs
 
 
@@ -1626,13 +1668,13 @@ def format_model_label(model: str) -> str:
     return model
 
 
-def load_prefs(user_id: str) -> dict:
-    """Load per-user preferences from prefs.json (normalized + migrated).
+def load_prefs() -> dict:
+    """Load the single-workspace preferences (normalized + migrated).
 
     After normalize, active model/effort/mode are re-aligned from
     by_backend[current] so a stale top-level field cannot outlive memory.
     """
-    session_dir = get_session_dir(user_id)
+    session_dir = get_session_dir()
     prefs_path = os.path.join(session_dir, "prefs.json")
     try:
         if os.path.exists(prefs_path):
@@ -1642,13 +1684,13 @@ def load_prefs(user_id: str) -> dict:
             apply_memory_to_active(prefs, prefs.get("backend") or _default_backend())
             return prefs
     except (OSError, json.JSONDecodeError) as e:
-        logger.warning("Failed to load prefs for %s: %s", user_id, e)
+        logger.warning("Failed to load prefs: %s", e)
     return default_prefs()
 
 
-def save_prefs(user_id: str, prefs: dict) -> None:
-    """Save per-user preferences to prefs.json (normalized structure)."""
-    session_dir = get_session_dir(user_id)
+def save_prefs(prefs: dict) -> None:
+    """Save the single-workspace preferences to prefs.json."""
+    session_dir = get_session_dir()
     os.makedirs(session_dir, exist_ok=True)
     prefs_path = os.path.join(session_dir, "prefs.json")
     try:
@@ -1676,7 +1718,7 @@ def save_prefs(user_id: str, prefs: dict) -> None:
         # Keep caller's dict in sync with what was written
         prefs.update(payload)
     except OSError as e:
-        logger.error("Failed to save prefs for %s: %s", user_id, e)
+        logger.error("Failed to save prefs: %s", e)
 
 
 # ---------------------------------------------------------------------------
@@ -2723,10 +2765,23 @@ def _clear_initialized_if_no_history(user_dir: str) -> dict:
             except OSError as e:
                 logger.warning("Session cleanup: failed to clear %s: %s", flag, e)
 
-    # dsh: transcripts live in host DSH_HOME/sessions or bridge-private state dir;
-    # clear .initialized.dsh flag only when no active memory/session remains
+    # dsh: transcripts live in host DSH_HOME/sessions or the bridge-private
+    # state dir; clear .initialized.dsh only when no memory/session remains.
+    # The bridge-private dir is resolved independently of session_dir, so the
+    # active workspace maps to get_dsh_private_dir(); leftover historical
+    # per-user dirs keep the legacy <dsh_state>/<name> lookup.
     user_name = os.path.basename(user_dir)
-    dsh_priv = os.path.join(get_dsh_state_dir(), user_name)
+    try:
+        active_ws = get_session_dir()
+    except (OSError, ValueError):
+        active_ws = ""
+    try:
+        if active_ws and os.path.realpath(user_dir) == os.path.realpath(active_ws):
+            dsh_priv = get_dsh_private_dir()
+        else:
+            dsh_priv = os.path.join(get_dsh_state_dir(), user_name)
+    except (OSError, ValueError):
+        dsh_priv = os.path.join(get_dsh_state_dir(), user_name)
     dsh_has = (
         _dir_has_any_file(dsh_priv)
         or os.path.exists(os.path.join(user_dir, "dsh_memory.jsonl"))
@@ -2820,18 +2875,25 @@ def clean_session_data(
         except OSError as e:
             logger.error("Session data cleanup error: %s", e)
 
-    # Clean private dsh bridge state data (dsh_state/<user_id>/...)
+    # Clean private dsh bridge state (single bridge-private workspace plus
+    # any leftover historical per-user directories; nothing is moved).
     dsh_state_base = get_dsh_state_dir()
     if os.path.isdir(dsh_state_base):
         try:
-            for uname in os.listdir(dsh_state_base):
-                if uname.startswith("."):
-                    continue
+            selected = get_dsh_private_dir()
+        except (OSError, ValueError) as e:
+            logger.warning("DSH private dir unresolvable, skipping: %s", e)
+            selected = ""
+        try:
+            for uname in _workspace_child_names(dsh_state_base):
                 upath = os.path.join(dsh_state_base, uname)
-                if os.path.isdir(upath):
-                    removed += _remove_old_files_under(upath, hist_cutoff)
-                    _try_rmdir_empty(upath)
-            _try_rmdir_empty(dsh_state_base)
+                if not os.path.isdir(upath):
+                    continue
+                removed += _remove_old_files_under(upath, hist_cutoff)
+                if selected and os.path.realpath(upath) == os.path.realpath(selected):
+                    # Active bridge-private workspace: keep the directory itself.
+                    continue
+                _try_rmdir_empty(upath)
         except OSError as e:
             logger.error("DSH bridge state data cleanup error: %s", e)
 

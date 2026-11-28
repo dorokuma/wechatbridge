@@ -1,7 +1,7 @@
 """codex (OpenAI Codex CLI) runner with per-user session isolation.
 
 Mirrors grok.py's interface: run_codex(), handle_codex_slash_command(),
-ensure_user_codex(), get_session_dir() — all imported from runner_common.
+ensure_codex_dir(), get_session_dir() — all imported from runner_common.
 
 codex headless entry point: `codex exec --json` emits a JSONL event stream and
 `codex exec resume <thread_id> <prompt>` resumes an explicit session (the thread
@@ -21,7 +21,7 @@ import uuid
 
 from .config import config
 from .runner_common import (
-    sanitize_user_id, get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
+    get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs, is_bridge_formatted_reply,
     format_error, format_cli_error, format_timeout_error, format_model_label, EMPTY_REPLY, validate_add_dir, path_is_under,
@@ -249,7 +249,7 @@ def _sync_codex_auth(codex_dir: str) -> bool:
         return False
 
 
-def ensure_user_codex(user_id: str) -> str:
+def ensure_codex_dir() -> str:
     """Ensure per-user .codex directory with auth credentials.
 
     Creates session/.codex/ for codex config and conversations (CODEX_HOME
@@ -257,7 +257,7 @@ def ensure_user_codex(user_id: str) -> str:
     Always syncs host auth.json (symlink preferred).
     Returns session_dir path (used as HOME when running codex).
     """
-    session_dir = ensure_session_dir(user_id)
+    session_dir = ensure_session_dir()
     codex_dir = os.path.join(session_dir, ".codex")
     os.makedirs(codex_dir, exist_ok=True)
     try:
@@ -379,15 +379,15 @@ def _read_persona(session_dir: str) -> str:
     return ""
 
 
-def handle_codex_persona(args: str, user_id: str) -> str:
+def handle_codex_persona(args: str) -> str:
     """Handle /persona command for codex backend.
 
     Stores persona text in AGENTS.md, which codex auto-reads each exec.
     Subcommands: set <content>, show, clear, reset (same as clear).
     """
     # 用户可能在首次对话前就设人格，确保会话目录存在
-    ensure_session_dir(user_id)
-    session_dir = get_session_dir(user_id)
+    ensure_session_dir()
+    session_dir = get_session_dir()
     persona_path = _persona_path(session_dir)
 
     parts = args.strip().split(maxsplit=1)
@@ -401,7 +401,7 @@ def handle_codex_persona(args: str, user_id: str) -> str:
                 f.write(rest)
             return "✅ **人格文档已更新** ✅"
         except OSError as e:
-            logger.error("Failed to write persona for %s: %s", user_id, e)
+            logger.error("Failed to write persona: %s", e)
             return "❌ **写入人格文档失败** ❌"
     elif subcmd and subcmd not in ("show", "clear", "reset", "set"):
         try:
@@ -409,7 +409,7 @@ def handle_codex_persona(args: str, user_id: str) -> str:
                 f.write(args.strip())
             return "✅ **人格文档已更新** ✅"
         except OSError as e:
-            logger.error("Failed to write persona for %s: %s", user_id, e)
+            logger.error("Failed to write persona: %s", e)
             return "❌ **写入人格文档失败** ❌"
 
     # show
@@ -423,7 +423,7 @@ def handle_codex_persona(args: str, user_id: str) -> str:
                 val = val[:1500] + "\n\n（已截断至前1500字符）"
             return val or "（空文档）"
         except OSError as e:
-            logger.error("Failed to read persona for %s: %s", user_id, e)
+            logger.error("Failed to read persona: %s", e)
             return "❌ **读取人格文档失败** ❌"
 
     # clear
@@ -433,7 +433,7 @@ def handle_codex_persona(args: str, user_id: str) -> str:
                 os.remove(persona_path)
                 return "✅ **人格文档已清除** ✅"
             except OSError as e:
-                logger.error("Failed to clear persona for %s: %s", user_id, e)
+                logger.error("Failed to clear persona: %s", e)
                 return "❌ **清除人格文档失败** ❌"
         return "ℹ️ **本就无人格文档** ℹ️"
 
@@ -444,7 +444,7 @@ def handle_codex_persona(args: str, user_id: str) -> str:
                 os.remove(persona_path)
                 return "✅ **人格已重置** ✅"
             except OSError as e:
-                logger.error("Failed to reset persona for %s: %s", user_id, e)
+                logger.error("Failed to reset persona: %s", e)
                 return "❌ **重置人格文档失败** ❌"
         return "ℹ️ **本就无人格文档** ℹ️"
 
@@ -540,7 +540,7 @@ def _collect_codex_artifact(path: str, session_dir: str, since: float, seen: set
         artifacts.append(key)
 
 
-def _resolve_add_dirs(raw_dirs: list, session_dir: str, user_id: str = "") -> list:
+def _resolve_add_dirs(raw_dirs: list, session_dir: str) -> list:
     """Validate add_dirs via validate_add_dir for command building + fallback scan.
 
     Calls validate_add_dir once per directory to get resolved realpaths.
@@ -552,7 +552,7 @@ def _resolve_add_dirs(raw_dirs: list, session_dir: str, user_id: str = "") -> li
         if not d:
             continue
         try:
-            ok, result = validate_add_dir(d, user_id)
+            ok, result = validate_add_dir(d)
         except Exception as e:
             logger.warning("validate_add_dir failed for %s: %s", d, e)
             continue
@@ -719,7 +719,7 @@ def _merge_codex_artifacts(*groups) -> list:
     """Thin wrapper kept for backwards compatibility; shared impl in runner_common."""
     return merge_artifact_groups(*groups)
 
-async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
+async def run_codex(prompt: str, timeout: int = None) -> tuple:
     """Execute codex CLI for a given user message.
 
     Mirrors run_grok() interface.
@@ -730,7 +730,7 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
 
     # 空 / 全空白 prompt：在任何 session/env/subprocess 副作用前拒绝，绝不启动进程。
     if not prompt or not prompt.strip():
-        logger.warning("Empty/whitespace prompt rejected for user %s", user_id)
+        logger.warning("Empty/whitespace prompt rejected")
         return format_error(
             "空的消息",
             "这条消息是空的，请发送一段文字内容。",
@@ -738,20 +738,20 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
 
     # argv 单参数上限约 128KB（MAX_ARG_STRLEN），超长 prompt 直接拒绝，避免 E2BIG
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
-        logger.warning("Prompt too large for argv from user %s", user_id)
+        logger.warning("Prompt too large for argv")
         return format_error(
             "消息过长",
             f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
         ), []
 
     t0 = time.time()
-    session_dir = ensure_user_codex(user_id)
+    session_dir = ensure_codex_dir()
     codex_dir = os.path.join(session_dir, ".codex")
 
     # Audit logging
-    logger.info("[AUDIT] user=%s prompt=%.200s", user_id, prompt)
+    logger.info("[AUDIT] prompt=%.200s", prompt)
     if is_dangerous(prompt):
-        logger.warning("[AUDIT] dangerous keyword in prompt from user=%s", user_id)
+        logger.warning("[AUDIT] dangerous keyword in prompt")
 
     first = is_first_message(session_dir, backend="codex")
 
@@ -762,15 +762,13 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
         thread_id = _read_codex_thread_id(session_dir)
         if not thread_id or not _has_codex_session(session_dir, thread_id):
             logger.info(
-                "codex session missing despite .initialized.codex for %s, "
-                "treating as first message",
-                user_id,
+                "codex session missing despite .initialized.codex, treating as first message"
             )
             first = True
 
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     # 验证并规范化 add_dirs，确保命令构建与 fallback 扫描使用同一批目录
-    validated_add_dirs = _resolve_add_dirs(prefs.get("add_dirs"), session_dir, user_id)
+    validated_add_dirs = _resolve_add_dirs(prefs.get("add_dirs"), session_dir)
     prefs["add_dirs"] = validated_add_dirs
     safe_prompt = _sanitize_prompt_at_paths(prompt, session_dir, extra_roots=validated_add_dirs)
     # persona 经 AGENTS.md 由 codex 自动读取，这里无需注入 argv
@@ -780,9 +778,9 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
     snapshot_before = _snapshot_regular_files([session_dir])
 
     if first:
-        logger.info("First message for user %s, running: codex exec ...", user_id)
+        logger.info("First message, running: codex exec ...")
     else:
-        logger.info("Continuing conversation for user %s, running: codex exec resume ...", user_id)
+        logger.info("Continuing conversation, running: codex exec resume ...")
 
     process = None
     try:
@@ -835,8 +833,8 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
         failed = process.returncode != 0 or parse_failed
         if process.returncode != 0:
             logger.warning(
-                "codex exited with code %s for user %s: %.200s",
-                process.returncode, user_id, stderr_text,
+                "codex exited with code %s: %.200s",
+                process.returncode, stderr_text,
             )
             artifacts = []
             # 结构化错误（parse_failed 由 turn.failed/error 置位）已有格式化
@@ -859,10 +857,7 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
             structured_errs = _extract_codex_error_messages(stdout_text)
             raw_err_check = "\n".join([stderr_text or "", *structured_errs])
             if _is_resume_session_lost(raw_err_check):
-                logger.warning(
-                    "codex resume failed for %s, retrying without resume",
-                    user_id,
-                )
+                logger.warning("codex resume failed, retrying without resume")
                 clear_initialized(session_dir, backend="codex")
                 _delete_codex_thread_id(session_dir)
                 retry_cmd = _build_codex_command(safe_prompt, prefs, True, "")
@@ -898,8 +893,8 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
                 r_failed = retry_process.returncode != 0 or r_parse_failed
                 if retry_process.returncode != 0:
                     logger.warning(
-                        "codex retry exited with code %s for user %s: %.200s",
-                        retry_process.returncode, user_id, r_stderr_text,
+                        "codex retry exited with code %s: %.200s",
+                        retry_process.returncode, r_stderr_text,
                     )
                     r_artifacts = []
                     if not r_parse_failed:
@@ -923,8 +918,8 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
                             )
                 elapsed = time.time() - t0
                 logger.info(
-                    "codex retry done: user=%s elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
-                    user_id, elapsed, len(r_artifacts), len(r_display), r_failed,
+                    "codex retry done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
+                    elapsed, len(r_artifacts), len(r_display), r_failed,
                 )
                 return r_display, r_artifacts
 
@@ -947,13 +942,13 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
 
         elapsed = time.time() - t0
         logger.info(
-            "codex done: user=%s elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
-            user_id, elapsed, len(artifacts), len(display), failed,
+            "codex done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
+            elapsed, len(artifacts), len(display), failed,
         )
         return display, artifacts
 
     except asyncio.TimeoutError:
-        logger.warning("codex execution timed out after %ss for user %s", timeout, user_id)
+        logger.warning("codex execution timed out after %ss", timeout)
         await terminate_process(process, graceful=True)
         return format_timeout_error(timeout, backend="codex"), []
 
@@ -991,14 +986,14 @@ async def run_codex(prompt: str, user_id: str, timeout: int = None) -> tuple:
 # Slash command support
 # ---------------------------------------------------------------------------
 
-async def _run_codex_subcommand(subcmd_args: list, user_id: str) -> str:
+async def _run_codex_subcommand(subcmd_args: list) -> str:
     """Run a short codex subcommand (e.g. ``debug models``) and return cleaned output.
 
     Timeout is fixed at 30 seconds. Session isolation matches ``run_codex``:
     per-user ``HOME`` / ``CODEX_HOME``, optional ``CODEX_API_KEY`` refill after
     ``sanitize_env``.
     """
-    session_dir = ensure_user_codex(user_id)
+    session_dir = ensure_codex_dir()
     codex_dir = os.path.join(session_dir, ".codex")
     cmd = [config.codex_binary_path] + list(subcmd_args)
     process = None
@@ -1165,14 +1160,14 @@ def _parse_codex_models(output: str) -> list[str]:
     return models
 
 
-async def _fetch_codex_model_list(user_id: str) -> list[str] | None:
+async def _fetch_codex_model_list() -> list[str] | None:
     """Return live model slugs, or None if the list cannot be retrieved.
 
     Tries ``codex debug models`` first, then ``codex debug models --bundled``.
     Strict: empty / error / bridge-formatted failure → None (caller must not write prefs).
     """
     for args in (["debug", "models"], ["debug", "models", "--bundled"]):
-        output = await _run_codex_subcommand(args, user_id)
+        output = await _run_codex_subcommand(args)
         if not output or output.startswith("[error]") or is_bridge_formatted_reply(output):
             continue
         if output == EMPTY_REPLY:
@@ -1198,7 +1193,7 @@ def _builtin_codex_models_note() -> str:
     )
 
 
-async def _cmd_model(args: str, user_id: str) -> str:
+async def _cmd_model(args: str) -> str:
     """Handle /model <name>: validate against ``codex debug models``, then save.
 
     Strict: list fetch failure or unknown name → refuse and do not write prefs.
@@ -1206,23 +1201,23 @@ async def _cmd_model(args: str, user_id: str) -> str:
     """
     name = args.strip()
     if not name:
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         return (
             "📋 **当前模型** 📋\n\n"
             f"`{format_model_label(prefs.get('model', ''))}`\n\n"
             "用 `/models` 查看可用模型，`/model <名称>` 切换。"
         )
 
-    models = await _fetch_codex_model_list(user_id)
+    models = await _fetch_codex_model_list()
     if models is None:
         return "❌ **无法获取模型列表** ❌"
 
     def _apply(model_name: str) -> str:
         _, embedded = parse_model_effort(model_name)
         if embedded:
-            update_active_prefs(user_id, model=model_name, effort="")
+            update_active_prefs(model=model_name, effort="")
         else:
-            update_active_prefs(user_id, model=model_name)
+            update_active_prefs(model=model_name)
         return f"✅ **模型已切换** ✅\n\n`{model_name}`"
 
     # Exact match
@@ -1237,9 +1232,9 @@ async def _cmd_model(args: str, user_id: str) -> str:
     return f"❌ **模型不存在** ❌\n\n`{name}`"
 
 
-async def _cmd_models(user_id: str) -> str:
+async def _cmd_models() -> str:
     """List codex models via live ``debug models``; fall back to built-in note."""
-    models = await _fetch_codex_model_list(user_id)
+    models = await _fetch_codex_model_list()
     if models is None:
         return _builtin_codex_models_note()
 
@@ -1294,7 +1289,7 @@ def _cmd_help() -> str:
     return "\n".join(lines)
 
 
-async def handle_codex_slash_command(text: str, user_id: str) -> str | None:
+async def handle_codex_slash_command(text: str) -> str | None:
     """Handle /-slash commands for codex backend.
 
     Returns str for A/B/C classes, None for D class (passthrough to run_codex).
@@ -1324,41 +1319,41 @@ async def handle_codex_slash_command(text: str, user_id: str) -> str | None:
         return _cmd_help()
 
     if cmd in ("/clear", "/new"):
-        session_dir = get_session_dir(user_id)
+        session_dir = get_session_dir()
         clear_initialized(session_dir, backend="codex")
         _delete_codex_thread_id(session_dir)
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if prefs.get("mode"):
-            update_active_prefs(user_id, mode="")
+            update_active_prefs(mode="")
         return "✅ **对话已重置** ✅"
 
     if cmd == "/fast":
         arg = args.strip().lower()
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear") or (not arg and prefs.get("effort") == "low"):
-            update_active_prefs(user_id, effort="")
+            update_active_prefs(effort="")
             return "✅ **已关闭快速模式** ✅（恢复默认思考强度）"
-        update_active_prefs(user_id, effort="low")
+        update_active_prefs(effort="low")
         return "✅ **已开启快速模式** ✅"
 
     if cmd == "/planning":
         arg = args.strip().lower()
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear", "agent") or (not arg and prefs.get("mode") == "plan"):
-            update_active_prefs(user_id, mode="")
+            update_active_prefs(mode="")
             return "✅ **已退出规划模式** ✅"
-        update_active_prefs(user_id, mode="plan")
+        update_active_prefs(mode="plan")
         return "✅ **已开启规划模式** ✅（只读沙箱，近似 plan mode）"
 
     if cmd == "/model":
-        return await _cmd_model(args, user_id)
+        return await _cmd_model(args)
 
     if cmd == "/models":
-        return await _cmd_models(user_id)
+        return await _cmd_models()
 
     if cmd == "/add-dir":
         path = args.strip()
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if not path:
             dirs = prefs.get("add_dirs", []) or []
             if dirs:
@@ -1371,9 +1366,9 @@ async def handle_codex_slash_command(text: str, user_id: str) -> str | None:
             return "ℹ️ **/add-dir 用法** ℹ️\n\n`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。"
         if path.lower() == "clear":
             prefs["add_dirs"] = []
-            save_prefs(user_id, prefs)
+            save_prefs(prefs)
             return "✅ **已清空工作目录** ✅"
-        ok, result = validate_add_dir(path, user_id)
+        ok, result = validate_add_dir(path)
         if not ok:
             return f"❌ **目录不允许** ❌\n\n{result}"
         resolved = result
@@ -1383,7 +1378,7 @@ async def handle_codex_slash_command(text: str, user_id: str) -> str | None:
                 return f"❌ **附加目录数量已达上限 ({MAX_ADD_DIRS})** ❌"
             dirs.append(resolved)
             prefs["add_dirs"] = dirs
-            save_prefs(user_id, prefs)
+            save_prefs(prefs)
         return (
             f"✅ **已添加工作目录** ✅\n\n```\n{resolved}\n```\n\n"
             "ℹ️ 后续对话会带上 `--add-dir`，codex 可读取/写入该目录。"
@@ -1398,7 +1393,7 @@ async def handle_codex_slash_command(text: str, user_id: str) -> str | None:
         )
 
     if cmd == "/persona":
-        return handle_codex_persona(args, user_id)
+        return handle_codex_persona(args)
 
     # /mcp
     if cmd == "/mcp":

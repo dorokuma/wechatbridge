@@ -18,7 +18,7 @@ from .config import config
 from .runner_common import (
     MAX_ADD_DIRS,
     _sanitize_prompt_at_paths,
-    sanitize_user_id, get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
+    get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, is_sensitive_artifact_path, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs, canonical_agy_model,
     format_error, format_cli_error, format_timeout_error, format_model_label, _classify_cli_error, is_bridge_formatted_reply, EMPTY_REPLY,
@@ -156,14 +156,14 @@ def _is_transient_stream_error(stderr_text: str) -> str | None:
     return None
 
 
-def ensure_user_gemini(user_id: str) -> str:
+def ensure_gemini_dir() -> str:
     """Ensure per-user .gemini directory with auth token and default persona.
 
     Creates session/.gemini/antigravity-cli/ for agy auth and conversations.
     Copies global auth token and default GEMINI.md (persona) on first use.
     Returns session_dir path (for use as HOME when running agy).
     """
-    session_dir = ensure_session_dir(user_id)
+    session_dir = ensure_session_dir()
     gemini_dir = os.path.join(session_dir, ".gemini")
     antigravity_dir = os.path.join(gemini_dir, "antigravity-cli")
     os.makedirs(antigravity_dir, exist_ok=True)
@@ -206,7 +206,7 @@ def ensure_user_gemini(user_id: str) -> str:
                             pass
                     raise
         except OSError as e:
-            logger.warning("Failed to copy auth token for %s: %s", user_id, e)
+            logger.warning("Failed to copy auth token: %s", e)
 
     # Copy global GEMINI.md persona as default if not yet present
     # agy standard persona file path, managed by agy CLI
@@ -216,7 +216,7 @@ def ensure_user_gemini(user_id: str) -> str:
         try:
             shutil.copy(agents_src, agents_dst)
         except OSError as e:
-            logger.warning("Failed to copy default GEMINI.md for %s: %s", user_id, e)
+            logger.warning("Failed to copy default GEMINI.md: %s", e)
 
     return session_dir
 
@@ -225,7 +225,7 @@ def ensure_user_gemini(user_id: str) -> str:
 # agy CLI execution
 # ---------------------------------------------------------------------------
 
-async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, list]:
+async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
     """Execute agy CLI for a given user message.
 
     - Creates per-user session directory under config.session_base_dir
@@ -245,21 +245,19 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
 
     # argv 单参数上限约 128KB（MAX_ARG_STRLEN），超长 prompt 直接拒绝，避免 E2BIG
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
-        logger.warning("Prompt too large for argv from user %s", user_id)
+        logger.warning("Prompt too large for argv")
         return format_error(
             "消息过长",
             f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
         ), []
 
     t0 = time.time()
-    session_dir = ensure_user_gemini(user_id)
+    session_dir = ensure_gemini_dir()
 
     # Audit logging
-    logger.info("[AUDIT] user=%s prompt=%.200s", user_id, prompt)
+    logger.info("[AUDIT] prompt=%.200s", prompt)
     if is_dangerous(prompt):
-        logger.warning(
-            "[AUDIT] dangerous keyword in prompt from user=%s", user_id
-        )
+        logger.warning("[AUDIT] dangerous keyword in prompt")
 
     first = is_first_message(session_dir, backend="agy")
 
@@ -270,7 +268,7 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
     #       例外：无 model 只设 effort（如未设模型直接 /fast）时透传 --effort，
     #       由 agy 作用于其会话默认模型——这是 effort-only 唯一的可达路径。
     cmd = [config.agy_binary_path, "--dangerously-skip-permissions"]
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     model = canonical_agy_model(prefs.get("model"), prefs.get("effort"))
     if model:
         cmd += ["--model", model]
@@ -280,8 +278,8 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
             cmd += ["--effort", e]
         else:
             logger.warning(
-                "Ignoring unrecognized agy effort %r for user %s (no model set)",
-                prefs["effort"], user_id,
+                "Ignoring unrecognized agy effort %r (no model set)",
+                prefs["effort"],
             )
     if prefs.get("mode"):
         cmd += ["--mode", prefs["mode"]]
@@ -289,27 +287,22 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
     for d in (prefs.get("add_dirs", []) or [])[:MAX_ADD_DIRS]:
         if not d:
             continue
-        ok, resolved = validate_add_dir(d, user_id)
+        ok, resolved = validate_add_dir(d)
         if ok:
             valid_add_dirs.append(resolved)
             cmd += ["--add-dir", resolved]
         else:
-            logger.warning("Skipping disallowed add_dir for %s: %s (%s)", user_id, d, resolved)
+            logger.warning("Skipping disallowed add_dir: %s (%s)", d, resolved)
 
     safe_prompt = _sanitize_prompt_at_paths(
         prompt, session_dir, extra_roots=valid_add_dirs
     )
 
     if first:
-        logger.info(
-            "First message for user %s, running: agy -p ...", user_id
-        )
+        logger.info("First message, running: agy -p ...")
     else:
         cmd += ["-c"]
-        logger.info(
-            "Continuing conversation for user %s, running: agy -c -p ...",
-            user_id,
-        )
+        logger.info("Continuing conversation, running: agy -c -p ...")
 
     cmd += ["-p", safe_prompt]
 
@@ -364,18 +357,16 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
 
         if process.returncode != 0:
             logger.warning(
-                "agy exited with code %s for user %s: %.200s",
+                "agy exited with code %s: %.200s",
                 process.returncode,
-                user_id,
                 stderr_text,
             )
             if not stdout_text and stderr_text:
                 err_kind = _is_transient_stream_error(stderr_text)
                 if err_kind:
                     logger.warning(
-                        "Transient stream error (%s) detected for user %s, retrying once automatically",
+                        "Transient stream error (%s) detected, retrying once automatically",
                         err_kind,
-                        user_id,
                     )
                     if err_kind == "stream":
                         await asyncio.sleep(3)
@@ -396,8 +387,8 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
                     except asyncio.TimeoutError:
                         # 重试进程也必须回收，否则超时后成为孤儿进程
                         logger.warning(
-                            "agy retry timed out after %ss for user %s, terminating retry process",
-                            timeout, user_id,
+                            "agy retry timed out after %ss, terminating retry process",
+                            timeout,
                         )
                         await terminate_process(retry_process, graceful=True)
                         if err_kind == "cascade":
@@ -469,17 +460,13 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
 
         elapsed = time.time() - t0
         logger.info(
-            "agy done: user=%s elapsed=%.1fs artifacts=%d output=%d chars",
-            user_id, elapsed, len(artifacts), len(display),
+            "agy done: elapsed=%.1fs artifacts=%d output=%d chars",
+            elapsed, len(artifacts), len(display),
         )
         return display, artifacts
 
     except asyncio.TimeoutError:
-        logger.warning(
-            "agy execution timed out after %ss for user %s",
-            timeout,
-            user_id,
-        )
+        logger.warning("agy execution timed out after %ss", timeout)
         await terminate_process(process, graceful=True)
         return format_timeout_error(timeout, backend="agy"), []
 
@@ -513,13 +500,13 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
 # ---------------------------------------------------------------------------
 
 
-async def _run_agy_subcommand(subcmd_args: list, user_id: str) -> str:
+async def _run_agy_subcommand(subcmd_args: list) -> str:
     """Run an agy subcommand (e.g., 'models', 'agents') and return cleaned output.
 
     Timeout is fixed at 30 seconds.
     Uses per-user session isolation matching run_agy.
     """
-    session_dir = ensure_user_gemini(user_id)
+    session_dir = ensure_gemini_dir()
     cmd = [config.agy_binary_path] + subcmd_args
     process = None
     try:
@@ -621,7 +608,7 @@ def _cmd_help() -> str:
     return "\n".join(lines)
 
 
-def handle_persona(args: str, user_id: str) -> str:
+def handle_persona(args: str) -> str:
     """Handle /persona command: set, show, clear, reset per-user GEMINI.md.
 
     Subcommands:
@@ -631,7 +618,7 @@ def handle_persona(args: str, user_id: str) -> str:
       clear          — delete persona, restore default
       reset          — re-copy global GEMINI.md, overwriting local
     """
-    session_dir = get_session_dir(user_id)
+    session_dir = get_session_dir()
     gemini_dir = os.path.join(session_dir, ".gemini")
     gemini_path = os.path.join(gemini_dir, "GEMINI.md")
 
@@ -647,7 +634,7 @@ def handle_persona(args: str, user_id: str) -> str:
                 f.write(rest)
             return "✅ **人格文档已更新** ✅"
         except OSError as e:
-            logger.error("Failed to write persona for %s: %s", user_id, e)
+            logger.error("Failed to write persona: %s", e)
             return "❌ **写入人格文档失败** ❌"
     elif subcmd and subcmd not in ("show", "clear", "reset", "set"):
         # No subcommand → treat whole args as content
@@ -657,7 +644,7 @@ def handle_persona(args: str, user_id: str) -> str:
                 f.write(args.strip())
             return "✅ **人格文档已更新** ✅"
         except OSError as e:
-            logger.error("Failed to write persona for %s: %s", user_id, e)
+            logger.error("Failed to write persona: %s", e)
             return "❌ **写入人格文档失败** ❌"
 
     # show
@@ -671,7 +658,7 @@ def handle_persona(args: str, user_id: str) -> str:
                 val = val[:1500] + "\n\n（已截断至前1500字符）"
             return val or "（空文档）"
         except OSError as e:
-            logger.error("Failed to read persona for %s: %s", user_id, e)
+            logger.error("Failed to read persona: %s", e)
             return "❌ **读取人格文档失败** ❌"
 
     # clear
@@ -681,7 +668,7 @@ def handle_persona(args: str, user_id: str) -> str:
                 os.remove(gemini_path)
                 return "✅ **人格文档已清除** ✅"
             except OSError as e:
-                logger.error("Failed to clear persona for %s: %s", user_id, e)
+                logger.error("Failed to clear persona: %s", e)
                 return "❌ **清除人格文档失败** ❌"
         return "ℹ️ **本就无人格文档** ℹ️"
 
@@ -696,58 +683,58 @@ def handle_persona(args: str, user_id: str) -> str:
             shutil.copy(agents_src, gemini_path)
             return "✅ **人格已重置为全局默认** ✅"
         except OSError as e:
-            logger.error("Failed to reset persona for %s: %s", user_id, e)
+            logger.error("Failed to reset persona: %s", e)
             return "❌ **重置人格文档失败** ❌"
 
     # empty args
     return "📋 **/persona 用法** 📋\n\n- `/persona <内容>` 设置\n- `/persona show` 查看\n- `/persona clear` 清除\n- `/persona reset` 重置默认"
 
 
-def _cmd_clear(user_id: str) -> str:
+def _cmd_clear() -> str:
     """Handle /clear or /new: delete .initialized flag to start fresh and reset sticky plan mode."""
-    session_dir = get_session_dir(user_id)
+    session_dir = get_session_dir()
     clear_initialized(session_dir, backend="agy")
     prefs_path = os.path.join(session_dir, "prefs.json")
     if os.path.exists(prefs_path):
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if prefs.get("mode"):
-            update_active_prefs(user_id, mode="")
+            update_active_prefs(mode="")
     return "✅ **对话已重置** ✅"
 
 
 _OFF_ARGS = frozenset({"off", "0", "false", "no", "normal", "default", "reset", "clear", "agent"})
 
 
-def _cmd_fast(user_id: str, args: str = "") -> str:
+def _cmd_fast(args: str = "") -> str:
     """Handle /fast [on|off]: set effort=low or toggle off (scoped to current backend)."""
     sub = (args or "").strip().lower()
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     if sub in _OFF_ARGS or (not sub and prefs.get("effort") == "low"):
-        update_active_prefs(user_id, effort="")
+        update_active_prefs(effort="")
         return "✅ **已关闭快速模式** ✅"
-    update_active_prefs(user_id, effort="low")
+    update_active_prefs(effort="low")
     return "✅ **已开启快速模式** ✅"
 
 
-def _cmd_planning(user_id: str, args: str = "") -> str:
+def _cmd_planning(args: str = "") -> str:
     """Handle /planning [on|off]: set mode=plan or toggle off (scoped to current backend)."""
     sub = (args or "").strip().lower()
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     if sub in _OFF_ARGS or (not sub and prefs.get("mode") == "plan"):
-        update_active_prefs(user_id, mode="")
+        update_active_prefs(mode="")
         return "✅ **已关闭规划模式** ✅"
-    update_active_prefs(user_id, mode="plan")
+    update_active_prefs(mode="plan")
     return "✅ **已开启规划模式** ✅"
 
 
-def _cmd_add_dir(args: str, user_id: str) -> str:
+def _cmd_add_dir(args: str) -> str:
     """Handle /add-dir <path>: add path to add_dirs list (dedup, validated, capped).
 
     ``/add-dir`` with no args shows the current list plus usage;
     ``/add-dir clear`` empties the stored list.
     """
     path = args.strip()
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     if not path:
         dirs = prefs.get("add_dirs", []) or []
         if dirs:
@@ -760,9 +747,9 @@ def _cmd_add_dir(args: str, user_id: str) -> str:
         return "ℹ️ **/add-dir 用法** ℹ️\n\n`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。"
     if path.lower() == "clear":
         prefs["add_dirs"] = []
-        save_prefs(user_id, prefs)
+        save_prefs(prefs)
         return "✅ **已清空工作目录** ✅"
-    ok, result = validate_add_dir(path, user_id)
+    ok, result = validate_add_dir(path)
     if not ok:
         return f"❌ **目录不允许** ❌\n\n{result}"
     resolved = result
@@ -772,7 +759,7 @@ def _cmd_add_dir(args: str, user_id: str) -> str:
             return f"❌ **工作目录数量已达上限 ({MAX_ADD_DIRS})** ❌"
         dirs.append(resolved)
         prefs["add_dirs"] = dirs
-        save_prefs(user_id, prefs)
+        save_prefs(prefs)
     return f"✅ **已添加工作目录** ✅\n\n```\n{resolved}\n```"
 
 
@@ -796,7 +783,7 @@ def _parse_agy_model_ids(output: str) -> list[str]:
     return models
 
 
-async def _cmd_model(args: str, user_id: str) -> str:
+async def _cmd_model(args: str) -> str:
     """Handle /model <name>: validate against agy models list, then save.
 
     Matching order:
@@ -805,14 +792,14 @@ async def _cmd_model(args: str, user_id: str) -> str:
     """
     name = args.strip()
     if not name:
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         return (
             "📋 **当前模型** 📋\n\n"
             f"`{format_model_label(prefs.get('model', ''))}`\n\n"
             "用 `/models` 查看可用模型，`/model <名称>` 切换。"
         )
 
-    output = await _run_agy_subcommand(["models"], user_id)
+    output = await _run_agy_subcommand(["models"])
     # 认 ❌/🔔 格式化错误气泡与限流通知，勿把中文错误当模型列表 parse
     if output.startswith("[error]") or is_bridge_formatted_reply(output):
         return "❌ **无法获取模型列表** ❌"
@@ -825,9 +812,9 @@ async def _cmd_model(args: str, user_id: str) -> str:
         # run_agy doesn't pass a conflicting --effort flag
         _, embedded = parse_model_effort(name)
         if embedded:
-            update_active_prefs(user_id, model=name, effort="")
+            update_active_prefs(model=name, effort="")
         else:
-            update_active_prefs(user_id, model=name)
+            update_active_prefs(model=name)
         return f"✅ **模型已切换** ✅\n\n`{name}`"
 
     # Prefix match
@@ -836,15 +823,15 @@ async def _cmd_model(args: str, user_id: str) -> str:
         matched = prefix_matches[0]
         _, embedded = parse_model_effort(matched)
         if embedded:
-            update_active_prefs(user_id, model=matched, effort="")
+            update_active_prefs(model=matched, effort="")
         else:
-            update_active_prefs(user_id, model=matched)
+            update_active_prefs(model=matched)
         return f"✅ **模型已切换** ✅\n\n`{matched}`"
 
     return f"❌ **模型不存在** ❌\n\n`{name}`"
 
 
-async def handle_slash_command(text: str, user_id: str) -> str | None:
+async def handle_slash_command(text: str) -> str | None:
     """Handle /-slash commands from WeChat messages.
 
     Parses the first whitespace-separated token as the command (lowercased),
@@ -890,32 +877,32 @@ async def handle_slash_command(text: str, user_id: str) -> str | None:
         return _cmd_help()
 
     if cmd in ("/clear", "/new"):
-        return _cmd_clear(user_id)
+        return _cmd_clear()
 
     if cmd == "/fast":
-        return _cmd_fast(user_id, args)
+        return _cmd_fast(args)
 
     if cmd == "/planning":
-        return _cmd_planning(user_id, args)
+        return _cmd_planning(args)
 
     if cmd == "/model":
-        return await _cmd_model(args, user_id)
+        return await _cmd_model(args)
 
     if cmd == "/add-dir":
-        return _cmd_add_dir(args, user_id)
+        return _cmd_add_dir(args)
 
     if cmd == "/agents":
-        output = await _run_agy_subcommand(["agents"], user_id)
+        output = await _run_agy_subcommand(["agents"])
         # Match CLI empty output; rewrite user-facing wording only
         if not output or output.strip() in ("Available agents:", "Available agents"):
             output = "**可用助手**\n\n（当前没有自定义助手。）"
         return output
 
     if cmd == "/models":
-        return await _run_agy_subcommand(["models"], user_id)
+        return await _run_agy_subcommand(["models"])
 
     if cmd == "/persona":
-        return handle_persona(args, user_id)
+        return handle_persona(args)
 
     # --- MCP & Subagent ---
     if cmd == "/mcp":
