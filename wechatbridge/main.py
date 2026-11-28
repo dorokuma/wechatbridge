@@ -7,19 +7,20 @@ Architecture: WeChat ClawBot(iLink) <-> wechatbridge(Python) <-> agy/grok/codex 
 import argparse
 import asyncio
 import base64
-import contextvars
+import json
 import logging
 import os
 import stat
 import sys
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 from io import StringIO
 
 from . import __version__
 from .config import config, ensure_runtime_dirs
-from .ilink import ILinkClient
+from .ilink import SendResult, ILinkClient, send_succeeded
 from .runner_common import (
     KNOWN_BACKENDS,
     MAX_ADD_DIRS,
@@ -33,7 +34,6 @@ from .runner_common import (
     format_error,
     format_model_label,
     format_oversized_artifact_notice,
-    format_upstream_cooldown_notice,
     format_upstream_retry_notice,
     get_session_dir,
     is_dangerous,
@@ -43,7 +43,6 @@ from .runner_common import (
     path_is_under,
     save_prefs,
     switch_backend_prefs,
-    upstream_guard,
     validate_add_dir,
 )
 from .update_check import update_check_loop, maybe_notify_admin, format_update_hint
@@ -58,8 +57,15 @@ logging.basicConfig(
 logger = logging.getLogger("wechatbridge")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-# Pending dangerous prompt confirmations (user_id -> {prompt, expire_at, context_token})
-pending_confirms: dict = {}
+# Pending dangerous-prompt confirmation — the bridge serves exactly one WeChat
+# user, so this is a single slot rather than a per-user dict.
+@dataclass
+class PendingConfirm:
+    prompt: str
+    expire_at: float
+
+
+pending_confirm: PendingConfirm | None = None
 
 
 # Slash 处理器内部信号：该指令已完整处理（如 /agent 进入确认流程），调用方直接 return
@@ -162,65 +168,331 @@ def _is_duplicate_msg(msg: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Backend dispatcher — routes to agy, grok, or codex based on per-user preference
+# Backend dispatcher — routes to agy, grok, codex, dsh or pig based on the
+# single-workspace preference
 # ---------------------------------------------------------------------------
 
-def _get_backend(user_id: str) -> str:
-    """Get the active backend for a user (from prefs, fallback to global config)."""
-    prefs = load_prefs(user_id)
+def _get_backend() -> str:
+    """Get the active backend (from prefs, fallback to global config)."""
+    prefs = load_prefs()
     return prefs.get("backend", config.backend)
 
 
-async def _run_llm(prompt: str, user_id: str) -> tuple[str, list]:
+async def _run_llm(prompt: str) -> tuple[str, list]:
     """Dispatch prompt to the active backend's run function."""
-    backend = _get_backend(user_id)
+    backend = _get_backend()
     try:
         if backend == "grok":
             from .grok import run_grok
-            return await run_grok(prompt, user_id)
+            return await run_grok(prompt)
         elif backend == "codex":
             from .codex import run_codex
-            return await run_codex(prompt, user_id)
+            return await run_codex(prompt)
         elif backend == "dsh":
             from .dsh import run_dsh
-            return await run_dsh(prompt, user_id)
+            return await run_dsh(prompt)
         elif backend == "pig":
             from .pig import run_pig
-            return await run_pig(prompt, user_id)
+            return await run_pig(prompt)
         else:
             from .agy import run_agy
-            return await run_agy(prompt, user_id)
+            return await run_agy(prompt)
     except (ImportError, ModuleNotFoundError) as e:
         return format_error("缺少依赖", str(e)), []
 
 
 # ---------------------------------------------------------------------------
-# Global concurrency slot helpers
+# Single-user reply plumbing
 #
-# C (user gap) / B (global cooldown) / A (retry backoff) must not hold the
-# global semaphore while sleeping — otherwise multi-user throttle piles up
-# every concurrent slot on asyncio.sleep. Slot is bound via ContextVar from
-# _safe_process_message; when absent (unit tests), sleep is plain.
-#
-# After releasing the slot for sleep we re-acquire with a short timeout and
-# limited retries. Under full slots with long tasks the user may wait a bit
-# longer overall, but that is better than sleeping while holding the slot;
-# final timeout surfaces the same friendly busy reply as initial fail-fast.
+# The bridge serves exactly ONE WeChat user. iLink only accepts replies that
+# carry a context_token handed out with an inbound message, and that token
+# expires: production showed replies sent minutes later failing with
+# {'ret': -2, 'errmsg': 'prepare failed'} and being dropped after 5 pointless
+# retries. Two invariants protect against silent reply loss:
+#   1. ``_latest_context_token`` always holds the token of the newest inbound
+#      (authenticated) message; every user-facing send goes through
+#      ``send_to_user`` / ``send_media_to_user`` below, which prefer it.
+#   2. If iLink still rejects a send as TOKEN_INVALID and no fresher token is
+#      available, the payload is appended to a durable outbox and flushed with
+#      the next inbound message's token — never silently discarded.
 # ---------------------------------------------------------------------------
 
-# Same copy as the initial fail-fast busy reply (concurrency full).
-_BUSY_USER_TEXT = (
-    "⏳ **现在有点忙** ⏳\n\n"
-    "同时处理的消息太多，请过几秒再发。"
-)
+# Newest context_token seen on any inbound message (in-process only; it is only
+# ever valid while the process holds the iLink session).
+_latest_context_token: str = ""
 
-# One-shot UX notices (fire-and-forget; failures must never affect the flow).
-_QUEUE_NOTICE_TEXT = (
-    "⏳ 上一条消息仍在处理中，本条已加入排队，请稍候…"
-)
+# Addressing (not multi-user design): the wxid of the most recent inbound
+# message, used by sends not tied to a specific message (e.g. outbox flush).
+_last_inbound_user: str = ""
+
+# Serialises outbox mutation + send so two sends cannot interleave.
+_outbox_lock = asyncio.Lock()
+
+# One-shot "progress" notice copy (fire-and-forget; failures must never affect
+# the flow).
 _PROGRESS_NOTICE_TEXT = (
     "⏳ 任务较复杂，仍在处理中，请稍候…"
 )
+
+# Prefix shown when previously undeliverable replies are flushed.
+_PENDING_FLUSH_HEADER = "📮 以下是之前未送达的回复："
+
+
+def remember_context_token(token: str, from_user: str = "") -> None:
+    """Track the newest inbound context_token (single-user bridge)."""
+    global _latest_context_token, _last_inbound_user
+    if token:
+        _latest_context_token = token
+    if from_user:
+        _last_inbound_user = from_user
+
+
+def get_latest_context_token() -> str:
+    return _latest_context_token
+
+
+def reset_context_token() -> None:
+    """Forget the tracked token (tests / process teardown)."""
+    global _latest_context_token, _last_inbound_user
+    _latest_context_token = ""
+    _last_inbound_user = ""
+
+
+# ---- Persistent outbox -----------------------------------------------------
+
+_OUTBOX_TEXT = "text"
+_OUTBOX_MEDIA = "media"
+
+
+def _outbox_load() -> list:
+    """Read the outbox file; unreadable/corrupt content yields an empty list.
+
+    A corrupt outbox must not brick the bridge, but losing entries silently is
+    worse than logging, so the failure is logged at WARNING.
+    """
+    path = config.pending_reply_path
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning("待发队列读取失败（视为空）: %s", e)
+        return []
+    if not isinstance(data, list):
+        logger.warning("待发队列格式异常（视为空）: %s", type(data).__name__)
+        return []
+    items = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        if kind == _OUTBOX_TEXT and isinstance(entry.get("text"), str):
+            items.append({"kind": _OUTBOX_TEXT, "text": entry["text"]})
+        elif kind == _OUTBOX_MEDIA and isinstance(entry.get("path"), str):
+            items.append({"kind": _OUTBOX_MEDIA, "path": entry["path"]})
+    return items
+
+
+def _outbox_save(items: list) -> None:
+    """Atomically persist the outbox with 0600 perms (best effort)."""
+    path = config.pending_reply_path
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        parent = os.path.dirname(os.path.abspath(path)) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except OSError as e:
+        logger.warning("待发队列写入失败: %s", e)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _outbox_append(item: dict) -> None:
+    """Append one undeliverable payload, applying the count/size caps."""
+    items = _outbox_load()
+    items.append(item)
+    max_items = max(1, int(getattr(config, "pending_reply_max_items", 30) or 30))
+    max_bytes = max(1024, int(getattr(config, "pending_reply_max_bytes", 1024 * 1024) or 1024 * 1024))
+    dropped = 0
+    while len(items) > max_items:
+        items.pop(0)
+        dropped += 1
+    while len(items) > 1 and len(json.dumps(items, ensure_ascii=False).encode("utf-8")) > max_bytes:
+        items.pop(0)
+        dropped += 1
+    if dropped:
+        logger.warning("待发队列超限，丢弃最旧的 %d 条", dropped)
+    _outbox_save(items)
+
+
+async def _deliver_now(client: ILinkClient, item: dict, context_token: str):
+    """Attempt one outbox payload with *context_token*; return a SendResult."""
+    if item.get("kind") == _OUTBOX_MEDIA:
+        return await send_media_to_user(
+            client, item["path"], context_token=context_token
+        )
+    return await send_to_user(client, item.get("text", ""), context_token=context_token)
+
+
+async def flush_pending_replies(client: ILinkClient) -> None:
+    """Try to deliver everything in the outbox with *context_token* (or the
+    newest tracked one). Delivered entries leave the queue; the rest stay.
+
+    Called right after an inbound message passes access control and before its
+    body is handled, so the user sees the backlog (text prefixed with a header
+    line, media in original order) ahead of the new reply.
+    """
+    async with _outbox_lock:
+        items = _outbox_load()
+        if not items:
+            return
+        token = context_token or _latest_context_token
+        if not token:
+            return
+        remaining: list = []
+        first_text_seen = False
+        for idx, item in enumerate(items):
+            payload = item
+            if item.get("kind") == _OUTBOX_TEXT and not first_text_seen:
+                first_text_seen = True
+                payload = {"kind": _OUTBOX_TEXT, "text": f"{_PENDING_FLUSH_HEADER}\n\n{item['text']}"}
+            result = await _deliver_now(client, payload, token)
+            if send_succeeded(result):
+                logger.info("待发队列已冲刷第 %d/%d 条", idx + 1, len(items))
+            else:
+                # Keep this and every later entry untouched: order must not
+                # change, and the token is dead for all of them anyway.
+                remaining.extend(items[idx:])
+                break
+        _outbox_save(remaining)
+        if remaining:
+            logger.warning("待发队列仍有 %d 条未送达", len(remaining))
+
+
+async def send_to_user(
+    client: ILinkClient,
+    text: str,
+    *,
+    context_token: str = "",
+    to_user: str = "",
+    queue_on_failure: bool = True,
+    use_latest_token: bool = True,
+):
+    """Send *text* to the (single) user, preferring the newest context_token.
+
+    Behaviour:
+      * Uses the tracked newest token when one is known.
+      * On TOKEN_INVALID with a token different from the tracked newest one,
+        retries ONCE immediately with the newest token.
+      * Still failing (or no newer token) → the text is appended to the
+        persistent outbox (unless ``queue_on_failure`` is False) so the next
+        inbound message can flush it.
+
+    ``use_latest_token=False`` pins the send to *context_token* and disables the
+    refresh: needed for replies addressed to a sender that failed access control,
+    whose token is deliberately NOT the tracked one.
+
+    Returns the final SendResult (or FAILED when there is nothing to send).
+    """
+    token = context_token
+    newest = _latest_context_token if use_latest_token else ""
+    if newest:
+        token = newest
+    to_user = to_user or _default_reply_to(client)
+    if not to_user or not token:
+        logger.warning("无法回复用户（to_user=%s token=%s）", bool(to_user), bool(token))
+        if text and queue_on_failure and token:
+            _outbox_append({"kind": _OUTBOX_TEXT, "text": text})
+        return SendResult.FAILED
+
+    result = await client.send_message(
+        to_user_id=to_user,
+        text=text,
+        context_token=token,
+        baseurl=client.state.baseurl,
+        bot_token=client.state.bot_token,
+    )
+    if send_succeeded(result) or result is not SendResult.TOKEN_INVALID:
+        return result
+    if newest and token != newest:
+        logger.info("context_token 已失效，用最新 token 重发一次")
+        result = await client.send_message(
+            to_user_id=to_user,
+            text=text,
+            context_token=newest,
+            baseurl=client.state.baseurl,
+            bot_token=client.state.bot_token,
+        )
+        if send_succeeded(result) or result is not SendResult.TOKEN_INVALID:
+            return result
+    if queue_on_failure:
+        logger.warning("回复发送失败（token 失效），已写入待发队列")
+        _outbox_append({"kind": _OUTBOX_TEXT, "text": text})
+    return result
+
+
+async def send_media_to_user(
+    client: ILinkClient,
+    path: str,
+    *,
+    caption: str = "",
+    context_token: str = "",
+    to_user: str = "",
+    queue_on_failure: bool = True,
+):
+    """Send one media file through the same token-refresh + outbox rules."""
+    token = context_token
+    newest = _latest_context_token
+    if newest:
+        token = newest
+    to_user = to_user or _default_reply_to(client)
+    if not to_user or not token:
+        logger.warning("无法发送文件（to_user=%s token=%s）", bool(to_user), bool(token))
+        if queue_on_failure:
+            _outbox_append({"kind": _OUTBOX_MEDIA, "path": path})
+        return SendResult.FAILED
+
+    result = await client.send_media(
+        to_user_id=to_user,
+        baseurl=client.state.baseurl,
+        bot_token=client.state.bot_token,
+        context_token=token,
+        path=path,
+        caption=caption,
+    )
+    if send_succeeded(result) or result is not SendResult.TOKEN_INVALID:
+        return result
+    if newest and token != newest:
+        logger.info("context_token 已失效，用最新 token 重发文件一次")
+        result = await client.send_media(
+            to_user_id=to_user,
+            baseurl=client.state.baseurl,
+            bot_token=client.state.bot_token,
+            context_token=newest,
+            path=path,
+            caption=caption,
+        )
+        if send_succeeded(result) or result is not SendResult.TOKEN_INVALID:
+            return result
+    if queue_on_failure:
+        logger.warning("文件发送失败（token 失效），已写入待发队列: %s", path)
+        _outbox_append({"kind": _OUTBOX_MEDIA, "path": path})
+    return result
+
+
+def _default_reply_to(client: ILinkClient) -> str:
+    """Addressing for sends not tied to a specific inbound message."""
+    return getattr(client, "_reply_to_user", "") or _last_inbound_user
 
 
 async def _progress_notice_watcher(
@@ -233,141 +505,25 @@ async def _progress_notice_watcher(
 
     Bound to the message's own task lifecycle: the caller cancels this watcher
     when the message finishes (success or failure), so it never outlives the
-    task. send_message failures are swallowed to debug — a notice must never
-    break processing or interfere with locks.
+    task. Failures are swallowed to debug — a notice must never break
+    processing. Sent through send_to_user with queueing disabled: a stale
+    "still working" notice must not resurface minutes later.
     """
     try:
         await asyncio.sleep(delay)
         if not context_token or not from_user:
             return
-        await client.send_message(
-            to_user_id=from_user,
-            text=_PROGRESS_NOTICE_TEXT,
+        await send_to_user(
+            client,
+            _PROGRESS_NOTICE_TEXT,
             context_token=context_token,
-            baseurl=client.state.baseurl,
-            bot_token=client.state.bot_token,
+            to_user=from_user,
+            queue_on_failure=False,
         )
     except asyncio.CancelledError:
         raise  # normal path: task finished before the delay
     except Exception as e:
         logger.debug("进度提示发送失败 from=%s: %s", from_user, e)
-
-
-class SlotReacquireTimeout(Exception):
-    """Global concurrency slot could not be re-acquired after a released sleep."""
-
-
-class _GlobalSlot:
-    """Tracks whether the current task holds the process-wide concurrency slot."""
-
-    __slots__ = ("sem", "held")
-
-    def __init__(self, sem: asyncio.Semaphore) -> None:
-        self.sem = sem
-        self.held = True
-
-    async def _reacquire(self) -> None:
-        """Re-acquire the global slot with short timeout + limited retries.
-
-        Leaves ``held=False`` and raises ``SlotReacquireTimeout`` on final
-        failure so the outer ``_safe_process_message`` finally does not
-        double-release a slot we no longer own.
-        """
-        # Defaults match fail-fast spirit; patchable via config for tests/ops.
-        timeout = float(getattr(config, "slot_reacquire_timeout", 0.5) or 0.5)
-        attempts = max(1, int(getattr(config, "slot_reacquire_attempts", 3) or 3))
-        last_exc: BaseException | None = None
-        for i in range(attempts):
-            try:
-                await asyncio.wait_for(self.sem.acquire(), timeout=timeout)
-                self.held = True
-                return
-            except asyncio.TimeoutError as e:
-                last_exc = e
-                logger.warning(
-                    "global slot re-acquire timeout attempt=%d/%d timeout=%.2fs",
-                    i + 1, attempts, timeout,
-                )
-        # held stays False — we released before sleep and never got it back
-        raise SlotReacquireTimeout(
-            f"failed to re-acquire global slot after {attempts} attempt(s)"
-        ) from last_exc
-
-    async def sleep_released(self, seconds: float) -> None:
-        """Sleep without occupying the global slot; re-acquire afterwards.
-
-        Re-acquire is time-bounded (see ``_reacquire``). On timeout, raises
-        ``SlotReacquireTimeout`` with ``held=False`` so callers can return a
-        friendly busy reply and the outer finally will not double-release.
-        """
-        if seconds <= 0:
-            return
-        if self.held:
-            self.sem.release()
-            self.held = False
-            try:
-                await asyncio.sleep(seconds)
-            finally:
-                # Re-acquire even if cancelled so finally of _safe_process_message
-                # does not double-release a slot we no longer own. Timeout → raise
-                # with held=False (no leak, no double release).
-                await self._reacquire()
-        else:
-            await asyncio.sleep(seconds)
-
-
-_global_slot_ctx: contextvars.ContextVar = contextvars.ContextVar(
-    "wechatbridge_global_slot", default=None
-)
-
-
-async def _guard_sleep(seconds: float) -> None:
-    """Sleep; if this task holds the global slot, release it for the wait."""
-    if seconds <= 0:
-        return
-    slot = _global_slot_ctx.get()
-    if slot is not None:
-        await slot.sleep_released(seconds)
-    else:
-        await asyncio.sleep(seconds)
-
-
-async def _await_upstream_preflight(client, from_user: str, context_token: str) -> None:
-    """C + B waits *before* acquiring the global concurrency slot.
-
-    Called from _safe_process_message under the per-user lock so same-user
-    stays serial, but other users can use free slots while we cool down.
-    B still needs *client* to send the 🔔 cooldown notice.
-    """
-    # C: same-user min interval after throttle — silent, no WeChat notice
-    gap = upstream_guard.user_gap_remaining(from_user)
-    if gap > 0:
-        logger.info(
-            "upstream_user_gap user=%s wait=%.1fs (pre-slot)",
-            from_user, gap,
-        )
-        await asyncio.sleep(gap)
-
-    # B: process-wide cooldown — notify, then wait out remaining time
-    cool = upstream_guard.global_remaining()
-    if cool > 0:
-        secs = max(1, int(round(cool)))
-        logger.info(
-            "upstream_global_cooldown user=%s wait=%.1fs (pre-slot)",
-            from_user, cool,
-        )
-        if context_token and from_user:
-            try:
-                await client.send_message(
-                    to_user_id=from_user,
-                    text=format_upstream_cooldown_notice(secs),
-                    context_token=context_token,
-                    baseurl=client.state.baseurl,
-                    bot_token=client.state.bot_token,
-                )
-            except Exception as e:
-                logger.warning("发送上游冷却提示失败: %s", e)
-        await asyncio.sleep(cool)
 
 
 async def _run_llm_with_guard(
@@ -376,113 +532,65 @@ async def _run_llm_with_guard(
     context_token: str,
     prompt: str,
 ) -> tuple[str, list]:
-    """Run LLM with process-wide upstream throttle / jitter protection.
+    """Run the LLM with upstream throttle retry (strategy A).
 
-    Covers all three backends (agy / grok / codex) because they share
-    ``_run_llm`` dispatch. Behaviour (user-facing):
+    ``classify_upstream_failure`` recognises the bridge-formatted 🔔 限流 /
+    额度相关 bubbles; a throttle is retried after ``config.upstream_backoff``
+    up to ``config.upstream_retry_max`` (throttle) /
+    ``config.upstream_quota_retry_max`` (quota) extra times. The “🔔 上游繁忙，
+    正在重试” notice is sent AT MOST ONCE per turn (repeat retries stay silent
+    to avoid spamming the single user).
 
-    - **C** per-user gap after a prior throttle: silent sleep (prefer pre-slot)
-    - **B** global cooldown: 🔔 notice then sleep (prefer pre-slot)
-    - **A** on short-window throttle: 🔔 retry notice + backoff, up to retry_max
-    - **额度相关**: mark cooldown/gap but default 0 extra retries (no CLI spam)
-    - Final throttle text is returned as-is (already 🔔 formatted)
-
-    Sleeps use ``_guard_sleep`` so they do not occupy the global concurrency
-    slot when one is held. Pure local slash commands must not call this helper.
+    Pure local slash commands must not call this helper.
     """
-    # C/B safety net (normally already drained by _await_upstream_preflight
-    # before the global slot was acquired; remaining ≈ 0 in the common path).
-    # Use _guard_sleep so a rare race that re-extends cooldown does not hold
-    # a concurrent slot during the wait.
-    try:
-        gap = upstream_guard.user_gap_remaining(from_user)
-        if gap > 0:
-            logger.info(
-                "upstream_user_gap user=%s wait=%.1fs",
-                from_user, gap,
-            )
-            await _guard_sleep(gap)
+    retry_max = max(0, int(getattr(config, "upstream_retry_max", 2) or 0))
+    quota_retry_max = max(0, int(getattr(config, "upstream_quota_retry_max", 0) or 0))
+    backoff = list(getattr(config, "upstream_backoff", None) or [2, 5, 12])
+    if not backoff:
+        backoff = [2, 5, 12]
+    # Loop bound uses the larger budget; per-kind check decides early exit.
+    total_attempts = max(retry_max, quota_retry_max) + 1
+    reply: str = ""
+    artifacts: list = []
+    retry_notice_sent = False
 
-        cool = upstream_guard.global_remaining()
-        if cool > 0:
-            secs = max(1, int(round(cool)))
-            logger.info(
-                "upstream_global_cooldown user=%s wait=%.1fs",
-                from_user, cool,
-            )
-            # Align with preflight B: notice failure must not abort the wait/retry path
-            if context_token and from_user:
-                try:
-                    await client.send_message(
-                        to_user_id=from_user,
-                        text=format_upstream_cooldown_notice(secs),
-                        context_token=context_token,
-                        baseurl=client.state.baseurl,
-                        bot_token=client.state.bot_token,
-                    )
-                except Exception as e:
-                    logger.warning("发送上游冷却提示失败: %s", e)
-            await _guard_sleep(cool)
+    for attempt in range(total_attempts):
+        reply, artifacts = await _run_llm(prompt)
+        kind = classify_upstream_failure(reply)
+        if kind is None:
+            return reply, artifacts
 
-        retry_max = max(0, int(getattr(config, "upstream_retry_max", 2) or 0))
-        quota_retry_max = max(0, int(getattr(config, "upstream_quota_retry_max", 0) or 0))
-        backoff = list(getattr(config, "upstream_backoff", None) or [2, 5, 12])
-        if not backoff:
-            backoff = [2, 5, 12]
-        # Loop bound uses the larger budget; per-kind check decides early exit.
-        total_attempts = max(retry_max, quota_retry_max) + 1
-        reply: str = ""
-        artifacts: list = []
-
-        for attempt in range(total_attempts):
-            reply, artifacts = await _run_llm(prompt, from_user)
-            kind = classify_upstream_failure(reply)
-            if kind is None:
-                upstream_guard.clear_user_gap(from_user)
-                return reply, artifacts
-
-            backend = _get_backend(from_user)
-            upstream_guard.mark_throttle(from_user)
-            kind_retry_max = quota_retry_max if kind == "quota" else retry_max
-            logger.warning(
-                "upstream_throttle user=%s attempt=%d/%d backend=%s kind=%s",
-                from_user, attempt + 1, kind_retry_max + 1, backend, kind,
-            )
-
-            if attempt >= kind_retry_max:
-                # No more retries for this kind — surface the formatted reply
-                return reply, artifacts
-
-            # A: tell user we're retrying, then backoff (slot released while sleeping)
-            retry_n = attempt + 1  # 1-based among the extra retries
-            wait = float(backoff[min(attempt, len(backoff) - 1)])
-            if context_token and from_user:
-                try:
-                    await client.send_message(
-                        to_user_id=from_user,
-                        text=format_upstream_retry_notice(retry_n, kind_retry_max),
-                        context_token=context_token,
-                        baseurl=client.state.baseurl,
-                        bot_token=client.state.bot_token,
-                    )
-                except Exception as e:
-                    logger.warning("发送上游重试提示失败: %s", e)
-            logger.info(
-                "upstream_retry_backoff user=%s attempt=%d/%d sleep=%.1fs backend=%s kind=%s",
-                from_user, attempt + 1, kind_retry_max + 1, wait, backend, kind,
-            )
-            if wait > 0:
-                await _guard_sleep(wait)
-
-        return reply, artifacts
-    except SlotReacquireTimeout:
-        # Released slot during C/B/A sleep could not be reclaimed — same user-
-        # facing semantics as concurrency-full fail-fast (do not silent-drop).
+        backend = _get_backend()
+        kind_retry_max = quota_retry_max if kind == "quota" else retry_max
         logger.warning(
-            "global slot re-acquire failed during guard user=%s; returning busy reply",
-            from_user,
+            "upstream_throttle user=%s attempt=%d/%d backend=%s kind=%s",
+            from_user, attempt + 1, kind_retry_max + 1, backend, kind,
         )
-        return _BUSY_USER_TEXT, []
+
+        if attempt >= kind_retry_max:
+            # No more retries for this kind — surface the formatted reply
+            return reply, artifacts
+
+        wait = float(backoff[min(attempt, len(backoff) - 1)])
+        if not retry_notice_sent and context_token and from_user:
+            retry_notice_sent = True
+            try:
+                await send_to_user(
+                    client,
+                    format_upstream_retry_notice(attempt + 1, kind_retry_max),
+                    context_token=context_token,
+                    to_user=from_user,
+                )
+            except Exception as e:
+                logger.warning("发送上游重试提示失败: %s", e)
+        logger.info(
+            "upstream_retry_backoff user=%s attempt=%d/%d sleep=%.1fs backend=%s kind=%s",
+            from_user, attempt + 1, kind_retry_max + 1, wait, backend, kind,
+        )
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    return reply, artifacts
 
 
 async def _maybe_handle_price(
@@ -509,14 +617,10 @@ async def _maybe_handle_price(
 
     logger.info("比价触发 from=%s: kind=%s", from_user, trigger["kind"])
     reply = await handle_price_query(trigger)
-    success = await client.send_message(
-        to_user_id=from_user,
-        text=reply,
-        context_token=context_token,
-        baseurl=client.state.baseurl,
-        bot_token=client.state.bot_token,
+    result = await send_to_user(
+        client, reply, context_token=context_token, to_user=from_user
     )
-    if success:
+    if send_succeeded(result):
         logger.info("比价回复已发送到 %s", from_user)
     else:
         logger.warning("比价回复发送失败到 %s", from_user)
@@ -552,7 +656,7 @@ async def _cmd_price(args: str) -> str:
     return await handle_price_query(trigger)
 
 
-async def _handle_slash(client: ILinkClient, text: str, user_id: str, context_token: str):
+async def _handle_slash(client: ILinkClient, text: str, context_token: str):
     """Dispatch slash command to the active backend's handler.
 
     /backend 和 /agent 是元指令，在这里处理，不下发给后端。
@@ -567,13 +671,13 @@ async def _handle_slash(client: ILinkClient, text: str, user_id: str, context_to
     cmd = parts[0].lower() if parts else ""
     args = parts[1] if len(parts) > 1 else ""
 
-    # /backend is a meta-command — switch CLI backend per user
+    # /backend is a meta-command — switch CLI backend (single workspace)
     if cmd == "/backend":
-        return _cmd_backend(args, user_id)
+        return _cmd_backend(args)
 
     # /agent 也在这里处理：统一走 gate_and_run 确认门，不能绕开 is_dangerous
     if cmd == "/agent":
-        return await _cmd_agent(client, args, user_id, context_token)
+        return await _cmd_agent(client, args, context_token)
 
     # /price — bridge-native price lookup (京东联盟 / 大淘客)
     if cmd == "/price":
@@ -582,32 +686,32 @@ async def _handle_slash(client: ILinkClient, text: str, user_id: str, context_to
     if cmd == "/version":
         return (
             f"📦 **版本信息** 📦\n\n当前版本: `{__version__}`\n"
-            f"实例: `{config.instance}`  引擎: `{_get_backend(user_id)}`"
+            f"实例: `{config.instance}`  引擎: `{_get_backend()}`"
         ) + format_update_hint()
 
-    backend = _get_backend(user_id)
+    backend = _get_backend()
     try:
         if backend == "grok":
             from .grok import handle_grok_slash_command
-            return await handle_grok_slash_command(text, user_id)
+            return await handle_grok_slash_command(text)
         elif backend == "codex":
             from .codex import handle_codex_slash_command
-            return await handle_codex_slash_command(text, user_id)
+            return await handle_codex_slash_command(text)
         elif backend == "dsh":
             from .dsh import handle_dsh_slash_command
-            return await handle_dsh_slash_command(text, user_id)
+            return await handle_dsh_slash_command(text)
         elif backend == "pig":
             from .pig import handle_pig_slash_command
-            return await handle_pig_slash_command(text, user_id)
+            return await handle_pig_slash_command(text)
         else:
             from .agy import handle_slash_command
-            return await handle_slash_command(text, user_id)
+            return await handle_slash_command(text)
     except (ImportError, ModuleNotFoundError) as e:
         return format_error("缺少依赖", str(e))
 
 
-def _cmd_backend(args: str, user_id: str) -> str:
-    """Handle /backend <agy|grok|codex> — switch CLI backend per user.
+def _cmd_backend(args: str) -> str:
+    """Handle /backend <agy|grok|codex|dsh|pig> — switch the CLI backend.
 
     Switching restores that backend's remembered model/effort/mode (or empty
     project default on first visit), and resets the conversation so the new
@@ -615,7 +719,7 @@ def _cmd_backend(args: str, user_id: str) -> str:
     """
     name = args.strip().lower()
     if not name:
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         current = prefs.get("backend", config.backend)
         model_label = format_model_label(prefs.get("model", ""))
         if current == "pig" and not prefs.get("model"):
@@ -654,23 +758,23 @@ def _cmd_backend(args: str, user_id: str) -> str:
         except (ImportError, ModuleNotFoundError) as e:
             return format_error("缺少依赖", str(e))
 
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     old, new = switch_backend_prefs(prefs, name)
-    save_prefs(user_id, prefs)
+    save_prefs(prefs)
     model_label = format_model_label(prefs.get("model", ""))
     if new == "pig" and not prefs.get("model"):
         # pig 是单模型后端：空 model 槽展示真实固定模型而非「默认（未指定）」
         model_label = _PIG_MODEL_ID
     # Reset session so new backend starts fresh (only when actually changed)
     if old != new:
-        session_dir = get_session_dir(user_id)
+        session_dir = get_session_dir()
         clear_initialized(session_dir, backend=new)
         # codex 的续聊依赖 .codex_thread_id，切换时一并清掉避免指向旧会话
         if new == "codex":
             _delete_codex_thread_id(session_dir)
         elif new == "dsh":
-            clear_memory(user_id)
-            clear_session_id(user_id)
+            clear_memory()
+            clear_session_id()
         elif new == "pig":
             _pig_clear_sessions(session_dir)
         return (
@@ -685,7 +789,7 @@ def _cmd_backend(args: str, user_id: str) -> str:
     )
 
 
-async def _cmd_agent(client: ILinkClient, args: str, user_id: str, context_token: str):
+async def _cmd_agent(client: ILinkClient, args: str, context_token: str):
     """Handle /agent <名称> <任务> — 调用子助手执行任务。
 
     必须经过 gate_and_run 的危险确认门（历史上后端各自实现时绕过了该检查）。
@@ -705,9 +809,9 @@ async def _cmd_agent(client: ILinkClient, args: str, user_id: str, context_token
         if agent_task
         else f"调用助手「{agent_name}」"
     )
-    logger.info("Agent subcmd: user=%s agent=%s task=%.100s", user_id, agent_name, agent_task)
+    logger.info("Agent subcmd: agent=%s task=%.100s", agent_name, agent_task)
     result = await gate_and_run(
-        client, user_id, context_token, crafted, display_prompt=display,
+        client, _default_reply_to(client), context_token, crafted, display_prompt=display,
     )
     if result is None:
         return _HANDLED  # 已进入危险确认流程
@@ -831,23 +935,21 @@ async def gate_and_run(
     the stored/executed prompt remains ``prompt`` (execution path unchanged).
     """
     if is_dangerous(prompt):
-        expire_at = time.time() + config.pending_confirm_ttl
-        pending_confirms[from_user] = {
-            "prompt": prompt,
-            "expire_at": expire_at,
-            "context_token": context_token,
-        }
+        global pending_confirm
+        pending_confirm = PendingConfirm(
+            prompt=prompt,
+            expire_at=time.time() + config.pending_confirm_ttl,
+        )
         shown = display_prompt if display_prompt is not None else prompt
-        await client.send_message(
-            to_user_id=from_user,
-            text=(
+        await send_to_user(
+            client,
+            (
                 f"⚠️ **危险操作确认** ⚠️\n\n```\n{shown}\n```\n\n"
                 f"- 回复 **{config.confirm_token}** → 执行\n"
                 f"- 回复其他 → 取消"
             ),
             context_token=context_token,
-            baseurl=client.state.baseurl,
-            bot_token=client.state.bot_token,
+            to_user=from_user,
         )
         logger.warning("[AUDIT] dangerous prompt pending confirmation: user=%s prompt=%.200s", from_user, prompt)
         return None
@@ -862,8 +964,8 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
     Bridge-internal credentials, session state, persona files, and multi-hardlink
     files are always rejected even when located inside an allowed root.
     """
-    session_dir = get_session_dir(from_user)
-    backend = _get_backend(from_user)
+    session_dir = get_session_dir()
+    backend = _get_backend()
     add_dirs = []
     if backend == "grok":
         # grok runs with cwd=session_dir, artifacts are under session_dir
@@ -893,9 +995,9 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
     # out-of-bounds paths and symlink escapes must not become artifact allow
     # roots. grok and dsh do not use add-dir.
     if backend in ("codex", "agy", "pig"):
-        prefs = load_prefs(from_user)
+        prefs = load_prefs()
         for d in (prefs.get("add_dirs", []) or [])[:MAX_ADD_DIRS]:
-            ok, resolved = validate_add_dir(d, from_user)
+            ok, resolved = validate_add_dir(d)
             if ok:
                 add_dirs.append(resolved)
 
@@ -904,12 +1006,11 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
         # name is additionally redacted so a live key embedded in the
         # artifact filename cannot ride the notice back (defense in depth
         # on top of format_artifact_send_failure_notice's own redaction).
-        await client.send_message(
-            to_user_id=from_user,
-            text=format_artifact_send_failure_notice(_redact_live_key(name), reason),
+        await send_to_user(
+            client,
+            format_artifact_send_failure_notice(_redact_live_key(name), reason),
             context_token=context_token,
-            baseurl=client.state.baseurl,
-            bot_token=client.state.bot_token,
+            to_user=from_user,
         )
 
     for idx, (art_name, art_path) in enumerate(artifacts):
@@ -926,16 +1027,15 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
             continue
         if idx >= MAX_OUTBOUND_ARTIFACTS_PER_TURN:
             try:
-                await client.send_message(
-                    to_user_id=from_user,
-                    text=(
+                await send_to_user(
+                    client,
+                    (
                         f"🔔 本次共生成 {len(artifacts)} 个文件，"
                         f"已发送前 {MAX_OUTBOUND_ARTIFACTS_PER_TURN} 个；"
                         f"其余文件请让助手打包压缩后再发送。"
                     ),
                     context_token=context_token,
-                    baseurl=client.state.baseurl,
-                    bot_token=client.state.bot_token,
+                    to_user=from_user,
                 )
             except Exception as e:
                 logger.warning("Failed to send artifact-cap notice: %s", e)
@@ -996,23 +1096,20 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                     "Artifact too large (%.1f MB), kept on server: %s",
                     size_mb, art_path,
                 )
-                await client.send_message(
-                    to_user_id=from_user,
-                    text=format_oversized_artifact_notice(art_name, size_mb),
+                await send_to_user(
+                    client,
+                    format_oversized_artifact_notice(art_name, size_mb),
                     context_token=context_token,
-                    baseurl=client.state.baseurl,
-                    bot_token=client.state.bot_token,
+                    to_user=from_user,
                 )
                 continue
-            ok = await client.send_media(
-                to_user_id=from_user,
-                baseurl=client.state.baseurl,
-                bot_token=client.state.bot_token,
+            media_result = await send_media_to_user(
+                client,
+                art_path,
                 context_token=context_token,
-                path=art_path,
-                caption="",
+                to_user=from_user,
             )
-            if ok:
+            if send_succeeded(media_result):
                 logger.info("Artifact sent: %s -> %s", art_name, from_user)
             else:
                 logger.warning("Failed to send artifact: %s", art_name)
@@ -1137,6 +1234,8 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
     Same contract as before: early returns are fine — the caller's finally
     cancels the progress watcher on every path.
     """
+    global pending_confirm
+
     from_user = msg.get("from_user_id", "")
     context_token = msg.get("context_token", "")
     item_list = msg.get("item_list", [])
@@ -1187,52 +1286,60 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
 
     # ---- Whitelist check (before any processing) ----
     if not _sender_allowed(from_user):
-        await client.send_message(
-            to_user_id=from_user,
-            text="⛔ **未授权用户** ⛔\n联系管理员添加白名单。",
+        # Rejected senders never update the tracked token, so pin this reply to
+        # their own context_token (no refresh, no outbox).
+        await send_to_user(
+            client,
+            "⛔ **未授权用户** ⛔\n联系管理员添加白名单。",
             context_token=context_token,
-            baseurl=client.state.baseurl,
-            bot_token=client.state.bot_token,
+            to_user=from_user,
+            queue_on_failure=False,
+            use_latest_token=False,
         )
         logger.warning("拒绝非白名单用户: %s", from_user)
         return
 
     # ---- Admin notification (update available, etc.) ----
-    await maybe_notify_admin(client, from_user, context_token)
+    # Token tracking + outbox flush: this message just passed access control,
+    # so its context_token is the freshest address we have.
+    remember_context_token(context_token, from_user)
+    await flush_pending_replies(client)
+    await maybe_notify_admin(
+        lambda text: send_to_user(
+            client, text, context_token=context_token, to_user=from_user
+        ),
+        from_user,
+    )
 
     # ---- Pending dangerous prompt confirmation ----
     # 确认匹配用文本或语音转写（语音消息也可以回确认口令）
     reply_text = text.strip() or voice_text.strip()
     cancelled_notice = ""
-    pending = pending_confirms.get(from_user)
+    pending = pending_confirm
     if pending:
-        expired = time.time() >= pending["expire_at"]
+        expired = time.time() >= pending.expire_at
         if not expired and reply_text.lower() == config.confirm_token.lower():
             # User confirmed → run pending prompt, send reply, return
             logger.info("[AUDIT] user=%s confirmed dangerous prompt", from_user)
-            # 先删再执行：执行异常也不能让陈旧 pending 被后续消息误触发
-            del pending_confirms[from_user]
+            # 先清再执行：执行异常也不能让陈旧 pending 被后续消息误触发
+            pending_confirm = None
             if image_media or file_media:
                 logger.info("确认回复携带媒体，媒体部分被忽略 from=%s", from_user)
             reply, artifacts = await _run_llm_with_guard(
-                client, from_user, context_token, pending["prompt"],
+                client, from_user, context_token, pending.prompt,
             )
             # Send reply
-            success = await client.send_message(
-                to_user_id=from_user,
-                text=reply,
-                context_token=context_token,
-                baseurl=client.state.baseurl,
-                bot_token=client.state.bot_token,
+            result = await send_to_user(
+                client, reply, context_token=context_token, to_user=from_user
             )
-            if success:
+            if send_succeeded(result):
                 logger.info("回复已发送到 %s", from_user)
             else:
                 logger.warning("回复发送失败到 %s", from_user)
             # Send artifacts
             await send_artifacts_back(client, from_user, context_token, artifacts)
             return
-        del pending_confirms[from_user]
+        pending_confirm = None
         if expired:
             # Expired: don't reply, continue normal flow
             logger.info("[AUDIT] user=%s pending expired, continue normal flow", from_user)
@@ -1243,12 +1350,11 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
         else:
             # User explicitly cancelled: reply cancelled, return
             logger.info("[AUDIT] user=%s cancelled dangerous prompt", from_user)
-            await client.send_message(
-                to_user_id=from_user,
-                text="🚫 **已取消** 🚫",
+            await send_to_user(
+                client,
+                "🚫 **已取消** 🚫",
                 context_token=context_token,
-                baseurl=client.state.baseurl,
-                bot_token=client.state.bot_token,
+                to_user=from_user,
             )
             return
 
@@ -1268,7 +1374,7 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
                 ext = _detect_image_ext(plain_bytes)
 
                 # Save to per-user session images directory
-                images_dir = os.path.join(get_session_dir(from_user), "images")
+                images_dir = os.path.join(get_session_dir(), "images")
                 os.makedirs(images_dir, exist_ok=True)
                 try:
                     os.chmod(images_dir, 0o700)
@@ -1284,11 +1390,11 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
                 )
 
                 # Build prompt: user's caption if present, else default
-                session_dir = get_session_dir(from_user)
+                session_dir = get_session_dir()
                 raw_caption = text.strip()
                 extra_roots = [
-                    r for d in (load_prefs(from_user).get("add_dirs") or [])[:MAX_ADD_DIRS]
-                    for ok_d, r in [validate_add_dir(d, from_user)] if ok_d and r
+                    r for d in (load_prefs().get("add_dirs") or [])[:MAX_ADD_DIRS]
+                    for ok_d, r in [validate_add_dir(d)] if ok_d and r
                 ]
                 prompt = (
                     _sanitize_prompt_at_paths(raw_caption, session_dir, extra_roots=extra_roots)
@@ -1323,7 +1429,7 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
                 plain_bytes = await client.download_and_decrypt_media(file_media)
 
                 # Save to per-user session files directory
-                files_dir = os.path.join(get_session_dir(from_user), "files")
+                files_dir = os.path.join(get_session_dir(), "files")
                 os.makedirs(files_dir, exist_ok=True)
                 try:
                     os.chmod(files_dir, 0o700)
@@ -1340,11 +1446,11 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
                     "文件已保存 %s (%d bytes)", save_path, len(plain_bytes),
                 )
 
-                session_dir = get_session_dir(from_user)
+                session_dir = get_session_dir()
                 raw_caption = text.strip()
                 extra_roots = [
-                    r for d in (load_prefs(from_user).get("add_dirs") or [])[:MAX_ADD_DIRS]
-                    for ok_d, r in [validate_add_dir(d, from_user)] if ok_d and r
+                    r for d in (load_prefs().get("add_dirs") or [])[:MAX_ADD_DIRS]
+                    for ok_d, r in [validate_add_dir(d)] if ok_d and r
                 ]
                 prompt = (
                     _sanitize_prompt_at_paths(raw_caption, session_dir, extra_roots=extra_roots)
@@ -1405,16 +1511,15 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
                 logger.info(
                     "不支持的消息类型 from=%s types=%s", from_user, unsupported_types
                 )
-                await client.send_message(
-                    to_user_id=from_user,
-                    text=(
+                await send_to_user(
+                    client,
+                    (
                         "🔔 **暂不支持该消息类型** 🔔\n\n"
                         "目前支持发送文字、图片、语音（需开启微信语音转文字）和文档文件，"
                         "暂不支持视频、表情包或卡片消息。"
                     ),
                     context_token=context_token,
-                    baseurl=client.state.baseurl,
-                    bot_token=client.state.bot_token,
+                    to_user=from_user,
                 )
             else:
                 logger.debug("Skipping non-text message from %s", from_user)
@@ -1432,7 +1537,7 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
         # Slash command interception
         if text.startswith("/"):
             logger.info("Slash command from=%s: %.200s", from_user, text)
-            handled = await _handle_slash(client, text, from_user, context_token)
+            handled = await _handle_slash(client, text, context_token)
             if handled is _HANDLED:
                 return
             if handled is None:
@@ -1461,18 +1566,17 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
         )
         logger.info("多附件消息 from=%s count=%d", from_user, media_count)
 
-    success = await client.send_message(
-        to_user_id=from_user,
-        text=cancelled_notice + multi_media_notice + reply,
+    result = await send_to_user(
+        client,
+        cancelled_notice + multi_media_notice + reply,
         context_token=context_token,
-        baseurl=client.state.baseurl,
-        bot_token=client.state.bot_token,
+        to_user=from_user,
     )
 
-    if success:
+    if send_succeeded(result):
         logger.info("回复已发送到 %s", from_user)
     else:
-        logger.warning("回复发送失败到 %s", from_user)
+        logger.warning("回复发送失败到 %s（已入待发队列）", from_user)
 
     # ---- Send artifacts back to WeChat ----
     await send_artifacts_back(client, from_user, context_token, artifacts)
@@ -1483,7 +1587,7 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def clean_scratch():
-    """Remove old global scratch files and per-user session media."""
+    """Remove old global scratch files and session workspace media."""
     scratch_dir = config.agy_scratch_dir
     if os.path.isdir(scratch_dir):
         now = time.time()
@@ -1504,9 +1608,8 @@ def clean_scratch():
     removed = clean_session_media()  # images/files + safe session temps (A+C)
     if removed:
         logger.info("Session temp cleanup: removed %d files", removed)
-    # NOTE: _prune_user_locks() must NOT run here — clean_scratch() executes in a
-    # worker thread (asyncio.to_thread) while user_locks is event-loop state.
-    # Callers run the prune synchronously after the to_thread await returns.
+    # NOTE: everything here runs in a worker thread (asyncio.to_thread); only
+    # filesystem state is touched, never event-loop state.
 
 
 # ---------------------------------------------------------------------------
@@ -1519,8 +1622,6 @@ async def periodic_clean_scratch():
             await asyncio.sleep(3600)
             # 同步文件遍历放到线程池，避免阻塞事件循环卡死长轮询心跳
             await asyncio.to_thread(clean_scratch)
-            # user_locks 是事件循环状态：prune 只能在协程里同步做
-            _prune_user_locks()
         except Exception as e:
             logger.exception("periodic_clean_scratch error: %s", e)
 
@@ -1531,8 +1632,6 @@ async def main_loop() -> None:
     _log_access_control_state()
     # 同步文件遍历放到线程池，避免阻塞事件循环
     await asyncio.to_thread(clean_scratch)
-    # user_locks 是事件循环状态：prune 只能在协程里同步做
-    _prune_user_locks()
     if config.update_check_enabled:
         _spawn_bg(update_check_loop())
     _spawn_bg(periodic_clean_scratch())
@@ -1559,6 +1658,18 @@ async def main_loop() -> None:
             baseurl = client.state.baseurl
             bot_token = client.state.bot_token
             logger.info("开始长轮询 iLink 消息 (baseurl=%s)", baseurl)
+
+            # One serial worker per client generation: joining msg_tasks means the
+            # relogin finally block drains/cancels it before client.close().
+            _fail_waiters()
+            worker = asyncio.create_task(_serial_worker(client))
+            msg_tasks.add(worker)
+
+            def _on_worker_done(_t, _tasks=msg_tasks, _w=worker):
+                _tasks.discard(_w)
+                _fail_waiters()
+
+            worker.add_done_callback(_on_worker_done)
 
             # Inner loop: long-poll for messages
             get_updates_buf = ""
@@ -1641,121 +1752,111 @@ async def main_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Per-user async execution lock, global concurrency gate, background spawner
+# Single serial entry point
+#
+# The bridge serves one user, so messages must be handled strictly one at a
+# time. This module owns the ONE entry (`_await_inbox` + `_serialize_lock`) that
+# every inbound message passes through before `process_message`; there is no
+# per-user bucket, no concurrency semaphore and no "busy / queued" reply.
+#
+# Phase 2 (interrupt-and-merge) replaces exactly one thing here: `_await_inbox`
+# becomes the interrupt controller (cancel the running task, merge the pending
+# inbox, re-run). Nothing else may call `process_message` directly, so that swap
+# stays localised — keep the boundary intact.
+#
+# main_loop keeps its own invariants untouched: msg_tasks holds strong refs and
+# is drained (with timeout cancel) before client.close() on relogin.
 # ---------------------------------------------------------------------------
-user_locks: dict = {}
-# Per-user pending-task refcount: +1 before taking the lock, -1 in finally.
-# _prune_user_locks may only remove entries whose count is 0.
-_user_lock_refs: dict = {}
-_global_task_sem: asyncio.Semaphore | None = None
+
+_serialize_lock = asyncio.Lock()
+# Inbox entries are (msg, waiter) pairs; the waiter is the poll-loop task's
+# future. One worker drains it, so the queue is bounded by design and never
+# needs pruning.
+_inbox: deque = deque()
+_inbox_arrived: asyncio.Event | None = None
 
 
-def _get_global_sem() -> asyncio.Semaphore:
-    global _global_task_sem
-    if _global_task_sem is None:
-        n = max(int(config.max_concurrent_tasks), 1)
-        _global_task_sem = asyncio.Semaphore(n)
-    return _global_task_sem
+async def _await_inbox() -> tuple:
+    """Wait for the next inbox entry and remove it.
 
+    Single-consumer by construction (one `_serial_worker`), so clearing the
+    wake-up event only when the inbox is observed empty is enough: every
+    producer append sets it again, so no message can be lost and the worker
+    never busy-spins.
 
-def _prune_user_locks() -> None:
-    """Drop idle per-user locks so the dict does not grow forever.
-
-    Event-loop thread only. A lock counts as busy when it is held OR when any
-    message task for that user is queued waiting for it — the refcount below
-    covers the gap where the previous holder already released but the waiter
-    has not been scheduled yet (``lock.locked()`` is False there, and deleting
-    the lock would let the next message for that user create a fresh lock and
-    break serialization).
+    Phase 2 hook: this is where an interrupt/merge policy will decide whether to
+    keep, coalesce or cancel pending messages. Stage one takes the oldest.
     """
-    idle = [
-        uid for uid, lock in user_locks.items()
-        if not lock.locked() and _user_lock_refs.get(uid, 0) == 0
-    ]
-    for uid in idle:
-        user_locks.pop(uid, None)
+    global _inbox_arrived
+    while True:
+        if _inbox:
+            entry = _inbox.popleft()
+            if not _inbox and _inbox_arrived is not None:
+                _inbox_arrived.clear()
+            return entry
+        if _inbox_arrived is None:
+            _inbox_arrived = asyncio.Event()
+        await _inbox_arrived.wait()
+
+
+def _enqueue_inbox(msg: dict, waiter=None) -> None:
+    """Hand *(msg, waiter)* to the serial worker (called from the poll loop)."""
+    global _inbox_arrived
+    _inbox.append((msg, waiter))
+    if _inbox_arrived is not None:
+        _inbox_arrived.set()
+
+
+def _inbox_size() -> int:
+    """Pending messages (worker waiting or inside process_message)."""
+    return len(_inbox)
 
 
 async def _safe_process_message(client: ILinkClient, msg: dict) -> None:
-    """Run process_message with per-user serial queue then global concurrency.
-
-    Order matters:
-      1) Take per-user lock first — same-user messages queue here and do NOT
-         hold a global slot while waiting for the previous one.
-      2) C (user gap) + B (global cooldown, 🔔) wait *before* the global slot,
-         so multi-user throttle sleeps do not occupy concurrent slots.
-      3) Acquire global semaphore only immediately before process_message.
-      4) Fail-fast (short timeout) if global slots are full; release only if held.
-      5) Bind slot into ContextVar so A retry backoff inside the guard can
-         temporarily release/re-acquire without deadlocking user_lock order.
-
-    Thus one user can occupy at most one global slot at a time; cross-user
-    parallelism is still capped by WECHATBRIDGE_MAX_CONCURRENT.
-    """
-    from_user = msg.get("from_user_id", "")
-    context_token = msg.get("context_token", "")
-    sem = _get_global_sem()
-
-    # Serialize same user first (empty from_user still gets a dedicated lock key)
-    if from_user not in user_locks:
-        user_locks[from_user] = asyncio.Lock()
-
-    _user_lock_refs[from_user] = _user_lock_refs.get(from_user, 0) + 1
+    """Log-and-swallow wrapper: one message failure must never kill the worker."""
     try:
-        # Queue notice: the user lock is held → a previous message for this
-        # user is still running. Tell them once, before waiting on the lock.
-        # Fire-and-forget: a failed notice must never break the queue or the
-        # lock acquisition below.
-        if config.queue_notice and user_locks[from_user].locked():
-            try:
-                if context_token and from_user:
-                    await client.send_message(
-                        to_user_id=from_user,
-                        text=_QUEUE_NOTICE_TEXT,
-                        context_token=context_token,
-                        baseurl=client.state.baseurl,
-                        bot_token=client.state.bot_token,
-                    )
-            except Exception as e:
-                logger.debug("排队提示发送失败 from=%s: %s", from_user, e)
-        async with user_locks[from_user]:
-            # C/B before global slot — do not sleep while holding a concurrent slot
-            await _await_upstream_preflight(client, from_user, context_token)
+        await process_message(client, msg)
+    except Exception as e:
+        logger.exception("处理消息异常 (from=%s): %s", msg.get("from_user_id", ""), e)
 
-            try:
-                await asyncio.wait_for(sem.acquire(), timeout=0.05)
-            except asyncio.TimeoutError:
-                logger.warning("并发已满，拒绝处理 from=%s", from_user)
-                if context_token and from_user:
-                    try:
-                        await client.send_message(
-                            to_user_id=from_user,
-                            text=_BUSY_USER_TEXT,
-                            context_token=context_token,
-                            baseurl=client.state.baseurl,
-                            bot_token=client.state.bot_token,
-                        )
-                    except Exception as e:
-                        logger.warning("发送繁忙提示失败: %s", e)
-                return
 
-            slot = _GlobalSlot(sem)
-            token = _global_slot_ctx.set(slot)
-            try:
-                await process_message(client, msg)
-            except Exception as e:
-                logger.exception("处理消息异常 (from=%s): %s", from_user, e)
-            finally:
-                _global_slot_ctx.reset(token)
-                # Only release if this task still owns the slot (A backoff may have
-                # temporarily released; sleep_released re-acquires before return).
-                if slot.held:
-                    sem.release()
-                    slot.held = False
-    finally:
-        _user_lock_refs[from_user] = _user_lock_refs.get(from_user, 1) - 1
-        if _user_lock_refs.get(from_user, 0) <= 0:
-            _user_lock_refs.pop(from_user, None)
+async def _serial_worker(client: ILinkClient) -> None:
+    """Drain the inbox strictly one message at a time under ``_serialize_lock``.
+
+    Started once per client generation by main_loop and cancelled together with
+    the msg_tasks set on relogin, so it never outlives the client it holds.
+    Every inbox message carries the poll-loop task that awaits its outcome, so
+    ``msg_tasks`` draining still means "all in-flight handling is finished".
+    """
+    while True:
+        msg, waiter = await _await_inbox()
+        try:
+            async with _serialize_lock:
+                await _safe_process_message(client, msg)
+        finally:
+            if waiter is not None and not waiter.done():
+                waiter.set_result(None)
+
+
+async def _enqueue_and_wait(client: ILinkClient, msg: dict) -> None:
+    """Poll-loop side: queue *msg* for the serial worker and await its outcome.
+
+    Awaiting keeps the poll-loop task in ``msg_tasks`` alive for the whole
+    handling, preserving the relogin invariant (drain in-flight work, then
+    close the client). If the worker dies while we wait, ``_fail_waiters``
+    releases us so the poll loop cannot hang.
+    """
+    waiter = asyncio.get_running_loop().create_future()
+    _enqueue_inbox(msg, waiter)
+    await waiter
+
+
+def _fail_waiters() -> None:
+    """Release every queued/being-processed waiter (worker is shutting down)."""
+    for _msg, waiter in list(_inbox):
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+    _inbox.clear()
 
 
 # ---------------------------------------------------------------------------
