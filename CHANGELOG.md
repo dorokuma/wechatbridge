@@ -5,6 +5,37 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-11-29
+
+### Removed
+
+- **删除全部多用户设施（产品事实：该 BOT 永远只服务一个微信用户）**：`user_locks`、`_user_lock_refs`、`_prune_user_locks`（及 `periodic_clean_scratch`、`main_loop` 中的调用）、`_global_task_sem`、`_get_global_sem`、`_GlobalSlot`、`_global_slot_ctx`、`_guard_sleep`、`SlotReacquireTimeout`、`_BUSY_USER_TEXT`、`_QUEUE_NOTICE_TEXT` 与 `_await_upstream_preflight`；`config.py` 删除 `max_concurrent_tasks`、`queue_notice`、`upstream_cooldown`、`upstream_user_gap`、`slot_reacquire_timeout`、`slot_reacquire_attempts` 及对应环境变量（`deploy/wechatbridge.env.example`、README 中英、`deploy/wechatbridge-windows.md` 同步改为「单用户、消息串行处理」表述）。
+- **上游限流删除 B/C 策略**：移除按用户 `user_gap` 与全局冷却 + `format_upstream_cooldown_notice`，`UpstreamGuard` 中仅为 B/C 存在的字段方法一并删除；仅保留 A（识别限流后按 `upstream_backoff` 退避重试，上限 `upstream_retry_max` / `upstream_quota_retry_max`）。
+- **五后端去掉 `user_id` 维度**：`agy`/`grok`/`codex`/`dsh`/`pig` 与 `runner_common` 的 `run_*`、`ensure_user_*`（改名 `ensure_gemini_dir`/`ensure_grok_dir`/`ensure_codex_dir`）、`load_prefs`/`save_prefs`、`validate_add_dir`、`clean_session_data` 等不再接收 `user_id`；`pending_confirms` 由 `dict[user_id]` 改为单一 `Optional[PendingConfirm]`。审计日志仍保留 `user=` 字段。
+- **删除排队/繁忙提示**：同用户排队提示与 queue notice 整体移除，不再有「已加入排队」刷屏。
+
+### Added
+
+- **单一串行消息入口**：`main.py` 以模块级 `_serialize_lock` + `_inbox`/`_await_inbox`/`_enqueue_inbox`/`_serial_worker`/`_enqueue_and_wait` 构成唯一入口，所有入站消息严格串行进入 `process_message`，不并发执行；接口边界已为阶段二「新消息打断并合并重跑」留好替换点（本版不实现打断）。
+- **单一工作区解析（零迁移）**：`runner_common.resolve_workspace_dir` 按 `.workspace` 标记 → 单一历史目录采用 → 多历史目录取最近修改并 warning → 无目录创建 `main` 四级规则解析唯一工作区，并写入/校验 0700 标记文件（拒绝 `..`、绝对路径、软链目标）；`get_session_dir`/`ensure_session_dir`/dsh 状态目录均改为无参数单一解析，不移动任何已有目录（避免 `--continue`/`resume` 丢历史）。
+- **持久化待发队列**：`main.py` 维护进程内最新 `context_token`，所有发送经统一回复辅助函数；`SendResult.TOKEN_INVALID`（ret=-2）时若已有更新 token 立即重发一次，仍失败则入持久化待发队列（实例状态目录、0600、原子写、30 条/1MB 上限，超限丢最旧并 warning）；下一条鉴权通过的消息在处理正文前先冲刷队列（文本加「📮 以下是之前未送达的回复：」前缀，媒体按原序补发）。
+
+### Fixed
+
+- **`_post_sendmessage_with_retry` 区分结果类型**：返回 `SendResult`（`OK`/`TOKEN_INVALID`/`FAILED`），`ret=-2` 判定 token 失效后立即返回、不再用同一旧 token 白重试（东京现场：排队消息用旧 context_token 发送 5 次后永久丢失回复）；其余可重试错误保持指数退避 + jitter。`send_message`/`send_media_message`/`send_media` 透出该结果。sendmessage 类请求改用较短读超时（read=30s），`get_updates` 保持长轮询超时。
+- **`get_updates` 游标防御**：`new_buf` 为 `None`/非字符串时不再抹掉已保存游标。
+- **媒体发送失败不再复用失效 token**：`send_artifacts_back` 的「发送失败」提示走统一回复函数/入队，不再用同一失效 token 重发。
+- **图片/文件分支补 INFO 日志**（收到、保存路径、发送结果），便于线上排障；不打印凭据或 token 明文。
+
+### Security
+
+- 访问控制 `allowed_senders`/`admin_users`/`_sender_allowed` 保留原 fail-closed 语义与校验；`HOME`/cwd=工作区、`sanitize_env`、`is_sensitive_artifact_path`、凭据双根扫描、pig `_check_no_link_or_hardlink` 与 `O_NOFOLLOW`、`_ACTIVE_PIG_SESSIONS` 配平与清理互斥全部保持不退化。
+
+### Tests
+
+- 改写/删除依赖已删设施的用例（`TestPerUserLockContract`→`TestSerialEntryContract`、`TestQueueAndProgressNotice` 的队列部分、`TestRunLlmWithGuard` 的 B/C/槽位用例、`TestUpstreamGuard`→`TestUpstreamRetryClassification`、`TestPreflightBeforeSlot`→删除断言、`TestILinkPostSendmessageRetry` 改断 `SendResult`）。
+- 新增：ret=-2 不重试且判 `TOKEN_INVALID`；A 重试提示每回合最多一次；两消息不并发进入 `process_message`；`/clear` 排在 run 之后；单一工作区四种解析情形与非法标记被拒；待发队列冲刷/出队；`get_updates` null 不抹游标。
+
 ## [1.10.0] - 2026-11-19
 
 ### Added
