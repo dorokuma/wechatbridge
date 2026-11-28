@@ -155,7 +155,7 @@ class GrokRunPromoteTest(unittest.IsolatedAsyncioTestCase):
         os.makedirs(os.path.join(self.session_dir, ".grok"), mode=0o700)
         self._patchers = [
             mock.patch(
-                "wechatbridge.grok.ensure_user_grok", return_value=self.session_dir
+                "wechatbridge.grok.ensure_grok_dir", return_value=self.session_dir
             ),
             mock.patch("wechatbridge.grok._grok_has_credentials", return_value=True),
             mock.patch("wechatbridge.grok.is_dangerous", return_value=False),
@@ -201,9 +201,7 @@ class GrokRunPromoteTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(
                 grok_mod, "_promote_session_auth", return_value=True
             ) as promote:
-                display, artifacts = await grok_mod.run_grok(
-                    "hi", "u1", timeout=30
-                )
+                display, artifacts = await grok_mod.run_grok("hi", timeout=30)
 
         promote.assert_called_once_with(
             os.path.join(self.session_dir, ".grok")
@@ -226,7 +224,7 @@ class GrokRunPromoteTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(
                 grok_mod, "_promote_session_auth", return_value=True
             ) as promote:
-                result = await grok_mod._run_grok_subcommand(["models"], "u1")
+                result = await grok_mod._run_grok_subcommand(["models"])
 
         promote.assert_called_once_with(
             os.path.join(self.session_dir, ".grok")

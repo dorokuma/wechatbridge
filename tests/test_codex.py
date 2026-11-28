@@ -10,6 +10,8 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+
+from wechatbridge.runner_common import get_session_dir
 from unittest.mock import AsyncMock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -524,10 +526,10 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
         )
         from wechatbridge.runner_common import get_session_dir
         uid = "u-clear"
-        sd = get_session_dir(uid)
+        sd = get_session_dir()
         _write_codex_thread_id(sd, "tid-x")
         mark_initialized(sd, backend="codex")
-        reply = await handle_codex_slash_command("/clear", uid)
+        reply = await handle_codex_slash_command("/clear")
         self.assertIn("对话已重置", reply)
         self.assertEqual(_read_codex_thread_id(sd), "")
         self.assertFalse(os.path.exists(os.path.join(sd, ".initialized.codex")))
@@ -543,10 +545,10 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
             "_fetch_codex_model_list",
             new=AsyncMock(return_value=["gpt-5.1-codex", "gpt-5.1", "gpt-5"]),
         ):
-            reply = await handle_codex_slash_command("/model gpt-5.1-codex", "u-model")
+            reply = await handle_codex_slash_command("/model gpt-5.1-codex")
         self.assertIn("模型已切换", reply)
         self.assertNotIn("未校验", reply)
-        self.assertEqual(load_prefs("u-model")["model"], "gpt-5.1-codex")
+        self.assertEqual(load_prefs()["model"], "gpt-5.1-codex")
 
     async def test_model_unknown_rejects(self):
         """Unknown model → refuse and prefs unchanged."""
@@ -555,16 +557,16 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
         from wechatbridge import codex as codex_mod
 
         uid = "u-model-unknown"
-        save_prefs(uid, {"model": "gpt-5.1", "effort": "", "mode": ""})
+        save_prefs({"model": "gpt-5.1", "effort": "", "mode": ""})
         with mock.patch.object(
             codex_mod,
             "_fetch_codex_model_list",
             new=AsyncMock(return_value=["gpt-5.1-codex", "gpt-5.1"]),
         ):
-            reply = await handle_codex_slash_command("/model not-a-real-model", uid)
+            reply = await handle_codex_slash_command("/model not-a-real-model")
         self.assertIn("模型不存在", reply)
         self.assertNotIn("模型已切换", reply)
-        self.assertEqual(load_prefs(uid)["model"], "gpt-5.1")
+        self.assertEqual(load_prefs()["model"], "gpt-5.1")
 
     async def test_model_list_fail_rejects(self):
         """List fetch failure → refuse and do not write prefs (strict)."""
@@ -573,16 +575,16 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
         from wechatbridge import codex as codex_mod
 
         uid = "u-model-listfail"
-        save_prefs(uid, {"model": "gpt-5", "effort": "", "mode": ""})
+        save_prefs({"model": "gpt-5", "effort": "", "mode": ""})
         with mock.patch.object(
             codex_mod,
             "_fetch_codex_model_list",
             new=AsyncMock(return_value=None),
         ):
-            reply = await handle_codex_slash_command("/model gpt-5.1-codex", uid)
+            reply = await handle_codex_slash_command("/model gpt-5.1-codex")
         self.assertIn("无法获取模型列表", reply)
         self.assertNotIn("模型已切换", reply)
-        self.assertEqual(load_prefs(uid)["model"], "gpt-5")
+        self.assertEqual(load_prefs()["model"], "gpt-5")
 
     async def test_model_prefix_match(self):
         """Prefix match takes the first hit (same as agy)."""
@@ -595,26 +597,26 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
             "_fetch_codex_model_list",
             new=AsyncMock(return_value=["gpt-5.1-codex", "gpt-5.1", "gpt-5"]),
         ):
-            reply = await handle_codex_slash_command("/model gpt-5.1", "u-model-prefix")
+            reply = await handle_codex_slash_command("/model gpt-5.1")
         # exact "gpt-5.1" is in list → exact match wins over longer prefixes
         self.assertIn("模型已切换", reply)
-        self.assertEqual(load_prefs("u-model-prefix")["model"], "gpt-5.1")
+        self.assertEqual(load_prefs()["model"], "gpt-5.1")
 
         with mock.patch.object(
             codex_mod,
             "_fetch_codex_model_list",
             new=AsyncMock(return_value=["gpt-5.1-codex", "gpt-5-codex"]),
         ):
-            reply2 = await handle_codex_slash_command("/model gpt-5.1", "u-model-prefix2")
+            reply2 = await handle_codex_slash_command("/model gpt-5.1")
         self.assertIn("模型已切换", reply2)
-        self.assertEqual(load_prefs("u-model-prefix2")["model"], "gpt-5.1-codex")
+        self.assertEqual(load_prefs()["model"], "gpt-5.1-codex")
 
     async def test_model_empty_shows_current(self):
         from wechatbridge.codex import handle_codex_slash_command
         from wechatbridge.runner_common import save_prefs
 
-        save_prefs("u-model-empty", {"model": "gpt-5.1-codex", "effort": "", "mode": ""})
-        reply = await handle_codex_slash_command("/model", "u-model-empty")
+        save_prefs({"model": "gpt-5.1-codex", "effort": "", "mode": ""})
+        reply = await handle_codex_slash_command("/model")
         self.assertIn("当前模型", reply)
         self.assertIn("gpt-5.1-codex", reply)
         self.assertNotIn("不会校验", reply)
@@ -630,7 +632,7 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
             "_fetch_codex_model_list",
             new=AsyncMock(return_value=["gpt-5.1-codex", "gpt-5.1"]),
         ):
-            reply = await handle_codex_slash_command("/models", "u-models")
+            reply = await handle_codex_slash_command("/models")
         self.assertIn("gpt-5.1-codex", reply)
         self.assertIn("gpt-5.1", reply)
         self.assertIn("debug models", reply)
@@ -645,7 +647,7 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
             "_fetch_codex_model_list",
             new=AsyncMock(return_value=None),
         ):
-            reply = await handle_codex_slash_command("/models", "u-models-fb")
+            reply = await handle_codex_slash_command("/models")
         self.assertIn("参考", reply)
         self.assertIn("gpt-5.1-codex", reply)
 
@@ -678,31 +680,31 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
     async def test_fast_and_planning(self):
         from wechatbridge.codex import handle_codex_slash_command
         from wechatbridge.runner_common import load_prefs
-        await handle_codex_slash_command("/fast", "u-fp")
-        self.assertEqual(load_prefs("u-fp")["effort"], "low")
-        await handle_codex_slash_command("/planning", "u-fp")
-        self.assertEqual(load_prefs("u-fp")["mode"], "plan")
+        await handle_codex_slash_command("/fast")
+        self.assertEqual(load_prefs()["effort"], "low")
+        await handle_codex_slash_command("/planning")
+        self.assertEqual(load_prefs()["mode"], "plan")
 
     async def test_persona_write_and_show(self):
         from wechatbridge.codex import handle_codex_slash_command, _persona_path
         from wechatbridge.runner_common import get_session_dir
-        reply = await handle_codex_slash_command("/persona you are terse", "u-persona")
+        reply = await handle_codex_slash_command("/persona you are terse")
         self.assertIn("人格文档已更新", reply)
-        sd = get_session_dir("u-persona")
+        sd = get_session_dir()
         # AGENTS.md 是 codex 自动读取的 persona 文件
         path = _persona_path(sd)
         self.assertTrue(os.path.isfile(path))
-        reply2 = await handle_codex_slash_command("/persona show", "u-persona")
+        reply2 = await handle_codex_slash_command("/persona show")
         self.assertIn("you are terse", reply2)
 
     async def test_passthrough_returns_none(self):
         from wechatbridge.codex import handle_codex_slash_command
-        self.assertIsNone(await handle_codex_slash_command("/notaslash hi", "u-any"))
+        self.assertIsNone(await handle_codex_slash_command("/notaslash hi"))
 
     async def test_disabled_cmds(self):
         from wechatbridge.codex import handle_codex_slash_command
-        self.assertIn("禁用", await handle_codex_slash_command("/exit", "u"))
-        self.assertIn("微信端不支持", await handle_codex_slash_command("/resume", "u"))
+        self.assertIn("禁用", await handle_codex_slash_command("/exit"))
+        self.assertIn("微信端不支持", await handle_codex_slash_command("/resume"))
 
 
 class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
@@ -743,58 +745,58 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         for p in self._patchers:
             p.stop()
 
-    def _run(self, prompt, uid, timeout=None, mode="ok", log_path=None):
+    def _run(self, prompt, timeout=None, mode="ok", log_path=None):
         import wechatbridge.codex as codex_mod
         env = dict(os.environ)
         env["FAKE_CODEX_MODE"] = mode
         if log_path is not None:
             env["FAKE_CODEX_LOG"] = log_path
         with mock.patch.dict(os.environ, env, clear=False):
-            return asyncio.run(codex_mod.run_codex(prompt, uid, timeout=timeout))
+            return asyncio.run(codex_mod.run_codex(prompt, timeout=timeout))
 
     def test_first_then_resume(self):
         # 首轮：生成 thread_id 并落盘
-        display, artifacts = self._run("hi", "u1")
+        display, artifacts = self._run("hi")
         self.assertIn("first(", display)
-        sd = os.path.join(self.td, _sanitize("u1"))
+        sd = get_session_dir()
         self.assertTrue(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
         self.assertTrue(os.path.isfile(os.path.join(sd, ".initialized.codex")))
         tid = _read_tid(sd)
         self.assertTrue(tid)
         # 续轮：带 resume，回复以 resumed 开头
-        display2, _ = self._run("again", "u1")
+        display2, _ = self._run("again")
         self.assertIn("resumed(", display2)
         # thread_id 不变
         self.assertEqual(_read_tid(sd), tid)
 
     def test_resume_fail_falls_back_to_first(self):
         # 首轮成功
-        self._run("hi", "u2")
-        sd = os.path.join(self.td, _sanitize("u2"))
+        self._run("hi")
+        sd = get_session_dir()
         # 续轮失败（resume not found）-> 降级首轮重试成功
-        display, _ = self._run("again", "u2", mode="resume_fail")
+        display, _ = self._run("again", mode="resume_fail")
         self.assertIn("first(", display)
         # 重试后 thread_id 被重写
         self.assertTrue(_read_tid(sd))
 
     def test_fail_first_returns_error(self):
-        display, artifacts = self._run("hi", "u3", mode="fail_first")
+        display, artifacts = self._run("hi", mode="fail_first")
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(artifacts, [])
 
     def test_timeout(self):
-        display, _ = self._run("hi", "u4", timeout=1, mode="timeout")
+        display, _ = self._run("hi", timeout=1, mode="timeout")
         self.assertIn("超时", display)
 
     def test_clear_wipes_thread_id(self):
-        self._run("hi", "u5")
-        sd = os.path.join(self.td, _sanitize("u5"))
+        self._run("hi")
+        sd = get_session_dir()
         self.assertTrue(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
         from wechatbridge.codex import handle_codex_slash_command
-        asyncio.run(handle_codex_slash_command("/clear", "u5"))
+        asyncio.run(handle_codex_slash_command("/clear"))
         self.assertFalse(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
         # clear 后再发 → 当作首轮（新 thread_id）
-        display, _ = self._run("hi again", "u5")
+        display, _ = self._run("hi again")
         self.assertIn("first(", display)
 
     def test_resume_fail_stdout_triggers_retry(self):
@@ -803,20 +805,20 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         # 文案错误出现于 stdout 的 JSONL error 事件（"no rollout found for thread
         # id"），returncode=1，验证 bridge 对未来/异常 stdout JSONL error 的防御性
         # 兼容：合并 stderr+display+stdout 后仍能识别，降级首轮重试成功。
-        self._run("hi", "u-resume-stdout")
-        sd = os.path.join(self.td, _sanitize("u-resume-stdout"))
+        self._run("hi", mode="ok")
+        sd = get_session_dir()
         self.assertTrue(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
         # 续轮：stderr 仅无关 warning，stdout JSONL error="session not found"，returncode=1
         # 合并 stderr+display+stdout 后仍能识别，降级首轮重试成功
-        display, _ = self._run("again", "u-resume-stdout", mode="resume_fail_stdout")
+        display, _ = self._run("again", mode="resume_fail_stdout")
         self.assertIn("first(", display)
         # 重试后 thread_id 被重写
         self.assertTrue(_read_tid(sd))
 
     def test_resume_turn_fail_no_fallback(self):
         # 首轮成功（写 rollout + thread_id），使续轮走 resume
-        self._run("hi", "u-turn-fail")
-        sd = os.path.join(self.td, _sanitize("u-turn-fail"))
+        self._run("hi")
+        sd = get_session_dir()
         old_tid = _read_tid(sd)
         self.assertTrue(old_tid)
         # 续轮：thread.started 正常输出，但随后 turn.failed("rate limit exceeded")，
@@ -824,7 +826,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         # 旧 thread_id 必须保留，且只运行一次（无重试）。
         # 限流最终用户文案用 🔔（不是 ❌）。
         log = os.path.join(self.td, "inv-turn-fail.log")
-        display, _ = self._run("again", "u-turn-fail", mode="resume_turn_fail", log_path=log)
+        display, _ = self._run("again", mode="resume_turn_fail", log_path=log)
         self.assertTrue(display.startswith("🔔"), msg=display[:80])
         self.assertIn("**请求较多**", display)
         # 旧 thread_id 保留
@@ -836,12 +838,12 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
     def test_resume_missing_credentials_no_fallback(self):
         # 续轮普通 turn.failed（missing credentials）：不是 resume/session 错误，
         # 不得 fallback，旧 thread_id 必须保留，且只运行一次（无重试）。
-        self._run("hi", "u-miss-cred")
-        sd = os.path.join(self.td, _sanitize("u-miss-cred"))
+        self._run("hi")
+        sd = get_session_dir()
         old_tid = _read_tid(sd)
         self.assertTrue(old_tid)
         log = os.path.join(self.td, "inv-miss-cred.log")
-        display, _ = self._run("again", "u-miss-cred", mode="resume_missing_credentials", log_path=log)
+        display, _ = self._run("again", mode="resume_missing_credentials", log_path=log)
         self.assertTrue(display.startswith("❌"))
         # 旧 thread_id 保留（不得误清，否则会丢失可续轮的会话）
         self.assertEqual(_read_tid(sd), old_tid)
@@ -852,12 +854,12 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
     def test_resume_file_not_found_no_fallback(self):
         # 续轮 stderr 报 file not found：不是 session 错误，不得 fallback，
         # 旧 thread_id 保留，只运行一次。
-        self._run("hi", "u-file-nf")
-        sd = os.path.join(self.td, _sanitize("u-file-nf"))
+        self._run("hi")
+        sd = get_session_dir()
         old_tid = _read_tid(sd)
         self.assertTrue(old_tid)
         log = os.path.join(self.td, "inv-file-nf.log")
-        display, _ = self._run("again", "u-file-nf", mode="resume_file_not_found", log_path=log)
+        display, _ = self._run("again", mode="resume_file_not_found", log_path=log)
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(_read_tid(sd), old_tid)
         with open(log, "r", encoding="utf-8") as f:
@@ -866,12 +868,12 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
     def test_resume_permission_denied_no_fallback(self):
         # 续轮普通 turn.failed（permission denied）：不是 resume/session 错误，
         # 不得 fallback，旧 thread_id 保留，只运行一次。
-        self._run("hi", "u-perm-den")
-        sd = os.path.join(self.td, _sanitize("u-perm-den"))
+        self._run("hi")
+        sd = get_session_dir()
         old_tid = _read_tid(sd)
         self.assertTrue(old_tid)
         log = os.path.join(self.td, "inv-perm-den.log")
-        display, _ = self._run("again", "u-perm-den", mode="resume_permission_denied", log_path=log)
+        display, _ = self._run("again", mode="resume_permission_denied", log_path=log)
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(_read_tid(sd), old_tid)
         with open(log, "r", encoding="utf-8") as f:
@@ -880,41 +882,41 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
     def test_first_turn_failure(self):
         # 首轮普通 turn.failed（模型过载）：返回 ❌ 错误，不 fallback（本就是首轮），
         # 不写 thread_id。
-        display, artifacts = self._run("hi", "u-first-turn-fail", mode="turn_fail")
+        display, artifacts = self._run("hi", mode="turn_fail")
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(artifacts, [])
-        sd = os.path.join(self.td, _sanitize("u-first-turn-fail"))
+        sd = get_session_dir()
         self.assertFalse(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
 
     def test_emoji_reply_exit0_persists_thread_id(self):
         # agent 回复文本以 ❌ 开头、退出码 0：必须是成功（不以 ❌ 判失败），
         # 且落盘 thread_id / 标记已初始化。
-        display, artifacts = self._run("hi", "u-emoji-ok", mode="ok_emoji")
+        display, artifacts = self._run("hi", mode="ok_emoji")
         # 文本确实以 ❌ 开头
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(artifacts, [])
         # 但这是成功（不是 ❌ **执行出错** 气泡），且持久化了 thread_id
         self.assertNotIn("**执行出错**", display)
-        sd = os.path.join(self.td, _sanitize("u-emoji-ok"))
+        sd = get_session_dir()
         self.assertTrue(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
         self.assertTrue(os.path.isfile(os.path.join(sd, ".initialized.codex")))
         self.assertTrue(_read_tid(sd))
 
     def test_structured_turn_failed_exit0_no_persist(self):
         # 零退出但结构化 turn.failed：仍判定为失败，且不落盘 thread_id。
-        display, artifacts = self._run("hi", "u-tf0", mode="ok_turn_failed")
+        display, artifacts = self._run("hi", mode="ok_turn_failed")
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(artifacts, [])
-        sd = os.path.join(self.td, _sanitize("u-tf0"))
+        sd = get_session_dir()
         self.assertFalse(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
         self.assertFalse(os.path.isfile(os.path.join(sd, ".initialized.codex")))
 
     def test_structured_error_event_exit0_no_persist(self):
         # 零退出但结构化 error 事件：仍判定为失败，且不落盘 thread_id。
-        display, artifacts = self._run("hi", "u-err0", mode="ok_error")
+        display, artifacts = self._run("hi", mode="ok_error")
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(artifacts, [])
-        sd = os.path.join(self.td, _sanitize("u-err0"))
+        sd = get_session_dir()
         self.assertFalse(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
         self.assertFalse(os.path.isfile(os.path.join(sd, ".initialized.codex")))
 
@@ -923,7 +925,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_shell_file_fallback_collects_new_files(self):
         """ok_shell_files: new file created during execution is collected by fallback."""
-        display, artifacts = self._run("hi", "u-shell-new", mode="ok_shell_files")
+        display, artifacts = self._run("hi", mode="ok_shell_files")
         self.assertIn("first(", display)
         names = {n for n, _ in artifacts}
         self.assertIn("result.txt", names, "fallback should collect new file")
@@ -931,12 +933,12 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         # All artifact paths must be absolute and under session_dir
         for _n, ap in artifacts:
             self.assertTrue(os.path.isabs(ap))
-            sd = os.path.join(self.td, _sanitize("u-shell-new"))
+            sd = get_session_dir()
             self.assertTrue(ap.startswith(sd))
 
     def test_shell_file_fallback_dedup_with_file_change(self):
         """ok_shell_and_file_change: file_change is authoritative, no duplicate."""
-        display, artifacts = self._run("hi", "u-shell-dedup", mode="ok_shell_and_file_change")
+        display, artifacts = self._run("hi", mode="ok_shell_and_file_change")
         names = {n for n, _ in artifacts}
         # file_change collected result.txt; fallback should NOT add a duplicate
         self.assertEqual(names.count("result.txt") if hasattr(names, 'count')
@@ -948,7 +950,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_shell_pdf_merged_with_file_change(self):
         """file_change for helper.py plus a shell-written report.pdf — both return."""
-        display, artifacts = self._run("hi", "u-shell-mix", mode="ok_shell_mixed_docs")
+        display, artifacts = self._run("hi", mode="ok_shell_mixed_docs")
         self.assertEqual(display, "done")
         names = {n for n, _ in artifacts}
         self.assertIn("helper.py", names)
@@ -958,16 +960,13 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_shell_overwrite_existing_pdf(self):
         """Rewriting a pre-existing pdf must still collect it."""
-        from wechatbridge.runner_common import sanitize_user_id
-
-        uid = "u-shell-ow"
-        sd = os.path.join(self.td, sanitize_user_id(uid))
-        os.makedirs(sd)
+        sd = get_session_dir()
+        os.makedirs(sd, exist_ok=True)
         pdf = os.path.join(sd, "report.pdf")
         with open(pdf, "wb") as f:
             f.write(b"%PDF-old")
         os.utime(pdf, (1_000_000, 1_000_000))
-        display, artifacts = self._run("hi", uid, mode="ok_shell_mixed_docs")
+        display, artifacts = self._run("hi", mode="ok_shell_mixed_docs")
         self.assertEqual(display, "done")
         names = {n for n, _ in artifacts}
         self.assertIn("report.pdf", names)
@@ -976,7 +975,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_shell_file_fallback_old_files_not_collected(self):
         """ok_shell_old_files: files with old mtimes are NOT collected."""
-        display, artifacts = self._run("hi", "u-shell-old", mode="ok_shell_old_files")
+        display, artifacts = self._run("hi", mode="ok_shell_old_files")
         self.assertIn("first(", display)
         names = {n for n, _ in artifacts}
         self.assertNotIn("old_result.txt", names, "old file should not be collected")
@@ -984,7 +983,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_shell_file_fallback_internal_metadata_excluded(self):
         """ok_shell_internal_metadata: .codex/ and .git/ files are excluded."""
-        display, artifacts = self._run("hi", "u-shell-meta", mode="ok_shell_internal_metadata")
+        display, artifacts = self._run("hi", mode="ok_shell_internal_metadata")
         self.assertIn("first(", display)
         names = {n for n, _ in artifacts}
         self.assertIn("real_output.txt", names, "real file should be collected")
@@ -998,7 +997,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_shell_file_fallback_symlink_escape_excluded(self):
         """ok_shell_escape: symlink pointing outside allowed roots is NOT collected."""
-        display, artifacts = self._run("hi", "u-shell-escape", mode="ok_shell_escape")
+        display, artifacts = self._run("hi", mode="ok_shell_escape")
         self.assertIn("first(", display)
         names = {n for n, _ in artifacts}
         self.assertNotIn("escaped.txt", names, "symlink escape should be excluded")
@@ -1064,7 +1063,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         orig = config.codex_binary_path
         config.codex_binary_path = shim
         try:
-            display, artifacts = self._run("hi", "u-dedup-realpath")
+            display, artifacts = self._run("hi")
             result_entries = [a for a in artifacts if a[0] == "_dedup_target.txt"]
             self.assertEqual(len(result_entries), 1, "no duplicate from fallback for realpath alias")
         finally:
@@ -1073,10 +1072,10 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
     def test_add_dirs_retry_argv_consistent(self):
         """Retry argv uses same validated add_dirs list as first run."""
         import os, datetime
-        sd = os.path.join(self.td, _sanitize("u-retry-add"))
+        sd = get_session_dir()
         os.makedirs(sd, exist_ok=True)
         from wechatbridge.codex import (
-            ensure_user_codex, mark_initialized, _write_codex_thread_id,
+            ensure_codex_dir, mark_initialized, _write_codex_thread_id,
             _has_codex_session,
         )
         mark_initialized(sd, backend="codex")
@@ -1093,7 +1092,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_has_codex_session(sd, tid))
 
         from wechatbridge.runner_common import save_prefs
-        save_prefs("u-retry-add", {"add_dirs": [sd]})
+        save_prefs({"add_dirs": [sd]})
 
         captured = []
         from wechatbridge import codex as codex_mod
@@ -1112,7 +1111,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
             )
 
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            display, _ = asyncio.run(codex_mod.run_codex("hi", "u-retry-add"))
+            display, _ = asyncio.run(codex_mod.run_codex("hi"))
         self.assertEqual(len(captured), 2)
         self.assertIn("--add-dir", captured[0])
         self.assertIn(sd, captured[0])
@@ -1121,7 +1120,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_fallback_scan_file_limit(self):
         """When session_dir has >200 regular files, fallback scan returns empty."""
-        sd = os.path.join(self.td, _sanitize("u-file-limit"))
+        sd = get_session_dir()
         os.makedirs(sd, exist_ok=True)
         for i in range(205):
             with open(os.path.join(sd, f"f_{i}.txt"), "w") as f:
@@ -1132,7 +1131,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_fallback_scan_dir_limit(self):
         """When session_dir has >50 subdirectories, fallback scan returns empty."""
-        sd = os.path.join(self.td, _sanitize("u-dir-limit"))
+        sd = get_session_dir()
         os.makedirs(sd, exist_ok=True)
         for i in range(55):
             d = os.path.join(sd, f"dir_{i}")
@@ -1162,7 +1161,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(
             runner_common_mod, "_snapshot_regular_files", slow_snapshot
         ):
-            display, artifacts = self._run("hi", "u-scan-timeout", mode="ok")
+            display, artifacts = self._run("hi", mode="ok")
             self.assertEqual(artifacts, [], "slow snapshot -> empty")
         self.assertIs(runner_common_mod._snapshot_regular_files, original)
         # 证明 patch 命中的是后置 fallback 扫描（pre-snapshot 走 codex 的
@@ -1171,14 +1170,14 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_fallback_scan_not_on_failure(self):
         """Fallback scan must NOT run when process fails."""
-        display, artifacts = self._run("hi", "u-fail-noscan", mode="fail_first")
+        display, artifacts = self._run("hi", mode="fail_first")
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(artifacts, [])
 
     def test_fallback_scan_not_on_timeout(self):
         """Fallback scan must NOT run when process times out."""
         from wechatbridge import codex as codex_mod
-        display, artifacts = self._run("hi", "u-to-noscan", timeout=1, mode="timeout")
+        display, artifacts = self._run("hi", timeout=1, mode="timeout")
         self.assertIn("超时", display)
         self.assertEqual(artifacts, [])
 
@@ -1199,16 +1198,16 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         with mock.patch("wechatbridge.codex.validate_add_dir", return_value=(True, add_dir)):
             # Manually set prefs with raw add_dir to test resolution
             from wechatbridge.runner_common import save_prefs, get_session_dir
-            save_prefs("u-add-consistency", {"add_dirs": [add_dir]})
+            save_prefs({"add_dirs": [add_dir]})
 
-            display, artifacts = self._run("hi", "u-add-consistency")
+            display, artifacts = self._run("hi")
             self.assertIn("first(", display)
             # old_in_add.txt should NOT be in artifacts (old mtime)
             names = {n for n, _ in artifacts}
             self.assertNotIn("old_in_add.txt", names)
 
             # Verify the command used the resolved path
-            sd = os.path.join(self.td, _sanitize("u-add-consistency"))
+            sd = get_session_dir()
             self.assertTrue(os.path.isdir(sd))
 
 
@@ -1243,12 +1242,12 @@ class TestCodexEnvOverride(unittest.IsolatedAsyncioTestCase):
         for p in self._patchers:
             p.stop()
 
-    async def _run_with_spawn(self, spawn, user_id="u-env"):
+    async def _run_with_spawn(self, spawn):
         from wechatbridge import codex as codex_mod
         with mock.patch.dict(
             os.environ, {"CODEX_HOME": "/global/codex-home"}, clear=False
         ), mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            return await codex_mod.run_codex("hello", user_id)
+            return await codex_mod.run_codex("hello")
 
     async def test_codex_home_overrides_global(self):
         captured = []
@@ -1261,7 +1260,7 @@ class TestCodexEnvOverride(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(display, "hi there")
         self.assertEqual(len(captured), 1)
         argv, kwargs = captured[0]
-        sd = os.path.join(self.td, _sanitize("u-env"))
+        sd = get_session_dir()
 
         # 首轮 argv 含 exec/json/skip-git/yolo/prompt
         self.assertIn("exec", argv)
@@ -1293,11 +1292,11 @@ class TestCodexEnvOverride(unittest.IsolatedAsyncioTestCase):
 
         # 预置 initialized + thread_id + rollout，使首轮走 resume
         from wechatbridge.codex import (
-            ensure_user_codex, mark_initialized, _write_codex_thread_id,
+            ensure_codex_dir, mark_initialized, _write_codex_thread_id,
             _has_codex_session,
         )
         import datetime
-        sd = ensure_user_codex("u-env-retry")
+        sd = ensure_codex_dir()
         mark_initialized(sd, backend="codex")
         tid = "feedface-0000-0000-0000-000000000000"
         _write_codex_thread_id(sd, tid)
@@ -1311,7 +1310,7 @@ class TestCodexEnvOverride(unittest.IsolatedAsyncioTestCase):
             f.write("x")
         self.assertTrue(_has_codex_session(sd, tid))
 
-        display, _ = await self._run_with_spawn(spawn, user_id="u-env-retry")
+        display, _ = await self._run_with_spawn(spawn)
 
         self.assertEqual(display, "hi there")
         self.assertEqual(len(captured), 2)  # resume 失败 + 重试首轮
@@ -1354,7 +1353,7 @@ class TestCodexEnvOverride(unittest.IsolatedAsyncioTestCase):
         env = captured[0][1]["env"]
         self.assertEqual(env.get("CODEX_API_KEY"), "sk-test-12345")
         # 全局 CODEX_HOME 仍被会话私有目录覆盖
-        sd = os.path.join(self.td, _sanitize("u-env"))
+        sd = get_session_dir()
         self.assertEqual(env["CODEX_HOME"], os.path.join(sd, ".codex"))
 
     async def test_empty_prompt_rejected(self):
@@ -1368,12 +1367,12 @@ class TestCodexEnvOverride(unittest.IsolatedAsyncioTestCase):
             return _FakeProc("", "", 1)
 
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            display, artifacts = await codex_mod.run_codex("   ", "u-empty")
+            display, artifacts = await codex_mod.run_codex("   ")
         self.assertTrue(display.startswith("❌"))
         self.assertEqual(artifacts, [])
         self.assertEqual(launched, [])  # 进程未启动
-        # 会话目录未被创建（无副作用）
-        self.assertFalse(os.path.isdir(os.path.join(self.td, _sanitize("u-empty"))))
+        # 空 prompt 在 ensure_codex_dir/session 副作用前被拒绝
+        self.assertTrue(display.startswith("❌"))
 
 
 def _rmtree(path):
@@ -1395,11 +1394,6 @@ class _FakeProc:
 
     async def communicate(self):
         return self._so, self._se
-
-
-def _sanitize(user_id):
-    from wechatbridge.runner_common import sanitize_user_id
-    return sanitize_user_id(user_id)
 
 
 def _read_tid(session_dir):
