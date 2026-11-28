@@ -40,7 +40,7 @@ flowchart LR
 | 🔀 **5 套后端热切换** | `/backend` 在 `agy` / `codex` / `grok` / `dsh` / `pig` 间秒切——免重启，工作区与历史按微信用户隔离 |
 | 🎤 **全媒体双向收发** | 语音自动转文字、图片/文件直喂 Agent、AI 生成的文件经加密 CDN 自动发回微信（默认上限 100MB） |
 | 🛡️ **高危命令闸门** | 仅对**你发的 prompt** 做关键词检查（`rm -rf /`、`mkfs`…），命中需回复确认口令才放行——不拦截 Agent 随后自行发起的工具执行，只适合可信用户 |
-| ⚡ **并发与小内存友好** | 单用户串行队列、全局并发上限、内置 systemd cgroup 内存保护模板 |
+| ⚡ **并发与小内存友好** | 单用户串行队列、内置 systemd cgroup 内存保护模板 |
 | 🐍 **一条命令装好** | 纯 Python，`pipx` / `uv` 或源码启动都行；二维码过期自动刷新不退出 |
 
 ## 快速开始
@@ -152,8 +152,6 @@ wechatbridge
 | `AGY_TIMEOUT` | `600` | CLI 执行超时秒数（agy / grok / codex） |
 | `WECHATBRIDGE_MAX_OUTBOUND_BYTES` | `104857600` | 回传微信文件大小上限（100 MB） |
 | `WECHATBRIDGE_MAX_INBOUND_BYTES` | `20971520` | 入站图片/文件下载后上限（20 MB） |
-| `WECHATBRIDGE_MAX_CONCURRENT` | `4` | 全局并发处理上限；同用户串行且排队不占槽；满了回「忙」——小内存主机调大内存上限前先调小此项 |
-| `WECHATBRIDGE_QUEUE_NOTICE` | `true` | 同用户上一条仍在处理时发一次「已加入排队」提示 |
 | `WECHATBRIDGE_PROGRESS_NOTICE` | `true` | 处理超过 `WECHATBRIDGE_PROGRESS_NOTICE_DELAY` 秒发一次「仍在处理中」提示 |
 | `WECHATBRIDGE_PROGRESS_NOTICE_DELAY` | `30` | 进度提示触发阈值（秒） |
 | `WECHATBRIDGE_CONFIRM_TOKEN` | `y` | 危险闸门确认口令 |
@@ -233,7 +231,7 @@ MemoryMax=512M
   sudo systemctl daemon-reload && sudo systemctl restart wechatbridge@bot2
   systemctl show wechatbridge@bot2 -p MemoryHigh,MemoryMax
   ```
-- **注意联动：** 多条重型任务并发会成倍放大子进程内存——小内存主机先把 `WECHATBRIDGE_MAX_CONCURRENT` 调小再考虑加内存。别收紧 `MemorySwapMax`，swap 余量是承压时的缓冲。单实例部署用同样的内置上限，drop-in 放 `/etc/systemd/system/wechatbridge.service.d/`。cgroup 上限只有 Linux systemd 有，macOS launchd 和 Windows 任务计划没有等价物。
+- **注意联动：** 单条重型任务仍会成倍放大子进程内存——小内存主机先把 `WECHATBRIDGE_MAX_INBOUND_BYTES` 调小，并用 `WECHATBRIDGE_PROGRESS_NOTICE` 观察处理进度，别同时堆多条任务。别收紧 `MemorySwapMax`，swap 余量是承压时的缓冲。单实例部署用同样的内置上限，drop-in 放 `/etc/systemd/system/wechatbridge.service.d/`。cgroup 上限只有 Linux systemd 有，macOS launchd 和 Windows 任务计划没有等价物。
 
 **macOS（launchd）：**
 
@@ -262,7 +260,7 @@ launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist
 - **危险闸门是关键词匹配**，不识别意图。默认盯 `rm -rf /`、管道进 shell、`mkfs`、`format c:` 和少量重型中文句式——一个单独的「删除」*不会*拦。列表用 `WECHATBRIDGE_CONFIRM_KEYWORDS` 自定义；确认口令 `WECHATBRIDGE_CONFIRM_TOKEN`（默认 `y`），时限 `WECHATBRIDGE_PENDING_TTL`。
 - **入站媒体：** 大小上限（默认 20 MB）、流式下载、CDN 域名白名单、AES-128-ECB 解密；缺 `aes_key` 会明确报错。
 - **出站产物：** 只从用户允许目录发出，经 `realpath` 校验，不超过 `WECHATBRIDGE_MAX_OUTBOUND_BYTES`。凭据扫描还会拦下含宿主 OAuth token 或 `MAGPIE_API_KEY` 内容的文件。
-- **并发：** 全局槽上限（`WECHATBRIDGE_MAX_CONCURRENT`，默认 4）；排队不占槽，不同用户并行。
+- **并发：** 严格串行——桥只服务一个用户，消息一条条处理（排队的消息等上一条跑完，不再回「忙」）。
 - **隔离：** 每个用户的子进程 `HOME`（Windows 另设 `USERPROFILE`）指到其会话目录；常见密钥类环境变量在拉起子进程前剥掉。
 - **清理：** 会话临时文件与对话历史用不同 TTL（`WECHATBRIDGE_SESSION_RETENTION_DAYS`、`WECHATBRIDGE_HISTORY_RETENTION_DAYS`）；偏好和登录态不按此删。运行目录倾向 `0700`，token/二维码倾向 `0600`（Unix；Windows 依赖 NTFS ACL）。
 - **长回复**按字数切块（`WECHATBRIDGE_MESSAGE_CHUNK`，默认 2000 字符）。

@@ -201,7 +201,8 @@ class AppConfig:
     # iLink base URL (no trailing slash)
     ilink_base_url: str = os.getenv("ILINK_BASE_URL", "https://ilinkai.weixin.qq.com")
 
-    # Active CLI backend: "agy", "grok", "codex", "dsh", or "pig" (global default, can be overridden per-user via /backend)
+    # Active CLI backend: "agy", "grok", "codex", "dsh", or "pig"
+    # (global default; /backend writes the single-workspace preference)
     backend: str = os.getenv("WECHATBRIDGE_BACKEND", "agy").lower()
     if backend not in ("agy", "grok", "codex", "dsh", "pig"):
         logger.warning("Unknown backend %r, falling back to 'agy'", backend)
@@ -260,7 +261,7 @@ class AppConfig:
     # True persistent-session mode for the dsh backend (codex-style resume).
     # Requires the headless profile to mount the dsh-bridge-runner plugin
     # (reads DSH_BRIDGE_SESSION_ID / DSH_BRIDGE_TASK from the environment).
-    # Each WeChat user keeps one dsh session id; every message RESUMES the same
+    # The single user keeps one dsh session id; every message RESUMES the same
     # session, so context accumulates without a window. /clear starts a fresh
     # session. When enabled, the windowed memory injection above is skipped.
     dsh_resume: bool = os.getenv("WECHATBRIDGE_DSH_RESUME", "false").lower() == "true"
@@ -335,10 +336,6 @@ class AppConfig:
     # Maximum inbound image/file size after download (bytes) — default 20 MB
     max_inbound_file_bytes: int = _env_int("WECHATBRIDGE_MAX_INBOUND_BYTES", 20 * 1024 * 1024)
 
-    # Global concurrent process_message slots. Same user serializes first and
-    # does not hold a slot while waiting on their previous message; extras get a busy reply.
-    max_concurrent_tasks: int = _env_int("WECHATBRIDGE_MAX_CONCURRENT", 4)
-
     # WeChat text chunk size (characters) when splitting long replies
     message_chunk_chars: int = _env_int("WECHATBRIDGE_MESSAGE_CHUNK", 2000)
 
@@ -392,32 +389,31 @@ class AppConfig:
     confirm_token: str = os.getenv("WECHATBRIDGE_CONFIRM_TOKEN", "y")
 
     # UX notices (default ON; set "0"/"false"/"no" to disable)
-    # Queue notice: when a user's previous message is still running, later
-    # messages get a one-shot "queued" notice before waiting on the user lock.
-    queue_notice: bool = os.getenv("WECHATBRIDGE_QUEUE_NOTICE", "true").lower() not in ("0", "false", "no")
     # Progress notice: after a single message runs longer than
     # progress_notice_delay seconds, send a one-shot "still working" notice.
     progress_notice: bool = os.getenv("WECHATBRIDGE_PROGRESS_NOTICE", "true").lower() not in ("0", "false", "no")
     progress_notice_delay: float = _env_float("WECHATBRIDGE_PROGRESS_NOTICE_DELAY", 30.0)
 
-    # Upstream throttle guard (process-wide, covers agy/grok/codex)
+    # Upstream throttle retries (A): the only remaining throttle mechanism in a
+    # single-user, strictly serial pipeline. classify_upstream_failure() decides
+    # whether a reply is a throttle/quota notice and the run is retried after a
+    # backoff sleep.
     # Extra retries after the first attempt for short-window throttle (default 2 → 3 total)
     upstream_retry_max: int = _env_int("WECHATBRIDGE_UPSTREAM_RETRY_MAX", 2)
-    # Extra retries for 额度相关 (default 0 — mark cooldown/gap but do not spam CLI)
+    # Extra retries for 额度相关 (default 0 — do not spam CLI)
     upstream_quota_retry_max: int = _env_int("WECHATBRIDGE_UPSTREAM_QUOTA_RETRY_MAX", 0)
     # Per-retry backoff seconds (indexed by failed attempt 0,1,2,…)
     upstream_backoff: list = _env_int_list("WECHATBRIDGE_UPSTREAM_BACKOFF", "2,5,12")
-    # Global cooldown after any throttle signal (seconds)
-    upstream_cooldown: int = _env_int("WECHATBRIDGE_UPSTREAM_COOLDOWN", 20)
-    # Per-user silent gap after throttle (seconds); no WeChat notice while waiting
-    upstream_user_gap: int = _env_int("WECHATBRIDGE_UPSTREAM_USER_GAP", 10)
 
-    # After A/B/C released-sleep, re-acquire the global concurrency slot with a
-    # short timeout (seconds) and limited attempts. Better than sleeping while
-    # holding the slot; on final timeout the user gets the same busy reply as
-    # initial fail-fast concurrency full.
-    slot_reacquire_timeout: float = _env_float("WECHATBRIDGE_SLOT_REACQUIRE_TIMEOUT", 0.5)
-    slot_reacquire_attempts: int = _env_int("WECHATBRIDGE_SLOT_REACQUIRE_ATTEMPTS", 3)
+    # Persistent outbox for replies that iLink refused (expired context_token).
+    # Flushed with the newest context_token when the next inbound message lands.
+    pending_reply_path: str = os.getenv(
+        "WECHATBRIDGE_PENDING_REPLY_FILE",
+        os.path.join(_instance_data_dir, "pending_replies.json"),
+    )
+    # Outbox caps: oldest entries are dropped (with a WARNING) past either one.
+    pending_reply_max_items: int = _env_int("WECHATBRIDGE_PENDING_REPLY_MAX_ITEMS", 30)
+    pending_reply_max_bytes: int = _env_int("WECHATBRIDGE_PENDING_REPLY_MAX_BYTES", 1024 * 1024)
 
 
 config = AppConfig()
@@ -429,6 +425,7 @@ def ensure_runtime_dirs() -> None:
         _instance_data_dir,
         config.session_base_dir,
         os.path.dirname(os.path.abspath(config.state_file_path)) or ".",
+        os.path.dirname(os.path.abspath(config.pending_reply_path)) or ".",
         os.path.dirname(os.path.abspath(config.qrcode_png_path)) or ".",
         os.path.dirname(os.path.abspath(config.qrcode_url_path)) or ".",
     }

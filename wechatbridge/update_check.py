@@ -130,8 +130,12 @@ def format_update_hint() -> str:
 # Admin notification
 # ---------------------------------------------------------------------------
 
-async def maybe_notify_admin(client, from_user: str, context_token: str) -> None:
-    """If an update is available and ``from_user`` is an admin, send a WeChat notification.
+async def maybe_notify_admin(send, from_user: str) -> None:
+    """If an update is available and ``from_user`` is an admin, notify them.
+
+    ``send`` is the caller's text-send coroutine (``main.send_to_user`` in
+    production): update_check stays free of iLink addressing so every user-facing
+    send goes through the single reply helper (latest context_token + outbox).
 
     Each admin is only notified once per process lifetime (tracked in
     ``_notified_admins``). On send failure, the admin is removed from the set
@@ -158,14 +162,8 @@ async def maybe_notify_admin(client, from_user: str, context_token: str) -> None
     )
 
     try:
-        success = await client.send_message(
-            to_user_id=from_user,
-            text=text,
-            context_token=context_token,
-            baseurl=client.state.baseurl,
-            bot_token=client.state.bot_token,
-        )
-        if success:
+        result = await send(text)
+        if send_succeeded(result):
             logger.info("已向管理员 %s 发送版本更新通知", from_user)
         else:
             logger.warning("向管理员 %s 发送版本更新通知失败", from_user)
