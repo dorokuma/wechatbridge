@@ -51,3 +51,5 @@ qrcode*.png
 .prelog_backup/
 qrcode_ascii.txt
 
+.agents/notes/
+
