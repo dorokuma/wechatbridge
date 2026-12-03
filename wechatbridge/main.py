@@ -1428,7 +1428,8 @@ async def _process_batch_body(
 
     media_indices = [
         i for i, p in enumerate(prepared)
-        if (p["image"] and p["image"].get("aes_key")) or (p["file"] and p["file"].get("aes_key"))
+        if (p["image"] and p["image"].get("aes_key"))
+        or (not p["image"] and p["file"] and p["file"].get("aes_key"))
     ]
     sem = asyncio.Semaphore(_BATCH_MEDIA_DOWNLOAD_CONCURRENCY)
     tasks: dict = {}
@@ -1489,7 +1490,16 @@ async def _process_batch_body(
                 errors.append("部分图片信息不完整，请重新发送。")
                 continue
             try:
-                save_path, nbytes, ext = p["result"]
+                res = p["result"]
+                # A failed download stores the exception object itself. Raise it
+                # BEFORE tuple-unpacking, otherwise unpacking a BaseException
+                # raises TypeError and the real error (e.g. ValueError "过大")
+                # is swallowed. Non-Exception BaseExceptions (CancelledError,
+                # KeyboardInterrupt) propagate outward instead of being eaten
+                # by the `except Exception` below.
+                if isinstance(res, BaseException):
+                    raise res
+                save_path, nbytes, ext = res
                 logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
                 image_count += 1
                 if text.strip():
@@ -1508,7 +1518,10 @@ async def _process_batch_body(
                 errors.append("部分文件信息不完整，请重新发送。")
                 continue
             try:
-                save_path, nbytes, ext = p["result"]
+                res = p["result"]
+                if isinstance(res, BaseException):
+                    raise res
+                save_path, nbytes, ext = res
                 logger.info("批量文件已保存 %s (%d bytes)", save_path, nbytes)
                 file_count += 1
                 if text.strip():

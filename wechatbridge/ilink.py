@@ -1089,7 +1089,7 @@ class ILinkClient:
         # Large payloads are decrypted off-loop to keep long-poll responsive.
         if enc_len > 65536:
             plaintext = await asyncio.to_thread(
-                _decrypt_aes_ecb_stream, buf, key, True
+                _decrypt_aes_ecb_stream, buf, key, clear_source=True
             )
         else:
             plaintext = _decrypt_aes_ecb_stream(buf, key, clear_source=True)

@@ -564,6 +564,14 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
     if not since or not session_dir or not os.path.isdir(session_dir):
         return []
 
+    # Callers may pass a symlink *alias* of the session dir (e.g. a worktree
+    # path). The fd-anchored walk opens via O_NOFOLLOW and therefore refuses a
+    # symlink root, while `_consider` compares realpaths. Normalize once at the
+    # entry so both the comparison and the os.walk fallback operate on the real
+    # directory: an alias must recover the same artifacts as the real path.
+    sess_real = os.path.realpath(session_dir)
+    session_dir = sess_real
+
     artifacts = []
     seen = set()
     cutoff = since - 2.0
@@ -624,8 +632,11 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
                     if dir_count > max_dirs or time.monotonic() - t_start > max_scan_time:
                         aborted = True
                         break
-                with os.scandir(dfd) as it:
-                    entries = list(it)
+                try:
+                    with os.scandir(dfd) as it:
+                        entries = list(it)
+                except OSError:
+                    continue  # unreadable subdir — skip, never escape the walker
                 for entry in entries:
                     name = entry.name
                     if name in _GROK_SKIP_FILE_NAMES or name.startswith(".initialized."):

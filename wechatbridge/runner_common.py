@@ -394,15 +394,21 @@ def _redact_live_key(text: str) -> str:
 _KEY_SCAN_CHUNK = 1024 * 1024
 
 
-def _file_contains_live_key(path: str, max_bytes: int) -> bool:
-    """True if file *path* contains a live Magpie API key in its first
-    *max_bytes*, streamed in chunks so very large artifacts (up to the
-    outbound send cap) are still scanned. A straddling key at a chunk
-    boundary is caught via an overlap window sized to the longest key.
+def _file_contains_live_key(path: str, max_bytes: int) -> bool | None:
+    """Tri-state live-key scan: True = key found, False = scanned clean,
+    None = the file could not be read (``OSError``, e.g. EMFILE).
 
-    Uses one preallocated ``bytearray`` + ``readinto`` + in-place ``find`` so a
-    100 MiB artifact never allocates a second full-size copy. Only the trailing
-    ``overlap`` bytes are copied forward between iterations.
+    Distinguishing "confirmed clean" (False) from "read failed" (None) is
+    essential: the caller only promotes a clean fingerprint to
+    ``_LIVE_KEY_CLEAN_CACHE`` on False, so a transient read failure can never
+    poison the cache into declaring an unreadable artifact clean.
+
+    Streamed in chunks so very large artifacts (up to the outbound send cap)
+    are still scanned. A straddling key at a chunk boundary is caught via an
+    overlap window sized to the longest key. Uses one preallocated
+    ``bytearray`` + ``readinto`` + in-place ``find`` so a 100 MiB artifact never
+    allocates a second full-size copy; only the trailing ``overlap`` bytes are
+    copied forward between iterations.
     """
     keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
     if not keys:
@@ -430,7 +436,7 @@ def _file_contains_live_key(path: str, max_bytes: int) -> bool:
                 else:
                     tail_len = valid_len if valid_len <= overlap else 0
     except OSError:
-        return False
+        return None  # read failed — never cache this as "clean"
     finally:
         mv.release()
     return False
@@ -580,6 +586,8 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
     key_scan_cap = max(int(getattr(config, "max_outbound_file_bytes", 0) or 0), 1)
     keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
     keys_sha = hashlib.sha256(b"\x00".join(sorted(keys))).digest()
+    # NOTE: a live-key clean result (fresh scan OR cache hit) never short-
+    # circuits the credential comparison below — that is the 26-path scan.
     if st.st_size <= key_scan_cap:
         lk_key = (candidate_real, *cand_sig, key_scan_cap, keys_sha)
         if cache_safe:
@@ -587,21 +595,33 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
                 _LIVE_KEY_CLEAN_CACHE, lk_key, _LIVE_KEY_CLEAN_CACHE_MAX
             )
             if hit:
-                return False
-        # Disk I/O / hash scan always runs OUTSIDE the cache lock.
-        lk_dirty = _file_contains_live_key(candidate_real, key_scan_cap)
-        if lk_dirty:
-            return True
-        if cache_safe:
-            try:
-                st2 = os.lstat(candidate_real)
-                if _stat_sig(st2) == cand_sig:
-                    _ordered_cache_put(
-                        _LIVE_KEY_CLEAN_CACHE, lk_key, True,
-                        _LIVE_KEY_CLEAN_CACHE_MAX,
-                    )
-            except OSError:
+                # Cache only marks the live-key scan as clean; skip re-scan.
+                # The credential / session-state comparison below MUST still
+                # run — an early return here would bypass the 26-path credential
+                # scan for a cached-clean artifact (e.g. auth.json content
+                # copied under an innocent name).
                 pass
+            else:
+                # Disk I/O / hash scan always runs OUTSIDE the cache lock.
+                lk_dirty = _file_contains_live_key(candidate_real, key_scan_cap)
+                if lk_dirty is True:
+                    return True
+                if lk_dirty is False and cache_safe:
+                    # Only a *confirmed* full read (not an OSError) may be
+                    # cached as clean. Verify stat identity again after read.
+                    try:
+                        st2 = os.lstat(candidate_real)
+                        if _stat_sig(st2) == cand_sig:
+                            _ordered_cache_put(
+                                _LIVE_KEY_CLEAN_CACHE, lk_key, True,
+                                _LIVE_KEY_CLEAN_CACHE_MAX,
+                            )
+                    except OSError:
+                        pass
+        else:
+            # Not cache-safe: still scan, but never write the clean cache.
+            if _file_contains_live_key(candidate_real, key_scan_cap) is True:
+                return True
 
     if st.st_size > 256 * 1024:
         # Whole-file verbatim copy check keeps its historical 256KiB budget.
@@ -689,21 +709,30 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
 
     # Read/refresh credential bytes with a bounded per-file memory cache. Only
     # the OrderedDict mutation is under the lock; disk I/O is outside it.
+    cred_read_failed = False
+
     def _secret_bytes(sf: str, ss: os.stat_result) -> bytes:
+        nonlocal cred_read_failed
         sig = _stat_sig(ss)
         hit, val = _ordered_cache_get(_CRED_FILE_CACHE, sf, _CRED_FILE_CACHE_MAX)
         age_ok = _is_cache_safe_age(scan_start_ns, ss)
         if hit and val[0] == sig and age_ok:
             return val[1]
-        data = b""
         try:
             with open(sf, "rb") as f:
                 data = f.read(65536).strip()
+                # Only cache bytes that actually came from the expected inode.
+                # A failed read (OSError, e.g. EMFILE) returns b"" immediately
+                # and MUST NOT be promoted to a cached "empty secret" — that
+                # would make a transient failure look permanently clean.
+                if age_ok and _stat_sig(os.fstat(f.fileno())) == sig:
+                    _ordered_cache_put(
+                        _CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX
+                    )
+                return data
         except OSError:
-            data = b""
-        if age_ok:
-            _ordered_cache_put(_CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX)
-        return data
+            cred_read_failed = True  # a credential file was unreadable this pass
+            return b""  # never cache a read failure
 
     cand_bytes: bytes | None = None
     for sf, ss in sf_read:
@@ -715,11 +744,13 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
                 with open(candidate_real, "rb") as cf:
                     cand_bytes = cf.read(256 * 1024)
             except OSError:
+                # Candidate read failed — we cannot prove it clean; bail out
+                # without writing any clean cache below.
                 return False
         if secret_data in cand_bytes:
             return True
 
-    if cache_safe:
+    if cache_safe and not cred_read_failed:
         try:
             st2 = os.lstat(candidate_real)
             if _stat_sig(st2) == cand_sig:
@@ -899,7 +930,8 @@ def _snapshot_regular_files(roots: list) -> dict:
     def _gemini_scratch_fd(root_fd: int) -> int | None:
         """Open .gemini/antigravity-cli/scratch from root_fd,逐级 O_NOFOLLOW."""
         cur = root_fd
-        opened = []
+        opened: list[int] = []
+        result_fd: int | None = None
         try:
             for comp in (".gemini", "antigravity-cli", "scratch"):
                 try:
@@ -912,10 +944,16 @@ def _snapshot_regular_files(roots: list) -> dict:
                     return None
                 opened.append(nxt)
                 cur = nxt
-            return cur  # caller owns this fd (in opened[-1])
+            result_fd = cur  # caller owns this fd; never close it here
+            return result_fd
         finally:
-            # Close intermediate fds but NOT the final scratch fd we return.
-            for fd in opened[:-1]:
+            # Close every fd we opened EXCEPT the successfully returned scratch
+            # fd. On any early failure result_fd is still None, so all opened
+            # descriptors are closed — no leak on the .gemini-only / partial
+            # chain paths.
+            for fd in opened:
+                if fd == result_fd:
+                    continue
                 try:
                     os.close(fd)
                 except OSError:
@@ -945,8 +983,11 @@ def _snapshot_regular_files(roots: list) -> dict:
                     if time.monotonic() - t_start > _MAX_SCAN_TIME:
                         _abort("scan-time", root, dpath); abort = True; break
                 # .gemini at top level: only the scratch whitelist chain.
-                with os.scandir(dfd) as it:
-                    entries = list(it)
+                try:
+                    with os.scandir(dfd) as it:
+                        entries = list(it)
+                except OSError:
+                    continue  # unreadable directory — skip, never escape the walker
                 for entry in entries:
                     name = entry.name
                     # symlinks: entry.is_symlink uses d_type, 0 extra syscall.
@@ -1013,13 +1054,16 @@ def _snapshot_regular_files(roots: list) -> dict:
                 continue
             dir_count += 1
             if dir_count > _MAX_DIRS:
-                return _abort("directory-count", root, dirpath)
+                _abort("directory-count", root, dirpath)
+                return True  # _abort returns {}; caller checks `if aborted`
             if time.monotonic() - t_start > _MAX_SCAN_TIME:
-                return _abort("scan-time", root, dirpath)
+                _abort("scan-time", root, dirpath)
+                return True
             for fn in filenames:
                 file_count += 1
                 if file_count > _MAX_FILES:
-                    return _abort("file-count", root, dirpath)
+                    _abort("file-count", root, dirpath)
+                    return True
                 fp = os.path.join(dirpath, fn)
                 try:
                     if not os.path.isfile(fp) or os.path.islink(fp):
