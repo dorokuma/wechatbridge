@@ -1350,6 +1350,65 @@ class TestSerialEntryContract(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(order, ["run_start", "run_end", "clear"])
 
+    async def test_fail_waiters_clears_event_and_next_await_inbox_blocks(self):
+        """msg#1 处理中、msg#2 入队后调用 _fail_waiters()，须清除 _inbox_arrived
+        且下一代 _await_inbox() 正常阻塞等待，连续 3 轮均不热自旋。"""
+        for round_idx in range(3):
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _pm(client, msg):
+                entered.set()
+                await release.wait()
+
+            client = self._client()
+            with mock.patch.object(self.main, "process_message", new=_pm):
+                worker = asyncio.create_task(self.main._serial_worker(client))
+                t1 = asyncio.create_task(
+                    self.main._enqueue_and_wait(client, self._msg(kind=f"r{round_idx}-1"))
+                )
+                await entered.wait()
+
+                # msg#2 入队（置位 _inbox_arrived）
+                t2 = asyncio.create_task(
+                    self.main._enqueue_and_wait(client, self._msg(kind=f"r{round_idx}-2"))
+                )
+                await self._pump_until(lambda: self.main._inbox_size() == 1)
+                self.assertIsNotNone(self.main._inbox_arrived)
+                self.assertTrue(self.main._inbox_arrived.is_set())
+
+                # 模拟关闭/异常清理队列：清空 _inbox 并唤醒等待者
+                self.main._fail_waiters()
+                self.assertEqual(self.main._inbox_size(), 0)
+                self.assertFalse(
+                    self.main._inbox_arrived.is_set(),
+                    f"round {round_idx}: _fail_waiters() 后 _inbox_arrived 必须清除",
+                )
+
+                release.set()
+                await asyncio.gather(t1, t2, return_exceptions=True)
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+            # 下一代 _await_inbox() 必须正常阻塞挂起（不热自旋饿死事件循环）
+            next_wait = asyncio.create_task(self.main._await_inbox())
+            progressed = False
+
+            async def _other_coro():
+                nonlocal progressed
+                await asyncio.sleep(0)
+                progressed = True
+
+            other = asyncio.create_task(_other_coro())
+            await other
+            self.assertTrue(progressed, "事件循环必须能正常调度其他协程")
+            self.assertFalse(next_wait.done(), "空队列时下一代 _await_inbox() 应保持阻塞")
+
+            # 入队新消息后能立即唤醒消费
+            self.main._enqueue_inbox(self._msg(kind=f"r{round_idx}-next"))
+            entry_msg, _ = await asyncio.wait_for(next_wait, timeout=1.0)
+            self.assertEqual(entry_msg["_kind"], f"r{round_idx}-next")
+
 class TestProgressNotice(unittest.IsolatedAsyncioTestCase):
     """Long-task progress notice driven through the single serial entry.
 
@@ -5318,6 +5377,12 @@ class TestOutboxAndTokenRefreshRegression(unittest.IsolatedAsyncioTestCase):
         with open(real_file, "w", encoding="utf-8") as f:
             f.write('[{"kind":"text","text":"secret"}]')
         os.symlink(real_file, self._outbox_path)
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            self.assertEqual(self.main._outbox_load(), [])
+
+    def test_outbox_load_corrupt_non_utf8_returns_empty(self):
+        with open(self._outbox_path, "wb") as f:
+            f.write(b"\xff\xfe\x00")
         with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
             self.assertEqual(self.main._outbox_load(), [])
 

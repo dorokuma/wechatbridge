@@ -287,7 +287,7 @@ def _outbox_load() -> list:
                 os.close(fd)
     except FileNotFoundError:
         return []
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, UnicodeError, json.JSONDecodeError) as e:
         logger.warning("待发队列读取失败（视为空）: %s", e)
         return []
     if not isinstance(data, list):
@@ -1869,6 +1869,8 @@ async def _await_inbox() -> tuple:
             return entry
         if _inbox_arrived is None:
             _inbox_arrived = asyncio.Event()
+        elif _inbox_arrived.is_set():
+            _inbox_arrived.clear()
         await _inbox_arrived.wait()
 
 
@@ -1930,6 +1932,8 @@ def _fail_waiters() -> None:
         if waiter is not None and not waiter.done():
             waiter.set_result(None)
     _inbox.clear()
+    if _inbox_arrived is not None:
+        _inbox_arrived.clear()
 
 
 # ---------------------------------------------------------------------------
