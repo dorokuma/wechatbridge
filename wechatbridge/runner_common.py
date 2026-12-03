@@ -17,6 +17,7 @@ import stat
 import sys
 import threading
 import time
+from collections import OrderedDict
 from urllib.parse import unquote
 
 from .config import config, host_dsh_home, is_dsh_home_explicit
@@ -29,6 +30,48 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 HTML_TAG_RE = re.compile(
     r"</?(?:b|i|em|strong|code|pre|a|br|div|span|p|u|s|ul|ol|li|table|thead|tbody|tr|td|th|h[1-6]|blockquote|font|center|hr)(?:\s[^<>]*)?/?>",
     re.IGNORECASE,
+)
+
+# --- Precompiled hot-path regexes (P6-D) ---
+_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_ENV_NAME_SPLIT_RE = re.compile(r"[._-]+")
+_ASCII_CJK_TAIL_RE = re.compile(r"[a-zA-Z0-9._~%+=:-]([\u4e00-\u9fff]+)$")
+_CJK_TAIL_RE = re.compile(r"[\u4e00-\u9fff]+$")
+_PAYLOAD_SIZE_RE = re.compile(
+    r"request\s+payload\s+size\s+exceeds\s+the\s+limit"
+    r"|payload\s+too\s+large"
+    r"|request\s+entity\s+too\s+large"
+    r"|content[-\s]?length\s+(?:exceeds|exceeded|is\s+too\s+large)",
+    re.IGNORECASE,
+)
+_HTTP_413_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*413\b")
+_JSON_413_RE = re.compile(r'"code"\s*:\s*413')
+_CONTEXT_TOKEN_RE = re.compile(
+    r"input\s+token\s+count\s+exceeds\s+the\s+maximum"
+    r"|context\s+length\s+exceeded"
+    r"|maximum\s+context\s+length"
+    r"|context\s+window\s+exceeded"
+    r"|too\s+many\s+tokens"
+    r"|your\s+input\s+context\s+is\s+too\s+long",
+    re.IGNORECASE,
+)
+_ISAE_RE = re.compile(r"invalid_argument|resource_exhausted", re.IGNORECASE)
+_CTX_KW_RE = re.compile(r"context|token|maximum", re.IGNORECASE)
+_WORD_401_RE = re.compile(r"\b401\b")
+_WORD_429_RE = re.compile(r"\b429\b")
+_HTTP_429_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*429\b")
+_STALLED_RE = re.compile(r"\bstalled for \d+\s*s")
+_HTTP_5XX_NET_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*(?:502|503|522)\b")
+_HTTP_5XX_TIMEOUT_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*(?:504|524)\b")
+# Shared by agy.py / dsh.py and grok.py / codex.py respectively.
+_MD_FILE_LINK_EXTRACT_RE = re.compile(
+    r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\((?:file:///|/|\.\.?/)(?:[^()\s]|\([^()\s]*\))+\)"
+)
+_FILE_URI_LINK_STRIP_RE = re.compile(
+    r"\[([^\]]+)\]\(file:///[^)]+\)"
+)
+_FILE_URI_LINK_STRIP_FALLBACK_RE = re.compile(
+    r"\[([^\]]+)\]\((?:file:///|/|\.\.?/)[^)]+\)"
 )
 
 # Sensitive env var prefixes to strip from child process environments
@@ -92,16 +135,20 @@ def resolve_workspace_dir(base: str) -> str:
     """
     os.makedirs(base, mode=0o700, exist_ok=True)
     try:
-        os.chmod(base, 0o700)
+        bst = os.lstat(base)
+        if (bst.st_mode & 0o777) != 0o700:
+            os.chmod(base, 0o700)
     except OSError as e:
         logger.warning("Failed to chmod workspace base %s: %s", base, e)
     marker = os.path.join(base, _WORKSPACE_MARKER)
 
-    if os.path.lexists(marker):
-        try:
-            mst = os.lstat(marker)
-        except OSError:
-            raise ValueError("cannot stat workspace marker")
+    try:
+        mst = os.lstat(marker)
+    except FileNotFoundError:
+        mst = None
+    except OSError:
+        raise ValueError("cannot stat workspace marker")
+    if mst is not None:
         if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
             raise ValueError("workspace marker is not a regular file")
         with open(marker, "r", encoding="utf-8") as f:
@@ -116,7 +163,8 @@ def resolve_workspace_dir(base: str) -> str:
         if not stat.S_ISDIR(dst.st_mode):
             raise ValueError("workspace marker target is not a directory")
         try:
-            os.chmod(path, 0o700)
+            if (dst.st_mode & 0o777) != 0o700:
+                os.chmod(path, 0o700)
         except OSError as e:
             logger.warning("Failed to chmod workspace dir %s: %s", path, e)
         return path
@@ -144,14 +192,16 @@ def resolve_workspace_dir(base: str) -> str:
     else:
         name = "main"
     path = os.path.join(base, name)
-    if os.path.lexists(path):
-        pst = os.lstat(path)
-        if not stat.S_ISDIR(pst.st_mode):
-            raise ValueError("workspace target is not a directory")
-    else:
-        os.makedirs(path, mode=0o700, exist_ok=True)
     try:
-        os.chmod(path, 0o700)
+        pst = os.lstat(path)
+    except FileNotFoundError:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        pst = os.lstat(path)
+    if not stat.S_ISDIR(pst.st_mode):
+        raise ValueError("workspace target is not a directory")
+    try:
+        if (pst.st_mode & 0o777) != 0o700:
+            os.chmod(path, 0o700)
     except OSError as e:
         logger.warning("Failed to chmod workspace dir %s: %s", path, e)
     _write_workspace_marker(base, name)
@@ -339,33 +389,153 @@ def _redact_live_key(text: str) -> str:
     return text
 
 
-def _file_contains_live_key(path: str, max_bytes: int) -> bool:
-    """True if file *path* contains a live Magpie API key in its first
-    *max_bytes*, streamed in chunks so very large artifacts (up to the
-    outbound send cap) are still scanned. A straddling key at a chunk
-    boundary is caught via an overlap window sized to the longest key."""
+# 1 MiB single reusable buffer; readinto + bytearray.find keeps the scan at a
+# fixed ~1 MiB heap regardless of artifact size (vs repeated tail+chunk copies).
+_KEY_SCAN_CHUNK = 1024 * 1024
+
+
+def _file_contains_live_key(path: str, max_bytes: int) -> bool | None:
+    """Tri-state live-key scan: True = key found, False = scanned clean,
+    None = the file could not be read (``OSError``, e.g. EMFILE).
+
+    Distinguishing "confirmed clean" (False) from "read failed" (None) is
+    essential: the caller only promotes a clean fingerprint to
+    ``_LIVE_KEY_CLEAN_CACHE`` on False, so a transient read failure can never
+    poison the cache into declaring an unreadable artifact clean.
+
+    Streamed in chunks so very large artifacts (up to the outbound send cap)
+    are still scanned. A straddling key at a chunk boundary is caught via an
+    overlap window sized to the longest key. Uses one preallocated
+    ``bytearray`` + ``readinto`` + in-place ``find`` so a 100 MiB artifact never
+    allocates a second full-size copy; only the trailing ``overlap`` bytes are
+    copied forward between iterations.
+    """
     keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
     if not keys:
         return False
     overlap = max(len(k) for k in keys) - 1
-    _CHUNK = 256 * 1024
-    tail = b""
+    buf = bytearray(overlap + _KEY_SCAN_CHUNK)
+    mv = memoryview(buf)
+    tail_len = 0
     read_total = 0
     try:
         with open(path, "rb") as f:
             while read_total < max_bytes:
-                chunk = f.read(min(_CHUNK, max_bytes - read_total))
-                if not chunk:
+                step = min(_KEY_SCAN_CHUNK, max_bytes - read_total)
+                n = f.readinto(mv[tail_len:tail_len + step])
+                if not n:
                     break
-                read_total += len(chunk)
-                data = tail + chunk
+                read_total += n
+                valid_len = tail_len + n
                 for k in keys:
-                    if k in data:
+                    if buf.find(k, 0, valid_len) != -1:
                         return True
-                tail = data[-overlap:] if overlap else b""
+                if overlap and valid_len > overlap:
+                    buf[:overlap] = mv[valid_len - overlap:valid_len]
+                    tail_len = overlap
+                else:
+                    tail_len = valid_len if valid_len <= overlap else 0
     except OSError:
-        return False
+        return None  # read failed — never cache this as "clean"
+    finally:
+        mv.release()
     return False
+
+
+# Coarse-clock guard: tmpfs CLOCK_REALTIME_COARSE ticks at 1-4 ms; 20 ms is
+# safely beyond one tick, so a file modified within 20 ms is never cached.
+_COARSE_CLOCK_GUARD_NS = 20_000_000
+_CRED_FILE_CACHE_MAX = 128
+_LIVE_KEY_CLEAN_CACHE_MAX = 64
+_CAND_CRED_CLEAN_CACHE_MAX = 128
+_CRED_CACHE_LOCK = threading.Lock()
+# sf_path -> ((dev, ino, mtime_ns, ctime_ns, size), secret_bytes)
+_CRED_FILE_CACHE = OrderedDict()  # sf_path -> (sig, secret_bytes)
+# (candidate_real, dev, ino, mtime_ns, ctime_ns, size, key_scan_cap, keys_sha)
+_LIVE_KEY_CLEAN_CACHE = OrderedDict()  # clean live-key fingerprints
+# (candidate_real, dev, ino, mtime_ns, ctime_ns, size, cred_set_digest)
+_CAND_CRED_CLEAN_CACHE = OrderedDict()  # clean candidate fingerprints
+
+
+def _stat_sig(st: os.stat_result) -> tuple:
+    """Identity+content-change signature used by all three caches."""
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _is_cache_safe_age(scan_start_ns: int, st: os.stat_result) -> bool:
+    """True only when the file is old enough to outlive coarse-clock ticks."""
+    return (scan_start_ns - max(st.st_mtime_ns, st.st_ctime_ns)) >= _COARSE_CLOCK_GUARD_NS
+
+
+def _ordered_cache_get(cache, key, max_entries):
+    """Return (hit, value) under the lock; promote on hit."""
+    with _CRED_CACHE_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+            return True, cache[key]
+    return False, None
+
+
+def _ordered_cache_put(cache, key, value, max_entries):
+    with _CRED_CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+
+
+def _existing_dsh_session_id_paths() -> list:
+    """Read-only discovery of dsh_session_id paths under the private dsh root.
+
+    Unlike ``get_dsh_private_dir()`` this never calls ``resolve_workspace_dir``
+    (which does ``os.makedirs``/``chmod`` and writes ``.workspace``) — a
+    read-only sensitive-content check must not create or mutate directories.
+    Covers the marker-selected workspace (when present) plus every non-hidden
+    direct child, so the set is never narrower than the original single
+    ``get_dsh_private_dir()/dsh_session_id`` path.
+    """
+    try:
+        base = get_dsh_state_dir()
+    except Exception:
+        return []
+    out: list = []
+    seen: set = set()
+
+    def _add(path: str) -> None:
+        if path not in seen:
+            seen.add(path)
+            out.append(path)
+
+    try:
+        if not os.path.isdir(base):
+            return []
+    except OSError:
+        return []
+    # Marker-selected workspace (resolve_workspace_dir's primary source).
+    marker = os.path.join(base, _WORKSPACE_MARKER)
+    try:
+        with open(marker, "r", encoding="utf-8") as f:
+            name = f.read(4097).strip()
+        if _workspace_name_valid(name):
+            cand = os.path.join(base, name)
+            if stat.S_ISDIR(os.lstat(cand).st_mode):
+                _add(os.path.join(cand, "dsh_session_id"))
+    except (OSError, ValueError):
+        pass
+    # Plus every non-hidden direct child directory (legacy/no-marker layouts).
+    try:
+        for entry in os.listdir(base):
+            if entry.startswith("."):
+                continue
+            cand = os.path.join(base, entry)
+            try:
+                if stat.S_ISDIR(os.lstat(cand).st_mode):
+                    _add(os.path.join(cand, "dsh_session_id"))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return out
 
 
 def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool:
@@ -396,12 +566,15 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
     if _live_key_in_path_names(candidate_real):
         return True
 
+    scan_start_ns = time.time_ns()
     try:
         st = os.lstat(candidate_real)
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
             return False
     except OSError:
         return False
+    cand_sig = _stat_sig(st)
+    cache_safe = _is_cache_safe_age(scan_start_ns, st)
 
     # In-memory env-key byte scan: under User=root the model can run
     # ``echo $MAGPIE_API_KEY > out.txt`` — a candidate file containing the
@@ -411,9 +584,44 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
     # outbound send cap (~100MiB) are scanned in chunks with an overlap
     # window so a key at a chunk boundary cannot slip through.
     key_scan_cap = max(int(getattr(config, "max_outbound_file_bytes", 0) or 0), 1)
+    keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
+    keys_sha = hashlib.sha256(b"\x00".join(sorted(keys))).digest()
+    # NOTE: a live-key clean result (fresh scan OR cache hit) never short-
+    # circuits the credential comparison below — that is the 26-path scan.
     if st.st_size <= key_scan_cap:
-        if _file_contains_live_key(candidate_real, key_scan_cap):
-            return True
+        lk_key = (candidate_real, *cand_sig, key_scan_cap, keys_sha)
+        if cache_safe:
+            hit, _ = _ordered_cache_get(
+                _LIVE_KEY_CLEAN_CACHE, lk_key, _LIVE_KEY_CLEAN_CACHE_MAX
+            )
+            if hit:
+                # Cache only marks the live-key scan as clean; skip re-scan.
+                # The credential / session-state comparison below MUST still
+                # run — an early return here would bypass the 26-path credential
+                # scan for a cached-clean artifact (e.g. auth.json content
+                # copied under an innocent name).
+                pass
+            else:
+                # Disk I/O / hash scan always runs OUTSIDE the cache lock.
+                lk_dirty = _file_contains_live_key(candidate_real, key_scan_cap)
+                if lk_dirty is True:
+                    return True
+                if lk_dirty is False and cache_safe:
+                    # Only a *confirmed* full read (not an OSError) may be
+                    # cached as clean. Verify stat identity again after read.
+                    try:
+                        st2 = os.lstat(candidate_real)
+                        if _stat_sig(st2) == cand_sig:
+                            _ordered_cache_put(
+                                _LIVE_KEY_CLEAN_CACHE, lk_key, True,
+                                _LIVE_KEY_CLEAN_CACHE_MAX,
+                            )
+                    except OSError:
+                        pass
+        else:
+            # Not cache-safe: still scan, but never write the clean cache.
+            if _file_contains_live_key(candidate_real, key_scan_cap) is True:
+                return True
 
     if st.st_size > 256 * 1024:
         # Whole-file verbatim copy check keeps its historical 256KiB budget.
@@ -439,10 +647,9 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
             os.path.join(sess_real, "AGENTS.md"),
         ]
         # Real dsh persistent session id lives under the bridge-private dsh
-        # state root (outside child cwd, see get_dsh_private_dir).
-        secret_files.append(
-            os.path.join(get_dsh_private_dir(), "dsh_session_id")
-        )
+        # state root (outside child cwd, see get_dsh_private_dir). Read-only
+        # discovery avoids resolve_workspace_dir's mkdir/chmod side effects.
+        secret_files.extend(_existing_dsh_session_id_paths())
     # Machine-wide host credentials — independent of session dir: the dsh
     # child reads the host DSH_HOME, and grok/codex children read the host
     # ~/.grok / ~/.codex (same UID as the bridge).
@@ -471,23 +678,88 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
         # are covered under the same dual-root scan as the agy token above.
         secret_files.append(os.path.join(token_root, ".pig", "agent", "auth.json"))
         secret_files.append(os.path.join(token_root, ".pi", "agent", "auth.json"))
-    cand_bytes: bytes | None = None
+    # Resolve the ACTUAL existing credential set and its content digest. Any
+    # host/session credential rotation, addition or removal changes this digest
+    # and invalidates the whole-file clean cache immediately. All stat/read and
+    # sha256 work happens OUTSIDE the cache lock.
+    sf_sig_list: list = []
+    sf_read: list = []
     for sf in secret_files:
         try:
-            if not os.path.exists(sf):
-                continue
-            with open(sf, "rb") as f:
-                secret_data = f.read(65536).strip()
-            if len(secret_data) < 6:
-                continue
-            if cand_bytes is None:
-                with open(candidate_real, "rb") as cf:
-                    cand_bytes = cf.read(256 * 1024)
-            if secret_data in cand_bytes:
-                return True
+            ss = os.stat(sf)
         except OSError:
             continue
+        if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0:
+            continue
+        sf_sig_list.append((sf, *_stat_sig(ss)))
+        sf_read.append((sf, ss))
+    if not sf_sig_list:
+        return False
+    cred_set_digest = hashlib.sha256(
+        repr(sorted(sf_sig_list)).encode("utf-8", "replace")
+    ).digest()
 
+    csc_key = (candidate_real, *cand_sig, cred_set_digest)
+    if cache_safe:
+        hit, _ = _ordered_cache_get(
+            _CAND_CRED_CLEAN_CACHE, csc_key, _CAND_CRED_CLEAN_CACHE_MAX
+        )
+        if hit:
+            return False
+
+    # Read/refresh credential bytes with a bounded per-file memory cache. Only
+    # the OrderedDict mutation is under the lock; disk I/O is outside it.
+    cred_read_failed = False
+
+    def _secret_bytes(sf: str, ss: os.stat_result) -> bytes:
+        nonlocal cred_read_failed
+        sig = _stat_sig(ss)
+        hit, val = _ordered_cache_get(_CRED_FILE_CACHE, sf, _CRED_FILE_CACHE_MAX)
+        age_ok = _is_cache_safe_age(scan_start_ns, ss)
+        if hit and val[0] == sig and age_ok:
+            return val[1]
+        try:
+            with open(sf, "rb") as f:
+                data = f.read(65536).strip()
+                # Only cache bytes that actually came from the expected inode.
+                # A failed read (OSError, e.g. EMFILE) returns b"" immediately
+                # and MUST NOT be promoted to a cached "empty secret" — that
+                # would make a transient failure look permanently clean.
+                if age_ok and _stat_sig(os.fstat(f.fileno())) == sig:
+                    _ordered_cache_put(
+                        _CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX
+                    )
+                return data
+        except OSError:
+            cred_read_failed = True  # a credential file was unreadable this pass
+            return b""  # never cache a read failure
+
+    cand_bytes: bytes | None = None
+    for sf, ss in sf_read:
+        secret_data = _secret_bytes(sf, ss)
+        if len(secret_data) < 6:
+            continue
+        if cand_bytes is None:
+            try:
+                with open(candidate_real, "rb") as cf:
+                    cand_bytes = cf.read(256 * 1024)
+            except OSError:
+                # Candidate read failed — we cannot prove it clean; bail out
+                # without writing any clean cache below.
+                return False
+        if secret_data in cand_bytes:
+            return True
+
+    if cache_safe and not cred_read_failed:
+        try:
+            st2 = os.lstat(candidate_real)
+            if _stat_sig(st2) == cand_sig:
+                _ordered_cache_put(
+                    _CAND_CRED_CLEAN_CACHE, csc_key, True,
+                    _CAND_CRED_CLEAN_CACHE_MAX,
+                )
+        except OSError:
+            pass
     return False
 
 
@@ -608,13 +880,12 @@ def _snapshot_regular_files(roots: list) -> dict:
     at WARNING level (limit kind + dir only, no file names / contents) so a
     skipped turn of artifacts is never completely silent.
 
-    Snap keys are keyed by ``os.path.realpath`` so that a *session_dir* passed
-    through a symlinked parent produces the same keys as the post-run rescan
-    in ``collect_session_fallback_artifacts`` (which already walks the
-    realpath). ``os.walk(followlinks=False)`` naturally excludes symlink
-    traversal; ``_SNAPSHOT_SKIP_DIR_NAMES`` plus the dot-dir rule skip
-    hidden/internal metadata dirs; only regular files (not dirs/symlinks/
-    special) are collected.
+    Snapshot keys are ``os.path.realpath``-normalized so before/after keys agree
+    across symlinked parents. Traversal is fd-anchored on POSIX (``O_DIRECTORY |
+    O_NOFOLLOW`` + ``os.scandir(fd)`` + ``os.stat(name, dir_fd=fd)``) so a
+    symlink swapped in at any point is refused — never followed. On platforms
+    without dir_fd support it falls back to a path walk retaining the
+    ``path_is_under`` guard.
     """
     snap = {}
     t_start = time.monotonic()
@@ -623,8 +894,6 @@ def _snapshot_regular_files(roots: list) -> dict:
     _MAX_FILES = 200
     _MAX_DIRS = 50
     _MAX_SCAN_TIME = 2.0
-    # Normalize each root to its realpath first so before/after snapshot keys
-    # agree even when the caller passed session_dir via a symlinked parent.
     real_roots = []
     for root in roots:
         try:
@@ -633,18 +902,13 @@ def _snapshot_regular_files(roots: list) -> dict:
             continue
         if real_root and real_root not in real_roots:
             real_roots.append(real_root)
+
     def _log_safe(s: str) -> str:
-        # Strip control chars (<0x20, 0x7f) — a newline or ANSI control in a
-        # session-tree path must not inject extra lines / escape codes into
-        # the local warning log. Paths are UTF-8/undecodable-tolerant:
-        # surrogates (>=0x7f range except DEL) are left untouched.
         return "".join(
             ch if (ord(ch) >= 0x20 and ord(ch) != 0x7F) else "?" for ch in s
         )
 
     def _abort(kind: str, root: str, dirpath: str):
-        # Log the limit kind + the dir being walked only — never file names
-        # or contents, the session tree may contain sensitive paths.
         logger.warning(
             "Session fallback snapshot aborted: %s limit exceeded "
             "(root=%s, dir=%s); artifacts this turn are not collected",
@@ -652,43 +916,171 @@ def _snapshot_regular_files(roots: list) -> dict:
         )
         return {}
 
-    for root in real_roots:
-        if not os.path.isdir(root):
-            continue
+    # fd-anchored traversal on platforms where scandir takes an fd and stat
+    # takes dir_fd (Linux). Any symlink component — including one swapped in
+    # mid-walk — is refused via O_NOFOLLOW (ELOOP/OSError -> skip).
+    _FD_ANCHORED = (
+        hasattr(os, "supports_dir_fd")
+        and os.stat in os.supports_dir_fd
+        and hasattr(os, "supports_fd")
+        and os.scandir in os.supports_fd
+        and hasattr(os, "O_DIRECTORY")
+    )
+
+    def _gemini_scratch_fd(root_fd: int) -> int | None:
+        """Open .gemini/antigravity-cli/scratch from root_fd,逐级 O_NOFOLLOW."""
+        cur = root_fd
+        opened: list[int] = []
+        result_fd: int | None = None
+        try:
+            for comp in (".gemini", "antigravity-cli", "scratch"):
+                try:
+                    nxt = os.open(
+                        comp,
+                        os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=cur,
+                    )
+                except OSError:
+                    return None
+                opened.append(nxt)
+                cur = nxt
+            result_fd = cur  # caller owns this fd; never close it here
+            return result_fd
+        finally:
+            # Close every fd we opened EXCEPT the successfully returned scratch
+            # fd. On any early failure result_fd is still None, so all opened
+            # descriptors are closed — no leak on the .gemini-only / partial
+            # chain paths.
+            for fd in opened:
+                if fd == result_fd:
+                    continue
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _walk_fd(root: str) -> bool:
+        """Return True on budget abort (already logged)."""
+        nonlocal file_count, dir_count
+        try:
+            root_fd = os.open(
+                root,
+                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except OSError:
+            return False
+        # stack of (dir_fd, display_path); every fd owned by this walker
+        stack = [(root_fd, root, True)]
+        owned = [root_fd]
+        abort = False
+        try:
+            while stack:
+                dfd, dpath, is_root = stack.pop()
+                if not is_root:
+                    dir_count += 1
+                    if dir_count > _MAX_DIRS:
+                        _abort("directory-count", root, dpath); abort = True; break
+                    if time.monotonic() - t_start > _MAX_SCAN_TIME:
+                        _abort("scan-time", root, dpath); abort = True; break
+                # .gemini at top level: only the scratch whitelist chain.
+                try:
+                    with os.scandir(dfd) as it:
+                        entries = list(it)
+                except OSError:
+                    continue  # unreadable directory — skip, never escape the walker
+                for entry in entries:
+                    name = entry.name
+                    # symlinks: entry.is_symlink uses d_type, 0 extra syscall.
+                    try:
+                        if entry.is_symlink():
+                            continue
+                    except OSError:
+                        continue
+                    full = os.path.join(dpath, name)
+                    if is_root and name == ".gemini":
+                        # Whitelist chain: .gemini/antigravity-cli/scratch ONLY.
+                        scratch_fd = _gemini_scratch_fd(dfd)
+                        if scratch_fd is None:
+                            continue
+                        owned.append(scratch_fd)
+                        stack.append((scratch_fd, os.path.join(full, "antigravity-cli", "scratch"), False))
+                        continue
+                    if name in _SNAPSHOT_SKIP_DIR_NAMES or name in _SENSITIVE_ARTIFACT_DIR_NAMES:
+                        continue
+                    if name.startswith("."):
+                        # hidden dirs are not artifact sources; the only allowed
+                        # hidden chain is the top-level .gemini handled above.
+                        continue
+                    try:
+                        est = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(est.st_mode):
+                        try:
+                            child_fd = os.open(
+                                name,
+                                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                                dir_fd=dfd,
+                            )
+                        except OSError:
+                            continue  # swapped to symlink / gone -> skip
+                        owned.append(child_fd)
+                        stack.append((child_fd, full, False))
+                    elif stat.S_ISREG(est.st_mode):
+                        file_count += 1
+                        if file_count > _MAX_FILES:
+                            _abort("file-count", root, dpath); abort = True; break
+                        snap[os.path.realpath(full)] = est.st_mtime
+                if abort:
+                    break
+        finally:
+            for fd in owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        return abort
+
+    def _walk_path(root: str) -> bool:
+        """Non-POSIX fallback: old os.walk path walk with path_is_under guard."""
+        nonlocal file_count, dir_count
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            # Exclude internal metadata directories in-place BEFORE counting
-            # this dir — sensitive dir trees (.pig/.pi/.codex/…) must never
-            # consume the dir/file budget or contribute entries.
             dirnames[:] = [
                 d for d in dirnames if d not in _SNAPSHOT_SKIP_DIR_NAMES
             ]
             parts = os.path.normpath(dirpath).split(os.sep)
             if any(p in _SENSITIVE_ARTIFACT_DIR_NAMES for p in parts):
-                # Really prune: .grok/.dsh/… are not in _SNAPSHOT_SKIP_DIR_NAMES,
-                # so without clearing dirnames os.walk would still recurse the
-                # whole tree unbounded (bypassing the 2s budget).
                 dirnames[:] = []
                 continue
             dir_count += 1
             if dir_count > _MAX_DIRS:
-                return _abort("directory-count", root, dirpath)
+                _abort("directory-count", root, dirpath)
+                return True  # _abort returns {}; caller checks `if aborted`
             if time.monotonic() - t_start > _MAX_SCAN_TIME:
-                return _abort("scan-time", root, dirpath)
+                _abort("scan-time", root, dirpath)
+                return True
             for fn in filenames:
                 file_count += 1
                 if file_count > _MAX_FILES:
-                    return _abort("file-count", root, dirpath)
+                    _abort("file-count", root, dirpath)
+                    return True
                 fp = os.path.join(dirpath, fn)
                 try:
                     if not os.path.isfile(fp) or os.path.islink(fp):
                         continue
-                    # Verify candidate is under one of the allowed roots
-                    # (real_roots are already realpath-normalized)
                     if not any(path_is_under(fp, r) for r in real_roots):
                         continue
-                    snap[fp] = os.path.getmtime(fp)
+                    snap[os.path.realpath(fp)] = os.path.getmtime(fp)
                 except OSError:
                     continue
+        return False
+
+    for root in real_roots:
+        if not os.path.isdir(root):
+            continue
+        aborted = _walk_fd(root) if _FD_ANCHORED else _walk_path(root)
+        if aborted:
+            return {}
     return snap
 
 
@@ -879,10 +1271,11 @@ def validate_add_dir(path: str) -> tuple[bool, str]:
     raw = (path or "").strip()
     if not raw:
         return False, "路径为空"
+    sess_dir = get_session_dir()
     expanded = os.path.expanduser(raw)
     if not os.path.isabs(expanded):
         # Relative paths resolve against session dir
-        expanded = os.path.join(get_session_dir(), expanded)
+        expanded = os.path.join(sess_dir, expanded)
     try:
         resolved = os.path.realpath(expanded)
     except OSError as e:
@@ -890,7 +1283,7 @@ def validate_add_dir(path: str) -> tuple[bool, str]:
     if not os.path.isdir(resolved):
         return False, "路径不存在或不是目录"
 
-    allowed_roots = [get_session_dir()]
+    allowed_roots = [sess_dir]
     for r in getattr(config, "add_dir_roots", []) or []:
         if r:
             allowed_roots.append(os.path.expanduser(r))
@@ -960,7 +1353,7 @@ def clean_output(text: str) -> str:
     """Remove ANSI escape codes and HTML tags from CLI output."""
     text = ANSI_RE.sub("", text)
     text = HTML_TAG_RE.sub("", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = _MULTI_NEWLINE_RE.sub("\n\n", text)
     return text.strip()
 
 
@@ -1096,37 +1489,17 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
     # --- 1. Payload / request body too large (413) --------------------------------
     # Match explicit payload/body-size phrases first to avoid
     # catching a bare 413 that appears in dates or path segments.
-    _PAYLOAD_SIZE_RE = re.compile(
-        r"request\s+payload\s+size\s+exceeds\s+the\s+limit"
-        r"|payload\s+too\s+large"
-        r"|request\s+entity\s+too\s+large"
-        r"|content[-\s]?length\s+(?:exceeds|exceeded|is\s+too\s+large)",
-        re.IGNORECASE,
-    )
     if _PAYLOAD_SIZE_RE.search(lower):
         return "payload_too_large"
     # HTTP 413 with surrounding context (status/code/http prefix or JSON \"code\":413)
-    if re.search(
-        r"(?:status|code|http)\s*[:=]?\s*413\b", lower
-    ) or re.search(r'\"code\"\s*:\s*413', lower):
+    if _HTTP_413_RE.search(lower) or _JSON_413_RE.search(lower):
         return "payload_too_large"
 
     # --- 2. Context / token limit -------------------------------------------------
-    _CONTEXT_TOKEN_RE = re.compile(
-        r"input\s+token\s+count\s+exceeds\s+the\s+maximum"
-        r"|context\s+length\s+exceeded"
-        r"|maximum\s+context\s+length"
-        r"|context\s+window\s+exceeded"
-        r"|too\s+many\s+tokens"
-        r"|your\s+input\s+context\s+is\s+too\s+long",
-        re.IGNORECASE,
-    )
     if _CONTEXT_TOKEN_RE.search(lower):
         return "context_too_large"
     # INVALID_ARGUMENT or RESOURCE_EXHAUSTED combined with context/token max signals
-    _ISAE = re.compile(r"invalid_argument|resource_exhausted", re.IGNORECASE)
-    _CTX_KW = re.compile(r"context|token|maximum", re.IGNORECASE)
-    if _ISAE.search(lower) and _CTX_KW.search(lower):
+    if _ISAE_RE.search(lower) and _CTX_KW_RE.search(lower):
         return "context_too_large"
 
     # --- 3. Generic INVALID_ARGUMENT (not payload/context) ------------------------
@@ -1169,7 +1542,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
                 "failed to resolve" in lower
                 and ("api key" in lower or "api_key" in lower or "apikey" in lower)
             )
-            or re.search(r"\b401\b", lower)
+            or _WORD_401_RE.search(lower)
         ):
             return "auth"
 
@@ -1235,9 +1608,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         return "rate_limit"
 
     # Bare 429 fallback — word-boundary so "1429" / "x4290" do not match.
-    if re.search(r"\b429\b", lower) or re.search(
-        r"(?:status|code|http)\s*[:=]?\s*429\b", lower
-    ):
+    if _WORD_429_RE.search(lower) or _HTTP_429_RE.search(lower):
         return "bare_429"
 
     # --- 6. Agent stream interrupted ----------------------------------------------
@@ -1245,7 +1616,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         "subscriber fell behind updates" in lower
         or "connection to the agent was interrupted" in lower
         or "conversation update stream failed" in lower
-        or bool(re.search(r"\bstalled for \d+\s*s", lower))
+        or bool(_STALLED_RE.search(lower))
     ):
         return "agent_stream_interrupted"
 
@@ -1266,7 +1637,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
 
     # Cloudflare / reverse-proxy gateway blips (pig → Magpie over CF tunnel).
     if (
-        re.search(r"(?:status|code|http)\s*[:=]?\s*(?:502|503|522)\b", lower)
+        _HTTP_5XX_NET_RE.search(lower)
         or "bad gateway" in lower
         or "service unavailable" in lower
     ):
@@ -1283,7 +1654,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
 
     # Gateway timeouts (504 upstream, 524 Cloudflare origin timeout).
     if (
-        re.search(r"(?:status|code|http)\s*[:=]?\s*(?:504|524)\b", lower)
+        _HTTP_5XX_TIMEOUT_RE.search(lower)
         or "gateway time-out" in lower
         or "gateway timeout" in lower
     ):
@@ -1957,7 +2328,7 @@ def _is_sensitive_env_name(name: str) -> bool:
         return True
     if "API_KEY" in u or "ACCESS_KEY" in u or "SECRET_KEY" in u or "AUTH_TOKEN" in u:
         return True
-    for part in re.split(r"[._-]+", u):
+    for part in _ENV_NAME_SPLIT_RE.split(u):
         if part in _SENSITIVE_SEGMENTS:
             return True
     return False
@@ -2158,12 +2529,15 @@ def _file_mtime(path: str) -> float | None:
         return None
 
 
-def _tree_newest_mtime(root: str) -> float | None:
+def _tree_newest_mtime(root: str, *, stop_at: float | None = None) -> float | None:
     """Newest *file* mtime under root (directory mtimes are ignored).
 
     Parent dirs get a fresh mtime on mkdir/unlink of children; using them would
     keep idle trees forever or falsely mark them active. Empty trees fall back
     to the directory mtime so empty shells can still be pruned.
+
+    ``stop_at``: once any file's mtime >= stop_at is seen, return it immediately
+    (unit is still active — no need to walk the remaining history files).
     """
     if os.path.isfile(root) or os.path.islink(root):
         return _file_mtime(root)
@@ -2176,6 +2550,8 @@ def _tree_newest_mtime(root: str) -> float | None:
                 m = _file_mtime(os.path.join(dirpath, fn))
                 if m is not None and (newest is None or m > newest):
                     newest = m
+                if stop_at is not None and m is not None and m >= stop_at:
+                    return m
     except OSError as e:
         logger.warning("Session cleanup mtime walk failed %s: %s", root, e)
     if newest is None:
@@ -2183,15 +2559,17 @@ def _tree_newest_mtime(root: str) -> float | None:
     return newest
 
 
-def _paths_newest_mtime(paths: list[str]) -> float | None:
+def _paths_newest_mtime(paths: list[str], *, stop_at: float | None = None) -> float | None:
     newest: float | None = None
     for path in paths:
         if os.path.isdir(path) and not os.path.islink(path):
-            m = _tree_newest_mtime(path)
+            m = _tree_newest_mtime(path, stop_at=stop_at)
         else:
             m = _file_mtime(path)
         if m is not None and (newest is None or m > newest):
             newest = m
+        if stop_at is not None and m is not None and m >= stop_at:
+            return m
     return newest
 
 
@@ -2222,11 +2600,11 @@ def _remove_idle_unit(paths: list[str], cutoff: float) -> int:
     paths = [p for p in paths if os.path.lexists(p)]
     if not paths:
         return 0
-    newest = _paths_newest_mtime(paths)
+    newest = _paths_newest_mtime(paths, stop_at=cutoff)
     if newest is None or newest >= cutoff:
         return 0
     # Re-check right before mutating
-    newest2 = _paths_newest_mtime(paths)
+    newest2 = _paths_newest_mtime(paths, stop_at=cutoff)
     if newest2 is None or newest2 >= cutoff:
         return 0
     removed = 0
@@ -2709,10 +3087,17 @@ def _clean_user_history(user_dir: str, cutoff: float) -> int:
 def _dir_has_any_file(root: str) -> bool:
     if not os.path.isdir(root):
         return False
+    # Iterative scandir stack: stop at the first regular file/link, closing
+    # every scandir iterator (no full-tree os.walk when the first file exists).
     try:
-        for dirpath, _, filenames in os.walk(root):
-            if filenames:
-                return True
+        stack = [root]
+        while stack:
+            d = stack.pop()
+            with os.scandir(d) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        return True
+                    stack.append(entry.path)
     except OSError:
         return False
     return False
@@ -2975,21 +3360,23 @@ def split_message_chunks(text: str, limit: int | None = None) -> list[str]:
         return [text]
 
     chunks: list[str] = []
-    rest = text
-    while rest:
-        if len(rest) <= limit:
-            chunks.append(rest)
+    pos = 0
+    n = len(text)
+    while pos < n:
+        remaining = n - pos
+        if remaining <= limit:
+            chunks.append(text[pos:])
             break
-        window = rest[:limit]
-        # Prefer break at newline, then space; never cut at <=0 (would infinite-loop)
-        cut = window.rfind("\n")
-        if cut <= 0 or cut < limit // 3:
-            cut = window.rfind(" ")
-        if cut <= 0 or cut < limit // 3:
-            cut = limit
-        chunks.append(rest[:cut])
-        rest = rest[cut:]
-    # Drop pure-empty pieces only (should not happen with cut > 0)
+        # window = text[pos:pos+limit]; find cut relative to window via
+        # rfind with absolute bounds -> no O(L) rest-slicing each iteration.
+        window_end = pos + limit
+        cut_rel = text.rfind("\n", pos, window_end) - pos
+        if cut_rel <= 0 or cut_rel < limit // 3:
+            cut_rel = text.rfind(" ", pos, window_end) - pos
+        if cut_rel <= 0 or cut_rel < limit // 3:
+            cut_rel = limit
+        chunks.append(text[pos:pos + cut_rel])
+        pos += cut_rel
     return [c for c in chunks if c != ""] or [""]
 
 
@@ -3137,11 +3524,10 @@ def _parse_bare_file_uri(raw: str) -> tuple[str, str]:
     cjk_kept = ""
     if last_slash != -1:
         basename = cleaned[last_slash + 1:]
-        if re.search(r"[a-zA-Z0-9._~%+=:-][\u4e00-\u9fff]+$", basename):
-            cjk_m = re.search(r"[\u4e00-\u9fff]+$", basename)
-            if cjk_m:
-                cjk_kept = cjk_m.group(0)
-                cleaned = cleaned[:-len(cjk_kept)]
+        cjk_m = _ASCII_CJK_TAIL_RE.search(basename)
+        if cjk_m:
+            cjk_kept = _CJK_TAIL_RE.search(basename).group(0)
+            cleaned = cleaned[:-len(cjk_kept)]
     return cleaned, cjk_kept + punct
 
 

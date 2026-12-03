@@ -25,12 +25,15 @@ cleanup is disabled to preserve the host user's interactive sessions.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from urllib.parse import unquote
 try:
     import yaml
@@ -102,6 +105,15 @@ def _host_dsh_home() -> str:
 # ---------------------------------------------------------------------------
 
 _MEMORY_FILE = "dsh_memory.jsonl"
+# Reverse tail-read chunk (binary mode so a 64 KiB boundary never splits a
+# multi-byte UTF-8 character -> UnicodeDecodeError).
+_MEMORY_TAIL_CHUNK = 64 * 1024
+# Compact memory once it exceeds this size (keeps recent turns, atomic replace).
+_MEMORY_COMPACT_BYTES = 256 * 1024
+_DSH_CONFIG_AST_CACHE: "OrderedDict[bytes, dict]" = OrderedDict()
+_DSH_CONFIG_AST_CACHE_MAX = 64
+_DSH_CONFIG_AST_CACHE_lock = threading.Lock()
+_PLUGIN_SPLIT_RE = re.compile(r"[,;\s]+")
 
 
 def _dsh_private_dir() -> str:
@@ -135,11 +147,29 @@ def _memory_path() -> str:
     return os.path.join(ensure_dsh_private_dir(), _MEMORY_FILE)
 
 
+def _parse_memory_line(raw: bytes):
+    """Decode + parse one JSONL line; return a valid turn dict or None."""
+    try:
+        line = raw.strip()
+        if not line:
+            return None
+        obj = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if isinstance(obj, dict) and obj.get("role") in ("user", "assistant") and isinstance(obj.get("text"), str):
+        return {"role": obj["role"], "text": obj["text"]}
+    return None
+
+
 def load_memory() -> list[dict]:
     """Load recent dsh turns: [{"role": "user"|"assistant", "text": ...}, ...].
 
     Returns the newest ``WECHATBRIDGE_DSH_MEMORY_TURNS`` pairs (older dropped).
-    Malformed lines are ignored.
+    Files > 64 KiB are read in reverse 64 KiB chunks so cost is O(recent turns),
+    not O(total file). Chunk boundaries are handled in BINARY mode: lines are
+    split on b"\n" and only complete lines are decoded/parsed, so a multi-byte
+    UTF-8 character split across a 64 KiB boundary never raises
+    UnicodeDecodeError. Malformed lines are ignored.
     """
     path = _memory_path()
     legacy_path = os.path.join(get_session_dir(), _MEMORY_FILE)
@@ -149,35 +179,90 @@ def load_memory() -> list[dict]:
         except OSError:
             pass
 
+    max_turns = max(1, int(getattr(config, "dsh_memory_turns", 10) or 10)) * 2
     turns: list[dict] = []
     try:
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(obj, dict) and obj.get("role") in ("user", "assistant") and isinstance(obj.get("text"), str):
-                        turns.append({"role": obj["role"], "text": obj["text"]})
+        if not os.path.exists(path):
+            return []
+        file_size = os.path.getsize(path)
+        if file_size <= _MEMORY_TAIL_CHUNK:
+            # Small file: preserve the original simple whole-file text path.
+            with open(path, "rb") as f:
+                raw = f.read()
+            for raw_line in raw.split(b"\n"):
+                t = _parse_memory_line(raw_line)
+                if t is not None:
+                    turns.append(t)
+            return turns[-max_turns:]
+        # Large file: read 64 KiB chunks backwards. ``carry`` is the leading
+        # byte fragment of the current chunk whose beginning lives in the older
+        # (not-yet-read) chunk; it is prepended verbatim to that older chunk's
+        # text before splitting, so a multi-byte UTF-8 char split across the
+        # 64 KiB boundary is reassembled as bytes and decoded only when whole.
+        with open(path, "rb") as f:
+            end = file_size
+            carry = b""
+            while end > 0 and len(turns) < max_turns:
+                start = max(0, end - _MEMORY_TAIL_CHUNK)
+                f.seek(start)
+                chunk = f.read(end - start) + carry
+                lines = chunk.split(b"\n")
+                # With a trailing newline the final element is empty/partial;
+                # the first element may be an incomplete leading fragment.
+                leading_fragment = lines[0] if start > 0 else b""
+                complete = lines[1:] if start > 0 else lines
+                # The very last element, when the file/chunk doesn't end in
+                # newline, is still complete (it ends at EOF / next chunk's
+                # newline) — only the FIRST fragment is ever incomplete here.
+                carry = leading_fragment
+                # Parse from newest (end of chunk) to oldest.
+                for raw_line in reversed(complete):
+                    t = _parse_memory_line(raw_line)
+                    if t is not None:
+                        turns.append(t)
+                        if len(turns) >= max_turns:
+                            break
+                end = start
+        # Collected newest-first during reverse traversal; flip to
+        # chronological (oldest-first) so the final slice keeps the newest.
+        turns.reverse()
     except OSError as e:
         logger.warning("Failed to load dsh memory: %s", e)
-    max_turns = max(1, int(getattr(config, "dsh_memory_turns", 10) or 10)) * 2
     return turns[-max_turns:]
 
 
 def append_memory(user_text: str, assistant_text: str) -> None:
     """Persist one user+assistant turn to the memory file."""
     path = _memory_path()
+    max_turns = max(1, int(getattr(config, "dsh_memory_turns", 10) or 10)) * 2
     try:
         with open(path, "a", encoding="utf-8") as f:
             for role, text in (("user", user_text), ("assistant", assistant_text)):
                 f.write(json.dumps({"role": role, "text": text}, ensure_ascii=False) + "\n")
+            size = os.fstat(f.fileno()).st_size
+        if size > _MEMORY_COMPACT_BYTES:
+            _compact_memory(path, max(max_turns, 100))
     except OSError as e:
         logger.warning("Failed to append dsh memory: %s", e)
+
+
+def _compact_memory(path: str, keep: int) -> None:
+    """Atomically rewrite *path* keeping only the most recent *keep* lines."""
+    try:
+        with open(path, "rb") as f:
+            lines = f.read().split(b"\n")
+        valid = [ln for ln in lines if _parse_memory_line(ln) is not None]
+        keep_lines = valid[-keep:] if keep > 0 else []
+        tmp = f"{path}.tmp_mem_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+        )
+        with os.fdopen(fd, "wb") as out:
+            if keep_lines:
+                out.write(b"\n".join(keep_lines) + b"\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("Failed to compact dsh memory: %s", e)
 
 
 def clear_memory() -> bool:
@@ -210,16 +295,25 @@ def format_context(memory: list[dict], max_chars: int = 0) -> str:
     max_chars = max_chars or int(getattr(config, "dsh_memory_chars", 6000) or 6000)
     if not memory:
         return ""
-    parts = []
+    rendered = []
     for turn in memory:
         label = "用户" if turn["role"] == "user" else "助手"
-        parts.append(f"{label}：{turn['text']}")
-    while parts and len("\n".join(parts)) > max_chars:
-        if len(parts) == 1:
+        rendered.append(f"{label}：{turn['text']}")
+    # O(N) reverse accumulation. Keeping suffix rendered[j:] costs:
+    #   sum(len(p) for p in suffix) + (len(suffix) - 1)  [newline separators].
+    # Walk backwards adding each part's exact contribution (len + 1 separator
+    # for all but the very first kept part) until the budget would be exceeded.
+    kept_start = len(rendered) - 1
+    total = len(rendered[-1])
+    for i in range(len(rendered) - 2, -1, -1):
+        added = len(rendered[i]) + 1  # one newline separator before this older part
+        if total + added > max_chars:
             break
-        parts.pop(0)
-    text = "\n".join(parts)
+        total += added
+        kept_start = i
+    text = "\n".join(rendered[kept_start:])
     if len(text) > max_chars:
+        # Single oversized entry degrades to the exact old tail slice.
         text = text[-max_chars:]
     return text
 
@@ -552,7 +646,7 @@ def _has_bridge_runner_plugin(host_dsh: str, profile: str) -> bool:
 
     def _plugins_contain(plugins_val) -> bool:
         if isinstance(plugins_val, str):
-            for part in re.split(r"[,;\s]+", plugins_val.strip()):
+            for part in _PLUGIN_SPLIT_RE.split(plugins_val.strip()):
                 if _is_target_plugin(part):
                     return True
         elif isinstance(plugins_val, (list, tuple, set)):
@@ -622,8 +716,32 @@ def _has_bridge_runner_plugin(host_dsh: str, profile: str) -> bool:
         if not os.path.isfile(file_path):
             return False
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+            # Content-hash AST cache: immune to tmpfs coarse-clock aliasing;
+            # a same-millisecond same-length rewrite changes the digest.
+            with open(file_path, "rb") as f:
+                raw = f.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                return False
+            digest = hashlib.sha256(raw).digest()
+            with _DSH_CONFIG_AST_CACHE_lock:
+                cached = _DSH_CONFIG_AST_CACHE.get(digest)
+                if cached is not None:
+                    _DSH_CONFIG_AST_CACHE.move_to_end(digest)
+                    data = cached
+                else:
+                    data = None
+            if data is None:
+                text = raw.decode("utf-8")
+                try:
+                    data = json.loads(text)
+                except (json.JSONDecodeError, ValueError):
+                    data = yaml.safe_load(text)
+                if isinstance(data, dict):
+                    with _DSH_CONFIG_AST_CACHE_lock:
+                        _DSH_CONFIG_AST_CACHE[digest] = data
+                        _DSH_CONFIG_AST_CACHE.move_to_end(digest)
+                        while len(_DSH_CONFIG_AST_CACHE) > _DSH_CONFIG_AST_CACHE_MAX:
+                            _DSH_CONFIG_AST_CACHE.popitem(last=False)
             if not isinstance(data, dict):
                 return False
             # Check profile-scoped plugins first
@@ -792,7 +910,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
 
     # 执行前快照本用户 session_dir（绝不碰共享 scratch），用于成功退出后
     # 的产物回退扫描。
-    snapshot_before = _snapshot_regular_files([session_dir])
+    snapshot_before = await asyncio.to_thread(_snapshot_regular_files, [session_dir])
 
     process = None
     try:
@@ -831,7 +949,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         # Artifacts come from raw stdout (before clean_output)
-        artifacts = extract_artifacts(stdout_text, cwd=session_dir)
+        artifacts = await asyncio.to_thread(extract_artifacts, stdout_text, session_dir)
 
         display = clean_display(stdout_text)
 
@@ -853,9 +971,9 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
 
         # Fallback: 成功退出后补扫本用户 session_dir（绝不扫共享 scratch），
         # 把本轮新增/mtime 变新且扩展名在白名单的文件按 realpath 去重合并。
-        extra = collect_session_fallback_artifacts(
-            session_dir, snapshot_before, t0,
-            ext_whitelist=ARTIFACT_FALLBACK_EXTENSIONS,
+        extra = await asyncio.to_thread(
+            collect_session_fallback_artifacts,
+            session_dir, snapshot_before, t0, ARTIFACT_FALLBACK_EXTENSIONS,
         )
         if extra:
             before = len(artifacts)
@@ -954,12 +1072,6 @@ def _cmd_help() -> str:
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
     ]
-    try:
-        from .price import price_feature_ready
-        if price_feature_ready():
-            lines.append("- `/price <链接/口令/词>` — 京东/淘宝查券比价")
-    except ImportError:
-        pass
     lines += [
         "",
         "提示：其他 `/` 指令会直接交给助手处理。",

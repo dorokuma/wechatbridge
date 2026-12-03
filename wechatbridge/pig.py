@@ -1047,7 +1047,7 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
     append_prompt_arg = _write_runtime_prompt(agent_dir, session_dir, prefs)
 
     first = is_first_message(session_dir, backend="pig") or not _has_pig_session(session_dir)
-    snapshot_before = _snapshot_regular_files([session_dir])
+    snapshot_before = await asyncio.to_thread(_snapshot_regular_files, [session_dir])
 
     env = _apply_pig_runtime_env(sanitize_env(session_dir), session_dir)
     env["PAGER"] = "cat"
@@ -1143,8 +1143,8 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
-        display, artifacts, failed, err_src = _parse_pig_output(
-            stdout_text, stderr_text, process.returncode,
+        display, artifacts, failed, err_src = await asyncio.to_thread(
+            _parse_pig_output, stdout_text, stderr_text, process.returncode,
             session_dir, snapshot_before, t0, extra_roots,
         )
         if process.returncode != 0 and not failed and not display:
@@ -1203,9 +1203,9 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
                         return format_timeout_error(timeout, backend="pig"), []
                     r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                     r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
-                    r_display, r_artifacts, r_failed, _ = _parse_pig_output(
-                        r_stdout_text, r_stderr_text, retry_process.returncode,
-                        session_dir, snapshot_before, t0, extra_roots,
+                    r_display, r_artifacts, r_failed, _ = await asyncio.to_thread(
+                        _parse_pig_output, r_stdout_text, r_stderr_text,
+                        retry_process.returncode, session_dir, snapshot_before, t0, extra_roots,
                     )
                     if retry_process.returncode != 0 and not r_failed and not r_display:
                         r_failed = True
@@ -1340,8 +1340,7 @@ def _cmd_pig_model(args: str) -> str:
 def handle_pig_persona(args: str) -> str:
     """Handle /persona for pig — stored in pig_persona.txt (0o600), injected
     via runtime_prompt.txt → --append-system-prompt."""
-    ensure_session_dir()
-    session_dir = get_session_dir()
+    session_dir = ensure_session_dir()
     persona_path = _pig_persona_path(session_dir)
 
     parts = args.strip().split(maxsplit=1)
@@ -1422,12 +1421,6 @@ def _cmd_pig_help() -> str:
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
     ]
-    try:
-        from .price import price_feature_ready
-        if price_feature_ready():
-            lines.append("- `/price <链接/口令/词>` — 京东/淘宝查券比价")
-    except ImportError:
-        pass
     lines += [
         "",
         "提示：其他 `/` 指令会直接交给助手处理。",

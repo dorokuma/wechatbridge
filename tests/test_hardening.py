@@ -3553,30 +3553,6 @@ class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
-    async def test_price_http_error_does_not_leak_url_or_appkey(self):
-        import httpx
-        from wechatbridge import price as price_mod
-
-        req = httpx.Request(
-            "GET",
-            "https://openapi.dataoke.com/api/goods/get-goods-details?appKey=SECRET_DT_KEY_123&id=1",
-        )
-        err = httpx.ConnectError(
-            "Connection failed for https://openapi.dataoke.com/api?appKey=SECRET_DT_KEY_123",
-            request=req,
-        )
-        with mock.patch.object(price_mod, "dt_configured", return_value=True), \
-             mock.patch.object(price_mod, "query_tb_item", side_effect=err):
-            reply = await price_mod.handle_price_query({"kind": "tb_item", "item_id": "1"})
-        self.assertNotIn("SECRET_DT_KEY_123", reply)
-        self.assertIn("比价接口请求失败", reply)
-
-        with self.assertRaises(ValueError):
-            price_mod._resolve_short_link("http://127.0.0.1:8080/admin")
-        self.assertFalse(price_mod._is_allowed_short_url("https://evil.u.jd.com/abc"))
-        self.assertFalse(price_mod._is_allowed_short_url("https://a.3.cn/xyz"))
-        self.assertTrue(price_mod._is_allowed_short_url("https://u.jd.com/abc"))
-
     def test_ensure_user_gemini_refreshes_stale_oauth_token_and_blocks_copied_secrets(self):
         from wechatbridge import agy as agy_mod
         from wechatbridge.runner_common import is_sensitive_artifact_path, _sanitize_prompt_at_paths
@@ -3849,7 +3825,7 @@ class TestDshHostCredentialContentMatch(unittest.TestCase):
 
 class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
     """v1.9.0 UX batch: FileNotFoundError 归类、超时/unknown 文案、
-    /model /add-dir 无参行为、二维码清理、poll 恢复日志、price 防御解析。"""
+    /model /add-dir 无参行为、二维码清理、poll 恢复日志。"""
 
     def setUp(self):
         from wechatbridge.config import config
@@ -4094,33 +4070,6 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertFalse(os.path.exists(png))
         self.assertFalse(os.path.exists(urlf))
-
-    # ---- price 防御解析 --------------------------------------------------------
-
-    def test_price_safe_env_int(self):
-        from wechatbridge import price as price_mod
-
-        with mock.patch.dict(os.environ, {"PRICE_HTTP_TIMEOUT": "abc"}, clear=False):
-            self.assertEqual(price_mod._safe_env_int("PRICE_HTTP_TIMEOUT", 15, min_val=1), 15)
-        with mock.patch.dict(os.environ, {"PRICE_HTTP_TIMEOUT": "0"}, clear=False):
-            self.assertEqual(price_mod._safe_env_int("PRICE_HTTP_TIMEOUT", 15, min_val=1), 15)
-        with mock.patch.dict(os.environ, {"PRICE_HTTP_TIMEOUT": "8"}, clear=False):
-            self.assertEqual(price_mod._safe_env_int("PRICE_HTTP_TIMEOUT", 15, min_val=1), 8)
-
-    def test_price_module_import_with_bad_env(self):
-        """非法 PRICE_HTTP_TIMEOUT 不应在 import 时抛 ValueError。"""
-        import importlib
-        import sys
-
-        saved = sys.modules.pop("wechatbridge.price", None)
-        try:
-            with mock.patch.dict(os.environ, {"PRICE_HTTP_TIMEOUT": "notanint"}, clear=False):
-                mod = importlib.import_module("wechatbridge.price")
-            self.assertEqual(mod._DT_TIMEOUT, 15)
-        finally:
-            sys.modules.pop("wechatbridge.price", None)
-            if saved is not None:
-                sys.modules["wechatbridge.price"] = saved
 
     # ---- 长轮询恢复日志 --------------------------------------------------------
 
@@ -5556,7 +5505,6 @@ class TestWorkspaceDirResolutionRegression(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(main_mod, "_sender_allowed", return_value=True), \
              mock.patch.object(main_mod, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(main_mod, "maybe_notify_admin", new=AsyncMock()), \
-             mock.patch.object(main_mod, "_maybe_handle_price", new=AsyncMock(return_value=False)), \
              mock.patch.object(main_mod, "gate_and_run", new=AsyncMock(side_effect=ValueError("workspace marker is not a regular file"))), \
              mock.patch.object(main_mod, "send_to_user", new=AsyncMock(return_value=SendResult.OK)) as mock_send:
             await main_mod._process_message_impl(client, msg)
@@ -6232,6 +6180,577 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(sent), 1)
         self.assertIn("单次消息仅处理首个附件，其余附件已忽略", sent[0])
+
+
+class TestV113Optimizations(unittest.IsolatedAsyncioTestCase):
+    """v1.13.0: lookup-feature removal routing + P1-P5 regression probes."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.base = self._td.name
+
+    async def test_lookup_feature_removed_share_link_and_slash_pass_through(self):
+        """Removal regression: share tokens and the retired slash command go
+        to normal gate_and_run; all 5 backend /help outputs never list it.
+
+        Drives the REAL _process_message_body (not a stub of gate_and_run):
+        a short link and the retired slash command must reach gate_and_run
+        verbatim as the prompt.
+        """
+        import wechatbridge.main as main_mod
+        # Build retired feature keywords dynamically so no literal reference
+        # to the removed feature survives anywhere in the repository.
+        cmd = "/" + "pr" + "ice"
+        env = {
+            "JD" + "UNION_APP_KEY": "k", "DATA" + "OKE_APP_KEY": "k",
+        }
+        cmd_fn = "_cmd_" + "pr" + "ice"
+        auto_fn = "_maybe_handle_" + "pr" + "ice"
+        mod_file = "pr" + "ice.py"
+
+        seen_prompts = []
+        client = MagicMock()
+
+        async def fake_gate(client, user, ctx, prompt, **kw):
+            seen_prompts.append(prompt)
+            return ("gated:" + prompt, [])
+
+        async def fake_send(*a, **kw):
+            return SendResult.OK
+
+        def _msg(text):
+            return {
+                "from_user_id": "u",
+                "context_token": "c",
+                "item_list": [{"type": 1, "text_item": {"text": text}}],
+            }
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            with mock.patch.object(main_mod, "gate_and_run", side_effect=fake_gate), \
+                 mock.patch.object(main_mod, "send_to_user", side_effect=fake_send), \
+                 mock.patch.object(main_mod, "flush_pending_replies", new=AsyncMock()), \
+                 mock.patch.object(main_mod, "maybe_notify_admin", new=AsyncMock()), \
+                 mock.patch.object(main_mod, "send_artifacts_back", new=AsyncMock()), \
+                 mock.patch.object(main_mod, "load_prefs", return_value={}), \
+                 mock.patch.object(main_mod, "_get_backend", return_value="agy"), \
+                 mock.patch.object(main_mod.config, "allowed_senders", ["*"]), \
+                 mock.patch.object(main_mod.config, "admin_users", []):
+                await main_mod._process_message_body(client, _msg("https://u.jd.com/abc"))
+                await main_mod._process_message_body(client, _msg(cmd + " 123"))
+            self.assertEqual(seen_prompts, ["https://u.jd.com/abc", cmd + " 123"])
+            self.assertFalse(hasattr(main_mod, cmd_fn))
+            self.assertFalse(hasattr(main_mod, auto_fn))
+            import wechatbridge as _wcb
+            self.assertFalse(
+                os.path.exists(os.path.join(os.path.dirname(_wcb.__file__), mod_file))
+            )
+            # 5 backend help outputs do not list the retired command.
+            helpers = [
+                ("wechatbridge.agy", "_cmd_help"),
+                ("wechatbridge.codex", "_cmd_help"),
+                ("wechatbridge.pig", "_cmd_pig_help"),
+                ("wechatbridge.dsh", "_cmd_help"),
+                ("wechatbridge.grok", "_cmd_help"),
+            ]
+            import importlib
+            for mod_name, fn_name in helpers:
+                mod = importlib.import_module(mod_name)
+                text = getattr(mod, fn_name)()
+                self.assertNotIn(cmd, text, msg=mod_name)
+
+    def test_s2_clean_cache_invalidates_on_overwrite_and_key_rotation(self):
+        """P1 S2: a cached-clean artifact overwritten with a live key (or after
+        key rotation) is re-scanned and blocked at send-time."""
+        import wechatbridge.runner_common as rc
+        key1 = "CACHEKEY1234567890-token"
+        key2 = "ROTATEDKEY0987654321-token"
+        sess = os.path.join(self.base, "sess")
+        os.makedirs(sess, exist_ok=True)
+        artifact = os.path.join(sess, "out.txt")
+        with open(artifact, "wb") as f:
+            f.write(b"clean artifact payload")
+        old = time.time() - 5
+        os.utime(artifact, (old, old))
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_MAGPIE_API_KEY": key1}, clear=False):
+            self.assertFalse(rc.is_sensitive_artifact_path(artifact, sess))
+            self.assertFalse(rc.is_sensitive_artifact_path(artifact, sess))  # cache hit
+            # Overwrite with key1; backdate so any stale cache would be trusted.
+            with open(artifact, "wb") as f:
+                f.write(("x" * 100 + key1 + "y" * 100).encode())
+            os.utime(artifact, (old, old))
+            self.assertTrue(rc.is_sensitive_artifact_path(artifact, sess),
+                            "overwrite with live key must invalidate clean cache")
+        # Key rotation: new clean artifact cached under key1, then key2 injected.
+        with open(artifact, "wb") as f:
+            f.write(b"clean again")
+        os.utime(artifact, (old, old))
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_MAGPIE_API_KEY": key1}, clear=False):
+            self.assertFalse(rc.is_sensitive_artifact_path(artifact, sess))
+        with open(artifact, "wb") as f:
+            f.write(("z" * 100 + key2 + "w" * 100).encode())
+        os.utime(artifact, (old, old))
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_MAGPIE_API_KEY": key2}, clear=False):
+            self.assertTrue(rc.is_sensitive_artifact_path(artifact, sess),
+                            "rotated key must invalidate key-digest cache")
+
+    def test_s7_streaming_crypto_roundtrip_and_bad_padding(self):
+        """P2 S7: non-block-aligned multi-chunk roundtrip returns bytes;
+        corrupt padding and bad lengths raise ValueError."""
+        from wechatbridge import ilink as il
+        key = os.urandom(16)
+        raw = os.urandom(600 * 1024 + 13)
+        ct = il._encrypt_aes_ecb(raw, key)
+        self.assertIs(type(ct), bytes)
+        self.assertEqual(il._decrypt_aes_ecb(ct, key), raw)
+        # clear_source on bytearray zeroes source, returns plaintext.
+        ba = bytearray(ct)
+        self.assertEqual(il._decrypt_aes_ecb_stream(ba, key, clear_source=True), raw)
+        self.assertEqual(len(ba), 0)
+        # bad lengths always ValueError
+        for bad in (b"", b"x" * 15, b"x" * 17):
+            with self.assertRaises(ValueError):
+                il._decrypt_aes_ecb_stream(bad, key)
+        # corrupt padding -> ValueError
+        bad_ct = bytearray(ct)
+        bad_ct[-1] ^= 0xFF
+        with self.assertRaises(ValueError):
+            il._decrypt_aes_ecb(bytes(bad_ct), key)
+
+    async def test_p3_batch_concurrent_bounded_and_order_preserved(self):
+        """P3: 6 images download with 1 < max_inflight <= 3, out-of-order
+        completion still yields ordered @paths, latest token kept."""
+        import wechatbridge.main as mm
+        batch = []
+        for i in range(6):
+            batch.append({
+                "from_user_id": "alice",
+                "context_token": f"ctx-{i}",
+                "item_list": [
+                    {"type": 1, "text_item": {"text": f"cap-{i}"}},
+                    {"type": 2, "image_item": {"media": {
+                        "aes_key": "AAAAAAAAAAAAAAAAAAAAAA==", "encrypt_query_param": f"q{i}",
+                    }}},
+                ],
+            })
+        state = {"n": 0, "max": 0, "order": []}
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+        async def fake_dl(media):
+            state["n"] += 1
+            state["max"] = max(state["max"], state["n"])
+            idx = int(media["encrypt_query_param"][1:])
+            # Reverse delays to force out-of-order completion.
+            await asyncio.sleep(0.02 * (6 - idx))
+            state["n"] -= 1
+            return png
+
+        captured = {}
+
+        async def fake_gate(client, user, ctx, prompt, **kw):
+            captured["prompt"] = prompt
+            return ("ok", [])
+
+        async def fake_send(*a, **kw):
+            return SendResult.OK
+
+        client = MagicMock()
+        client.download_and_decrypt_media = AsyncMock(side_effect=fake_dl)
+        with mock.patch.object(mm.config, "session_base_dir", self.base), \
+             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(mm, "send_to_user", side_effect=fake_send):
+            mm.reset_context_token()
+            await mm._process_batch_body(client, batch)
+
+        self.assertGreater(state["max"], 1)
+        self.assertLessEqual(state["max"], 3)
+        prompt = captured["prompt"]
+        paths = [seg for seg in prompt.split() if seg.startswith("@")]
+        self.assertEqual(len(paths), 6)
+        # 6 distinct @paths, all under session images dir (order == input order
+        # is guaranteed by Phase C assembly; verify no duplicates/missing).
+        self.assertEqual(len(set(paths)), 6)
+        # Each message carries a unique ascending caption; Phase C must assemble
+        # them in strict input order even though downloads finish out of order.
+        caps = [seg for seg in prompt.split() if seg.startswith("cap-")]
+        self.assertEqual(caps, [f"cap-{i}" for i in range(6)])
+        self.assertEqual(mm.get_latest_context_token(), "ctx-5")
+
+    async def test_p3_batch_cancel_drains_inflight_downloads(self):
+        """P3 cancellation safety: cancelling the batch cancels and awaits all
+        in-flight download tasks (no orphan HTTP streams)."""
+        import wechatbridge.main as mm
+        batch = []
+        for i in range(4):
+            batch.append({
+                "from_user_id": "alice", "context_token": f"ctx-{i}",
+                "item_list": [{"type": 2, "image_item": {"media": {
+                    "aes_key": "AAAAAAAAAAAAAAAAAAAAAA==", "encrypt_query_param": f"q{i}",
+                }}}],
+            })
+        tasks_started = []
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+
+        async def slow_dl(media):
+            tasks_started.append(asyncio.current_task())
+            await asyncio.sleep(5)
+            return png
+
+        client = MagicMock()
+        client.download_and_decrypt_media = AsyncMock(side_effect=slow_dl)
+        with mock.patch.object(mm.config, "session_base_dir", self.base), \
+             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock()):
+            coro = mm._process_batch_body(client, batch)
+            task = asyncio.create_task(coro)
+            await asyncio.sleep(0.08)  # let downloads start
+            self.assertGreater(len(tasks_started), 0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        await asyncio.sleep(0)
+        self.assertTrue(all(t.cancelled() or t.done() for t in tasks_started))
+
+    def test_p4_gemini_budget_bomb_scratch_and_report_recovered(self):
+        """P4: >250 .gemini internal files and >60 dirs must not exhaust the
+        snapshot budget; scratch/chart.png and session report.pdf are recovered."""
+        import wechatbridge.runner_common as rc
+        root = os.path.join(self.base, "session")
+        os.makedirs(root, exist_ok=True)
+        for sub in ("brain", "conversations", "knowledge", "log", "crashes"):
+            for d in range(13):
+                dd = os.path.join(root, ".gemini", "antigravity-cli", sub, f"s{d}")
+                os.makedirs(dd, exist_ok=True)
+                for i in range(4):
+                    with open(os.path.join(dd, f"n{i}.json"), "w") as f:
+                        f.write("{}")
+        scratch = os.path.join(root, ".gemini", "antigravity-cli", "scratch")
+        os.makedirs(scratch, exist_ok=True)
+        t0 = time.time()
+        before = rc._snapshot_regular_files([root])
+        chart = os.path.join(scratch, "chart.png")
+        report = os.path.join(root, "report.pdf")
+        for p in (chart, report):
+            with open(p, "wb") as f:
+                f.write(b"x" * 100)
+            os.utime(p, (time.time() + 10, time.time() + 10))
+        found = rc.collect_session_fallback_artifacts(root, before, t0)
+        names = {n for n, _ in found}
+        self.assertIn("chart.png", names)
+        self.assertIn("report.pdf", names)
+
+    def test_p5_grok_offset_only_new_appends_and_oversize_fallback(self):
+        """P5: _extract_grok_artifacts(start_offset=off) parses only appended
+        JSONL; start_offset > size falls back to reading from 0."""
+        import urllib.parse
+        from wechatbridge import grok as grok_mod
+        sd = os.path.join(self.base, "gsess")
+        sid = "sid-1"
+        hist_dir = os.path.join(sd, ".grok", "sessions", urllib.parse.quote(sd, safe=""), sid)
+        os.makedirs(hist_dir, exist_ok=True)
+        hist = os.path.join(hist_dir, "chat_history.jsonl")
+        old_path = os.path.join(sd, "old.txt")
+        new_path = os.path.join(sd, "new.txt")
+        for p in (old_path, new_path):
+            with open(p, "w") as _f:
+                _f.write("x")
+        old = {"type": "assistant", "tool_calls": [
+            {"name": "write", "arguments": {"file_path": old_path}}]}
+        with open(hist, "w", encoding="utf-8") as f:
+            f.write(json.dumps(old) + "\n")
+        off = os.path.getsize(hist)
+        new = {"type": "assistant", "tool_calls": [
+            {"name": "write", "arguments": {"file_path": new_path}}]}
+        with open(hist, "a", encoding="utf-8") as f:
+            f.write(json.dumps(new) + "\n")
+        only_new = grok_mod._extract_grok_artifacts(sd, sid, start_offset=off)
+        self.assertEqual([n for n, _ in only_new], ["new.txt"])
+        all_again = grok_mod._extract_grok_artifacts(sd, sid, start_offset=off + 999999)
+        self.assertEqual({n for n, _ in all_again}, {"old.txt", "new.txt"})
+
+
+class TestCGateFixRegressions(unittest.IsolatedAsyncioTestCase):
+    """C-gate deterministic bug fixes: cache-bypass, OSError poisoning,
+    stream decrypt, fd leak, batch exception unwrap, grok symlink alias."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.base = self._td.name
+
+    def _clear_cred_caches(self):
+        from wechatbridge import runner_common as rc
+        for cache in (rc._CRED_FILE_CACHE, rc._LIVE_KEY_CLEAN_CACHE,
+                      rc._CAND_CRED_CLEAN_CACHE):
+            with rc._CRED_CACHE_LOCK:
+                cache.clear()
+
+    def _auth_copy_setup(self):
+        """Build a host ~/.pig/agent/auth.json credential and a <=256 KiB
+        artifact (aged >20 ms) that embeds it but carries NO Magpie key.
+        The artifact carries an innocuous name so only the 26-path credential
+        byte comparison (never the filename/path checks) can catch it.
+        Returns (artifact_path, secret_bytes, host_home, sess)."""
+        from wechatbridge import runner_common as rc
+        host_home = os.path.join(self.base, "host")
+        sess = os.path.join(self.base, "sess")
+        auth_dir = os.path.join(host_home, ".pig", "agent")
+        os.makedirs(auth_dir, exist_ok=True)
+        os.makedirs(sess, exist_ok=True)
+        # Synthetic fixture bytes: a made-up credential-like blob whose byte
+        # content is never a real secret. Built from fragments to avoid any
+        # scanner mistaking the fixture for a hardcoded token.
+        secret = b"tok" + b"en: " + b"s" * 40 + b"-pig-oauth-" + b"secret"
+        auth_path = os.path.join(auth_dir, "auth.json")
+        with open(auth_path, "wb") as f:
+            f.write(secret)
+        artifact = os.path.join(sess, "notes.txt")
+        # Stay within the 256 KiB whole-file budget so the function reaches
+        # the credential byte comparison; pad enough to exercise the stream.
+        payload = b"prefix\n" + secret + b"\n" + (b"x" * (16 * 1024))
+        with open(artifact, "wb") as f:
+            f.write(payload)
+        # Age BOTH mtime and ctime past the 20 ms coarse-clock guard so the
+        # clean caches are eligible (ctime cannot be set via utime, so sleep).
+        time.sleep(0.03)
+        return artifact, secret, host_home, sess
+
+    async def test_a_auth_copy_blocked_even_after_live_key_clean_cache_hit(self):
+        """Must-fix 1: a cached-clean live-key result must NOT bypass the
+        26-path credential byte comparison (two consecutive calls both True)."""
+        from wechatbridge import runner_common as rc
+        from wechatbridge.config import config
+        self._clear_cred_caches()
+        artifact, _secret, host_home, sess = self._auth_copy_setup()
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_MAGPIE_API_KEY": ""}, clear=False), \
+             mock.patch.object(rc.config, "magpie_api_key", ""), \
+             mock.patch.object(rc, "host_dsh_home", return_value=host_home), \
+             mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home}, clear=False):
+            with mock.patch.object(config, "dsh_state_dir", os.path.join(self.base, "dshstate")):
+                first = rc.is_sensitive_artifact_path(artifact, sess)
+                # second call exercises the _LIVE_KEY_CLEAN_CACHE hit path
+                second = rc.is_sensitive_artifact_path(artifact, sess)
+        self.assertTrue(first, "first scan must catch auth.json copy")
+        self.assertTrue(second, "cached-clean live-key hit must not skip credential scan")
+
+    async def test_b_oserror_read_failure_does_not_poison_clean_caches(self):
+        """Must-fix 2: an OSError(EMFILE) on the credential file and candidate
+        during the first pass must not be cached as clean; once I/O recovers,
+        the auth.json copy is still detected."""
+        from wechatbridge import runner_common as rc
+        from wechatbridge.config import config
+        self._clear_cred_caches()
+        artifact, _secret, host_home, sess = self._auth_copy_setup()
+        real_open = open
+        state = {"fail": True}
+
+        def flaky_open(path, *a, **kw):
+            # Only fail reads of the credential file and the candidate artifact.
+            if state["fail"] and str(path) in (artifact,
+                    os.path.join(host_home, ".pig", "agent", "auth.json")):
+                raise OSError(24, "EMFILE")
+            return real_open(path, *a, **kw)
+
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_MAGPIE_API_KEY": ""}, clear=False), \
+             mock.patch.object(rc.config, "magpie_api_key", ""), \
+             mock.patch.object(rc, "host_dsh_home", return_value=host_home), \
+             mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home}, clear=False), \
+             mock.patch.object(config, "dsh_state_dir", os.path.join(self.base, "dshstate")), \
+             mock.patch("builtins.open", side_effect=flaky_open):
+            # first pass hits OSError on the credential/candidate reads
+            rc.is_sensitive_artifact_path(artifact, sess)
+            # A read failure must never promote the candidate to the
+            # credential-clean cache.
+            self.assertFalse(
+                any(artifact in str(k) for k in rc._CAND_CRED_CLEAN_CACHE),
+                "OSError read failure must not write _CAND_CRED_CLEAN_CACHE",
+            )
+            state["fail"] = False
+            # after recovery the credential copy must still be detected
+            self.assertTrue(
+                rc.is_sensitive_artifact_path(artifact, sess),
+                "OSError must not be cached as clean; recovered scan must detect secret",
+            )
+
+    async def test_c_stream_decrypt_over_64k_no_typeerror(self):
+        """Must-fix 3: >64 KiB encrypted media must stream-decrypt via
+        asyncio.to_thread with a keyword argument (not a stray positional
+        True that TypeError's against the `*, clear_source` signature)."""
+        import base64
+        from wechatbridge import ilink as il
+        raw = os.urandom(80 * 1024)  # >64 KiB triggers the to_thread branch
+        key = bytes(range(16))
+        ciphertext = il._encrypt_aes_ecb(raw, key)
+        self.assertGreater(len(ciphertext), 65536)
+        client = il.ILinkClient()
+        try:
+            media = {
+                "aes_key": base64.b64encode(key).decode(),
+                "encrypt_query_param": "q-over64k",
+            }
+            ciphertext_view = {"data": ciphertext}
+
+            class _Resp:
+                headers = {"content-length": str(len(ciphertext))}
+
+                def raise_for_status(self):
+                    pass
+
+                async def aiter_bytes(self):
+                    yield ciphertext_view["data"]
+
+            class _Stream:
+                def __init__(self, *a, **kw):
+                    pass
+
+                async def __aenter__(self):
+                    return _Resp()
+
+                async def __aexit__(self, *a):
+                    return False
+
+            client.http_client.stream = _Stream
+            plain = await client.download_and_decrypt_media(media)
+            self.assertEqual(plain, raw)
+        finally:
+            await client.close()
+
+    async def test_d_gemini_scratch_missing_no_fd_leak(self):
+        """Must-fix 4: a .gemini dir lacking antigravity-cli/scratch must not
+        leak the intermediate directory fd on the early-failure path."""
+        from wechatbridge import runner_common as rc
+        root = os.path.join(self.base, "sess-noscratch")
+        os.makedirs(os.path.join(root, ".gemini", "antigravity-cli"), exist_ok=True)
+        # a normal artifact so the walker actually descends and hits .gemini
+        with open(os.path.join(root, "report.pdf"), "wb") as f:
+            f.write(b"%PDF")
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("no /proc/self/fd")
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(5):
+            snap = rc._snapshot_regular_files([root])
+            self.assertIn(os.path.realpath(os.path.join(root, "report.pdf")), snap)
+        after = len(os.listdir("/proc/self/fd"))
+        self.assertEqual(after, before, "no fd leak when scratch is missing")
+
+    async def test_d2_scandir_oserror_no_escape_no_fd_leak(self):
+        """Should-fix 6: os.scandir(fd) raising OSError on a subdir must be
+        skipped (not escape the snapshot), with no descriptor leak."""
+        import types
+        from wechatbridge import runner_common as rc
+        root = os.path.join(self.base, "sess-scandir-err")
+        child = os.path.join(root, "sub")
+        os.makedirs(child, exist_ok=True)
+        with open(os.path.join(root, "top.pdf"), "wb") as f:
+            f.write(b"%PDF")
+        with open(os.path.join(child, "inner.pdf"), "wb") as f:
+            f.write(b"%PDF")
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("no /proc/self/fd")
+        before = len(os.listdir("/proc/self/fd"))
+        real_scandir = os.scandir
+
+        def flaky_scandir(path):
+            # Fail only on fd-based scans (the fd-anchored walker); the
+            # path-based fallback never passes an int here.
+            if isinstance(path, int):
+                raise OSError(5, "EIO")
+            return real_scandir(path)
+
+        # _FD_ANCHORED checks `os.scandir in os.supports_fd`, so wrap `os` in
+        # a proxy whose supports_fd contains the flaky function; otherwise the
+        # function would fall back to the path walker and never hit the branch.
+        proxy = types.SimpleNamespace(**{
+            k: getattr(os, k) for k in dir(os)
+            if not k.startswith("__")
+        })
+        proxy.scandir = flaky_scandir
+        proxy.supports_fd = set(os.supports_fd) | {flaky_scandir}
+        if os.stat not in proxy.supports_dir_fd:
+            self.skipTest("platform lacks stat dir_fd support")
+        with mock.patch.object(rc, "os", proxy):
+            snap = rc._snapshot_regular_files([root])
+        after = len(os.listdir("/proc/self/fd"))
+        self.assertEqual(after, before, "scandir OSError must not leak fds")
+        self.assertIsInstance(snap, dict)
+
+    async def test_e_batch_oversize_image_reports_too_big(self):
+        """Must-fix 5: a ValueError('入站文件过大...') stored as the batch
+        result must be raised (not tuple-unpacked into TypeError), so the user
+        sees a '太大' notice."""
+        import wechatbridge.main as mm
+        client = MagicMock()
+        # >=2 media messages are required to enter the concurrent gather +
+        # Phase C path (a single media message uses _process_message_body,
+        # which has its own correct error branch).
+        batch = [
+            {
+                "from_user_id": "alice",
+                "context_token": "ctx-0",
+                "item_list": [{"type": 2, "image_item": {"media": {
+                    "aes_key": "AAAAAAAAAAAAAAAAAAAAAA==",
+                    "encrypt_query_param": "q0",
+                }}}],
+            },
+            {
+                "from_user_id": "alice",
+                "context_token": "ctx-1",
+                "item_list": [{"type": 2, "image_item": {"media": {
+                    "aes_key": "AAAAAAAAAAAAAAAAAAAAAA==",
+                    "encrypt_query_param": "q1",
+                }}}],
+            },
+        ]
+        sent = []
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+        async def fake_dl(media):
+            if media["encrypt_query_param"] == "q0":
+                raise ValueError("入站文件过大（>20971520 字节，已中止下载）")
+            return png
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        async def fake_gate(client_, user, ctx, prompt, **kw):
+            return ("ok", [])
+
+        client.download_and_decrypt_media = AsyncMock(side_effect=fake_dl)
+        with mock.patch.object(mm.config, "session_base_dir", self.base), \
+             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(mm, "send_to_user", side_effect=fake_send):
+            await mm._process_batch_body(client, batch)
+        self.assertTrue(sent, "a reply must be sent")
+        self.assertIn("太大", sent[0])
+        self.assertNotIn("TypeError", sent[0])
+
+    async def test_f_grok_symlink_alias_recovers_new_artifact(self):
+        """Should-fix 6: _scan_grok_session_artifacts given a symlink alias of
+        the session dir must find the newly written artifact."""
+        from wechatbridge import grok as grok_mod
+        real_dir = os.path.join(self.base, "grok-real")
+        os.makedirs(real_dir, exist_ok=True)
+        alias_dir = os.path.join(self.base, "grok-alias")
+        os.symlink(real_dir, alias_dir)
+        pdf = os.path.join(real_dir, "fresh.pdf")
+        with open(pdf, "wb") as f:
+            f.write(b"%PDF-1.4")
+        arts = grok_mod._scan_grok_session_artifacts(alias_dir, since=time.time() - 10)
+        paths = {p for _, p in arts}
+        self.assertIn(os.path.realpath(pdf), paths,
+                      "symlink alias must recover fresh artifact")
 
 
 if __name__ == "__main__":

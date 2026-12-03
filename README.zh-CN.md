@@ -89,7 +89,6 @@ wechatbridge
 | `/add-dir <路径>` | 给 Agent 追加可用目录（agy/codex/pig） |
 | `/agents` | 列出可用助手——agy/grok 调起 CLI 查询；codex/pig 返回说明；dsh 不支持 |
 | `/version` | 查看版本、实例名和后端，有新版本会提示 |
-| `/price <链接/词>` | 可选：京东/淘宝查券比价（需配 `JDUNION_*` 或 `DATAOKE_*`） |
 | `/mcp`、`/agent <名称> <任务>` | 扩展工具用法说明 / 把请求改写成子助手提示 |
 
 不支持或 TUI 专用的指令，要么礼貌回绝，要么透传给 CLI。

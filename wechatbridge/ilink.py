@@ -22,6 +22,7 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from .config import config
+from .runner_common import split_message_chunks
 
 logger = logging.getLogger("ilink")
 
@@ -193,16 +194,55 @@ def _parse_aes_key(aes_key_b64: str) -> bytes:
     )
 
 
-def _decrypt_aes_ecb(ciphertext: bytes, key: bytes) -> bytes:
-    """Decrypt AES-128-ECB ciphertext and remove PKCS7 padding."""
+# 256 KiB = 16-byte aligned; decrypt/encrypt chunks feed Cipher.update directly.
+_AES_STREAM_CHUNK = 256 * 1024
+
+
+def _decrypt_aes_ecb_stream(ciphertext, key: bytes, *, clear_source: bool = False) -> bytes:
+    """Streaming AES-128-ECB decrypt with PKCS7 unpad, bounded peak memory.
+
+    Only the final 16-byte ciphertext block needs to pass through the
+    unpadder (PKCS7 padding lives entirely in that block), so a 20 MiB image
+    never allocates a second full-size ``padded`` copy.
+
+    ``clear_source=True`` (only valid for a mutable ``bytearray`` source) zeroes
+    the ciphertext buffer *after* releasing the memoryview and *before* joining
+    plaintext, cutting peak memory from 4x to 2x. The caller must have finished
+    all reads of the source before requesting this.
+    """
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives.padding import PKCS7
 
+    n = len(ciphertext)
+    if n == 0 or n % 16 != 0:
+        raise ValueError("ciphertext length must be a non-zero multiple of 16")
     cipher = Cipher(algorithms.AES(key), modes.ECB())
     decryptor = cipher.decryptor()
-    padded = decryptor.update(ciphertext) + decryptor.finalize()
+    mv = memoryview(ciphertext)
+    pt_chunks: list = []
+    try:
+        # Keep the last 16 bytes of ciphertext for the unpadder path.
+        tail_start = n - 16
+        pos = 0
+        while pos < tail_start:
+            end = min(pos + _AES_STREAM_CHUNK, tail_start)
+            # align to 16 (tail_start is already 16-aligned, chunk is 16-aligned)
+            pt_chunks.append(decryptor.update(mv[pos:end]))
+            pos = end
+        last_block = decryptor.update(mv[tail_start:n]) + decryptor.finalize()
+    finally:
+        mv.release()
+    if clear_source and isinstance(ciphertext, bytearray):
+        ciphertext.clear()
     unpadder = PKCS7(128).unpadder()
-    return unpadder.update(padded) + unpadder.finalize()
+    plaintext = unpadder.update(last_block) + unpadder.finalize()
+    pt_chunks.append(plaintext)
+    return b"".join(pt_chunks)
+
+
+def _decrypt_aes_ecb(ciphertext: bytes, key: bytes) -> bytes:
+    """Decrypt AES-128-ECB ciphertext and remove PKCS7 padding."""
+    return _decrypt_aes_ecb_stream(ciphertext, key, clear_source=False)
 
 
 # ---------------------------------------------------------------------------
@@ -222,16 +262,91 @@ def _encrypt_aes_ecb(plaintext: bytes, key: bytes) -> bytes:
 
     cipher = Cipher(algorithms.AES(key), modes.ECB())
     encryptor = cipher.encryptor()
-    tail_offset = (len(plaintext) // 16) * 16
-    pad_len = 16 - (len(plaintext) - tail_offset)
+    n = len(plaintext)
+    tail_offset = (n // 16) * 16
+    pad_len = 16 - (n - tail_offset)
     tail_padded = plaintext[tail_offset:] + bytes([pad_len] * pad_len)
-    if tail_offset:
-        return (
-            encryptor.update(memoryview(plaintext)[:tail_offset])
-            + encryptor.update(tail_padded)
-            + encryptor.finalize()
-        )
-    return encryptor.update(tail_padded) + encryptor.finalize()
+    ct_chunks: list = []
+    mv = memoryview(plaintext)
+    try:
+        pos = 0
+        while pos < tail_offset:
+            end = min(pos + _AES_STREAM_CHUNK, tail_offset)
+            ct_chunks.append(encryptor.update(mv[pos:end]))
+            pos = end
+        ct_chunks.append(encryptor.update(tail_padded))
+        ct_chunks.append(encryptor.finalize())
+    finally:
+        mv.release()
+    return b"".join(ct_chunks)
+
+
+def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
+    """Read a media file once, computing MD5 and AES-128-ECB ciphertext in a
+    single streaming pass; no full plaintext buffer ever resides in memory.
+
+    Returns ``(rawsize, rawfilemd5_hex, ciphertext_bytes)`` or ``None`` when a
+    safety check rejects the file (caller returns SendResult.FAILED). All
+    original checks (O_NOFOLLOW, S_ISREG, nlink==1, size caps incl. grow-during-
+    read) and log messages are preserved verbatim.
+    """
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, open_flags)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                logger.warning("Refusing non-regular file in send_media: %s", path)
+                return None
+            if st.st_nlink > 1:
+                logger.warning(
+                    "Refusing hard-linked file in send_media (nlink=%d): %s",
+                    st.st_nlink, path,
+                )
+                return None
+            if st.st_size > max_out:
+                logger.warning(
+                    "Refusing oversized file in send_media (%d > %d): %s",
+                    st.st_size, max_out, path,
+                )
+                return None
+            md5 = hashlib.md5()
+            cipher = Cipher(algorithms.AES(aes_key), modes.ECB())
+            encryptor = cipher.encryptor()
+            read_buf = bytearray(_AES_STREAM_CHUNK)
+            mv = memoryview(read_buf)
+            ct_chunks: list = []
+            rem = b""
+            total = 0
+            try:
+                while True:
+                    n = f.readinto(mv)
+                    if not n:
+                        break
+                    total += n
+                    if total > max_out:
+                        logger.warning(
+                            "File grew beyond max_outbound_file_bytes during read: %s", path
+                        )
+                        return None
+                    block = rem + read_buf[:n]
+                    aligned = (len(block) // 16) * 16
+                    md5.update(read_buf[:n])
+                    if aligned:
+                        ct_chunks.append(encryptor.update(block[:aligned]))
+                    rem = block[aligned:]
+            finally:
+                mv.release()
+            pad_len = 16 - len(rem)
+            tail_padded = rem + bytes([pad_len] * pad_len)
+            ct_chunks.append(encryptor.update(tail_padded))
+            ct_chunks.append(encryptor.finalize())
+            return total, md5.hexdigest(), b"".join(ct_chunks)
+    except OSError as e:
+        logger.error("Cannot read file %s: %s", path, e)
+        return None
 
 
 def _aes_padded_size(rawsize: int) -> int:
@@ -593,44 +708,21 @@ class ILinkClient:
         """
         logger.info("send_media: %s for user %s", path, to_user_id)
         max_out = max(int(config.max_outbound_file_bytes), 1)
-        try:
-            open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(path, open_flags)
-            with os.fdopen(fd, "rb") as f:
-                st = os.fstat(f.fileno())
-                if not stat.S_ISREG(st.st_mode):
-                    logger.warning("Refusing non-regular file in send_media: %s", path)
-                    return SendResult.FAILED
-                if st.st_nlink > 1:
-                    logger.warning(
-                        "Refusing hard-linked file in send_media (nlink=%d): %s",
-                        st.st_nlink, path,
-                    )
-                    return SendResult.FAILED
-                if st.st_size > max_out:
-                    logger.warning(
-                        "Refusing oversized file in send_media (%d > %d): %s",
-                        st.st_size, max_out, path,
-                    )
-                    return SendResult.FAILED
-                plaintext = f.read(max_out + 1)
-            if len(plaintext) > max_out:
-                logger.warning("File grew beyond max_outbound_file_bytes during read: %s", path)
-                return SendResult.FAILED
-        except OSError as e:
-            logger.error("Cannot read file %s: %s", path, e)
-            return SendResult.FAILED
-
-        rawsize = len(plaintext)
-        rawfilemd5 = hashlib.md5(plaintext).hexdigest()
-        filekey = os.urandom(16).hex()
         aes_key = os.urandom(16)
+        # Streaming read + MD5 + AES run in a worker thread so disk I/O and
+        # hashing never block the event loop. Returns an immutable ``bytes``
+        # ciphertext (never bytearray) for httpx's fixed Content-Length path.
+        prepared = await asyncio.to_thread(
+            _read_hash_and_encrypt_media, path, max_out, aes_key
+        )
+        if prepared is None:
+            return SendResult.FAILED
+        rawsize, rawfilemd5, ciphertext = prepared
+        filekey = os.urandom(16).hex()
         logger.debug(
             "send_media: rawsize=%d rawfilemd5=%s filekey=%s aes_key=%.8s...",
             rawsize, rawfilemd5, filekey, aes_key.hex(),
         )
-        ciphertext = _encrypt_aes_ecb(plaintext, aes_key)
-        del plaintext
         filesize = len(ciphertext)
 
         # Determine media_type from mime (only common rasters → IMAGE)
@@ -867,9 +959,16 @@ class ILinkClient:
         per-chunk outcome (TOKEN_INVALID wins over FAILED) so callers can tell an
         expired context_token apart from a transient failure.
         """
-        from .runner_common import split_message_chunks
-
-        chunks = split_message_chunks(text, config.message_chunk_chars)
+        # Fast path: send_to_user already split the reply; do not re-split each
+        # chunk. Signature of client.send_message is unchanged.
+        limit = config.message_chunk_chars
+        if (
+            isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+            and len(text or "") <= limit
+        ):
+            chunks = [text or ""]
+        else:
+            chunks = split_message_chunks(text, limit)
         url = f"{baseurl}/ilink/bot/sendmessage"
         headers = _common_headers(has_auth=True, bot_token=bot_token)
         result = SendResult.OK
@@ -976,19 +1075,27 @@ class ILinkClient:
                         f"入站文件过大（>{max_in} 字节，已中止下载）"
                     )
                 buf.extend(piece)
-        encrypted = bytes(buf)
-        if len(encrypted) > max_in:
+        enc_len = len(buf)
+        if enc_len > max_in:
             raise ValueError(
-                f"入站文件过大（{len(encrypted)} > {max_in} 字节）"
+                f"入站文件过大（{enc_len} > {max_in} 字节）"
             )
         elapsed = time.time() - t0
-        logger.debug("CDN download: %d bytes in %.3fs", len(encrypted), elapsed)
+        logger.debug("CDN download: %d bytes in %.3fs", enc_len, elapsed)
 
-        # AES-128-ECB decrypt
-        plaintext = _decrypt_aes_ecb(encrypted, key)
+        # AES-128-ECB decrypt. No ``bytes(buf)`` copy: the bytearray is passed
+        # directly into the streaming decryptor, which zeroes it (after
+        # releasing its memoryview, before joining plaintext) for a 2x peak.
+        # Large payloads are decrypted off-loop to keep long-poll responsive.
+        if enc_len > 65536:
+            plaintext = await asyncio.to_thread(
+                _decrypt_aes_ecb_stream, buf, key, clear_source=True
+            )
+        else:
+            plaintext = _decrypt_aes_ecb_stream(buf, key, clear_source=True)
         if len(plaintext) > max_in:
             raise ValueError(
                 f"入站解密后文件过大（{len(plaintext)} > {max_in} 字节）"
             )
-        logger.info("Media decrypted: %d bytes -> %d bytes", len(encrypted), len(plaintext))
+        logger.info("Media decrypted: %d bytes -> %d bytes", enc_len, len(plaintext))
         return plaintext
