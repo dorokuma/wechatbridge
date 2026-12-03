@@ -308,7 +308,7 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
 
     # 执行前快照 session_dir（仅限单用户会话目录，绝不碰共享 scratch），
     # 用于成功退出后的产物回退扫描。
-    snapshot_before = _snapshot_regular_files([session_dir])
+    snapshot_before = await asyncio.to_thread(_snapshot_regular_files, [session_dir])
 
     process = None
     try:
@@ -340,13 +340,15 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
         # Allowed roots: per-user session_dir + shared agy scratch +
         # validated --add-dir roots. Never scan the shared scratch dir.
         _art_roots = [config.agy_scratch_dir] + valid_add_dirs
-        artifacts = [
-            (n, p)
-            for n, p in extract_artifacts(
-                stdout_text, session_dir=session_dir, allowed_roots=_art_roots
-            )
-            if not is_sensitive_artifact_path(p, session_dir)
-        ]
+        def _extract_and_filter(text):
+            return [
+                (n, p)
+                for n, p in extract_artifacts(
+                    text, session_dir=session_dir, allowed_roots=_art_roots
+                )
+                if not is_sensitive_artifact_path(p, session_dir)
+            ]
+        artifacts = await asyncio.to_thread(_extract_and_filter, stdout_text)
 
         # Clean display text
         display = clean_output(stdout_text) or EMPTY_REPLY
@@ -404,18 +406,13 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                     r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
                     # Any useful stdout after retry counts as recovered (agy may exit non-zero)
                     if r_stdout_text:
-                        r_artifacts = [
-                            (n, p)
-                            for n, p in extract_artifacts(
-                                r_stdout_text, session_dir=session_dir,
-                                allowed_roots=_art_roots,
-                            )
-                            if not is_sensitive_artifact_path(p, session_dir)
-                        ]
+                        r_artifacts = await asyncio.to_thread(
+                            _extract_and_filter, r_stdout_text
+                        )
                         # 重试进程成功回话：也补扫 session_dir 本轮新增产物。
-                        r_extra = collect_session_fallback_artifacts(
-                            session_dir, snapshot_before, t0,
-                            ext_whitelist=ARTIFACT_FALLBACK_EXTENSIONS,
+                        r_extra = await asyncio.to_thread(
+                            collect_session_fallback_artifacts,
+                            session_dir, snapshot_before, t0, ARTIFACT_FALLBACK_EXTENSIONS,
                         )
                         if r_extra:
                             r_artifacts = merge_artifact_groups(r_artifacts, r_extra)
@@ -447,9 +444,9 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
         # B: 成功退出后回退扫描——只扫本用户 session_dir（绝不扫共享
         # config.agy_scratch_dir），把本轮新增/mtime 变新且扩展名在白名单
         # 的文件按 realpath 去重合并进 artifacts。
-        extra = collect_session_fallback_artifacts(
-            session_dir, snapshot_before, t0,
-            ext_whitelist=ARTIFACT_FALLBACK_EXTENSIONS,
+        extra = await asyncio.to_thread(
+            collect_session_fallback_artifacts,
+            session_dir, snapshot_before, t0, ARTIFACT_FALLBACK_EXTENSIONS,
         )
         if extra:
             before = len(artifacts)
@@ -595,12 +592,6 @@ def _cmd_help() -> str:
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
     ]
-    try:
-        from .price import price_feature_ready
-        if price_feature_ready():
-            lines.append("- `/price <链接/口令/词>` — 京东/淘宝查券比价")
-    except ImportError:
-        pass
     lines += [
         "",
         "提示：其他 `/` 指令（如 `/goal`、`/grill-me`、`/schedule` 等）会直接交给助手处理。",

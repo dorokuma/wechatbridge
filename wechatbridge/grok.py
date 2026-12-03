@@ -48,6 +48,11 @@ _GROK_SKIP_DIR_NAMES = frozenset({
     ".grok",
     ".gemini",
     ".codex",
+    ".pig",
+    ".pi",
+    ".dsh",
+    ".ssh",
+    ".gnupg",
     ".git",
     "__pycache__",
     "node_modules",
@@ -455,12 +460,14 @@ def _resolve_grok_artifact_path(fp: str, session_dir: str, since: float, seen: s
         fp = os.path.abspath(fp)
     except (OSError, ValueError):
         return
-    if is_sensitive_artifact_path(fp, session_dir):
-        return
+    # mtime pre-filter BEFORE the 26-path credential content scan: old files
+    # never need sensitive scanning.
     try:
         if since and os.path.getmtime(fp) < since - 2.0:
             return
     except OSError:
+        return
+    if is_sensitive_artifact_path(fp, session_dir):
         return
     key = (os.path.basename(fp), fp)
     if key not in seen:
@@ -468,7 +475,7 @@ def _resolve_grok_artifact_path(fp: str, session_dir: str, since: float, seen: s
         artifacts.append(key)
 
 
-def _extract_grok_artifacts(session_dir: str, session_id: str, since: float = 0.0) -> list:
+def _extract_grok_artifacts(session_dir: str, session_id: str, since: float = 0.0, start_offset: int = 0) -> list:
     """Extract (name, abs_path) tuples from grok session chat_history.jsonl.
 
     grok stores sessions under $HOME/.grok/sessions/<url-encoded-cwd>/<session-id>/.
@@ -491,15 +498,31 @@ def _extract_grok_artifacts(session_dir: str, session_id: str, since: float = 0.
 
     artifacts = []
     seen = set()
+    # Optional byte offset: only parse lines appended this turn. If the file
+    # was rebuilt/truncated (offset > size), fall back to reading from 0.
+    # Binary mode + byte-level seek avoids splitting a multi-byte UTF-8 char.
+    offset = max(0, int(start_offset or 0))
     try:
-        with open(chat_history, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line.startswith("{"):
+        file_size = os.path.getsize(chat_history)
+        if offset > file_size:
+            offset = 0
+        with open(chat_history, "rb") as f:
+            if offset:
+                # Only discard the first line when the offset lands mid-line
+                # (byte just before offset is not a newline).
+                f.seek(offset - 1)
+                mid_line = f.read(1) != b"\n"
+                f.seek(offset)
+                if mid_line:
+                    f.readline()
+            for raw_line in f:
+                line = raw_line.strip()
+                # Fast substring skip: 95%+ of lines are plain dialogue.
+                if not line.startswith(b"{") or b"tool_calls" not in line:
                     continue
                 try:
-                    d = json.loads(line)
-                except json.JSONDecodeError:
+                    d = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     continue
                 if d.get("type") == "assistant" and d.get("tool_calls"):
                     for tc in d.get("tool_calls", []):
@@ -533,7 +556,10 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
     trees so bundled skill PDFs are not sent back.
 
     Bounded like the codex fallback: empty result if the walk exceeds
-    200 files, 50 directories, or 2 seconds.
+    200 files, 50 directories, or 2 seconds. Traversal is fd-anchored on POSIX
+    (``O_DIRECTORY | O_NOFOLLOW`` + ``os.scandir(fd)`` + ``os.stat(dir_fd=)``)
+    so a symlink swapped in mid-walk is refused; non-POSIX falls back to a
+    path walk retaining ``path_is_under``.
     """
     if not since or not session_dir or not os.path.isdir(session_dir):
         return []
@@ -548,34 +574,114 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
     max_dirs = 50
     max_scan_time = 2.0
 
+    _FD_ANCHORED = (
+        hasattr(os, "supports_dir_fd")
+        and os.stat in os.supports_dir_fd
+        and hasattr(os, "supports_fd")
+        and os.scandir in os.supports_fd
+        and hasattr(os, "O_DIRECTORY")
+    )
+
+    def _consider(name, full, st):
+        """Append a fresh regular file candidate; return False on budget abort."""
+        nonlocal file_count
+        if stat.S_ISDIR(st.st_mode):
+            return True
+        if not stat.S_ISREG(st.st_mode):
+            return True
+        file_count += 1
+        if file_count > max_files:
+            return False
+        if st.st_mtime < cutoff or st.st_nlink != 1:
+            return True
+        real = os.path.realpath(full)
+        if not path_is_under(real, session_dir):
+            return True
+        if is_sensitive_artifact_path(real, session_dir):
+            return True
+        key = (os.path.basename(real), real)
+        if key not in seen:
+            seen.add(key)
+            artifacts.append(key)
+        return True
+
+    if _FD_ANCHORED:
+        try:
+            root_fd = os.open(
+                session_dir,
+                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except OSError:
+            return []
+        owned = [root_fd]
+        stack = [(root_fd, session_dir, True)]
+        aborted = False
+        try:
+            while stack:
+                dfd, dpath, is_root = stack.pop()
+                if not is_root:
+                    dir_count += 1
+                    if dir_count > max_dirs or time.monotonic() - t_start > max_scan_time:
+                        aborted = True
+                        break
+                with os.scandir(dfd) as it:
+                    entries = list(it)
+                for entry in entries:
+                    name = entry.name
+                    if name in _GROK_SKIP_FILE_NAMES or name.startswith(".initialized."):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        if name.startswith(".") or name in _GROK_SKIP_DIR_NAMES:
+                            continue
+                        try:
+                            child = os.open(
+                                name,
+                                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                                dir_fd=dfd,
+                            )
+                        except OSError:
+                            continue
+                        owned.append(child)
+                        stack.append((child, os.path.join(dpath, name), False))
+                        continue
+                    full = os.path.join(dpath, name)
+                    if not _consider(name, full, st):
+                        aborted = True
+                        break
+                if aborted:
+                    break
+        finally:
+            for fd in owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        return [] if aborted else artifacts
+
+    # Non-POSIX fallback: original os.walk path walk with path_is_under guard.
     for dirpath, dirnames, filenames in os.walk(session_dir, followlinks=False):
         dir_count += 1
         if dir_count > max_dirs or time.monotonic() - t_start > max_scan_time:
             return []
         dirnames[:] = [d for d in dirnames if d not in _GROK_SKIP_DIR_NAMES]
         for fn in filenames:
-            file_count += 1
-            if file_count > max_files:
-                return []
             if fn in _GROK_SKIP_FILE_NAMES or fn.startswith(".initialized."):
                 continue
             fp = os.path.join(dirpath, fn)
             try:
                 if os.path.islink(fp) or not os.path.isfile(fp):
                     continue
-                if os.path.getmtime(fp) < cutoff:
-                    continue
-                if not path_is_under(fp, session_dir):
-                    continue
-                real = os.path.realpath(fp)
+                st = os.lstat(fp)
             except OSError:
                 continue
-            if is_sensitive_artifact_path(real, session_dir):
-                continue
-            key = (os.path.basename(real), real)
-            if key not in seen:
-                seen.add(key)
-                artifacts.append(key)
+            if not _consider(fn, fp, st):
+                return []
     return artifacts
 
 
@@ -599,7 +705,32 @@ def _merge_grok_artifacts(*groups) -> list:
     return merged
 
 
-def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0) -> tuple:
+def _snapshot_grok_history_sizes(session_dir: str) -> dict:
+    """Map chat_history.jsonl path -> current byte size (pre-child-run)."""
+    sessions_root = os.path.join(session_dir, ".grok", "sessions")
+    out: dict = {}
+    if not os.path.isdir(sessions_root):
+        return out
+    try:
+        for cwd_entry in os.scandir(sessions_root):
+            if not cwd_entry.is_dir(follow_symlinks=False):
+                continue
+            for sess_entry in os.scandir(cwd_entry.path):
+                if not sess_entry.is_dir(follow_symlinks=False):
+                    continue
+                hist = os.path.join(sess_entry.path, "chat_history.jsonl")
+                try:
+                    st = os.stat(hist, follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
+                        out[hist] = st.st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, history_offsets: dict | None = None) -> tuple:
     """Parse grok JSON output into (display_text, artifacts).
 
     Handles both success JSON ({text, sessionId, ...}) and error JSON
@@ -624,7 +755,15 @@ def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0) -
 
     artifacts = []
     if session_id:
-        artifacts = _extract_grok_artifacts(session_dir, session_id, since=since)
+        hist_dir = os.path.join(
+            session_dir, ".grok", "sessions",
+            urllib.parse.quote(session_dir, safe=""), session_id,
+        )
+        hist_path = os.path.join(hist_dir, "chat_history.jsonl")
+        offset = (history_offsets or {}).get(hist_path, 0)
+        artifacts = _extract_grok_artifacts(
+            session_dir, session_id, since=since, start_offset=offset
+        )
     # Merge directory scan so pdf/docx created via shell still go back.
     artifacts = _merge_grok_artifacts(
         artifacts, _scan_grok_session_artifacts(session_dir, since)
@@ -669,6 +808,9 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
     t0 = time.time()
     session_dir = ensure_grok_dir()
     grok_dir = os.path.join(session_dir, ".grok")
+    # Record chat_history.jsonl sizes BEFORE the child appends this turn's
+    # events so _extract_grok_artifacts can parse only the new tail.
+    history_offsets = _snapshot_grok_history_sizes(session_dir)
 
     if not _grok_has_credentials():
         logger.warning(
@@ -730,7 +872,9 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
-        display, artifacts = _parse_grok_output(stdout_text, session_dir, since=t0)
+        display, artifacts = await asyncio.to_thread(
+            _parse_grok_output, stdout_text, session_dir, t0, history_offsets
+        )
 
         # Failure detection: 非零退出一律视为失败（与 agy 行为对齐）；
         # 零退出但 stdout 是已格式化的错误/通知气泡（❌ 或 🔔，含限流）也算失败。
@@ -782,7 +926,9 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
 
                 r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                 r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
-                r_display, r_artifacts = _parse_grok_output(r_stdout_text, session_dir, since=t0)
+                r_display, r_artifacts = await asyncio.to_thread(
+                    _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets
+                )
                 r_failed = retry_process.returncode != 0 or (
                     isinstance(r_display, str) and is_bridge_formatted_reply(r_display)
                 )
@@ -1012,12 +1158,6 @@ def _cmd_help() -> str:
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
     ]
-    try:
-        from .price import price_feature_ready
-        if price_feature_ready():
-            lines.append("- `/price <链接/口令/词>` — 京东/淘宝查券比价")
-    except ImportError:
-        pass
     lines += [
         "",
         "提示：其他 `/` 指令会直接交给助手处理。",

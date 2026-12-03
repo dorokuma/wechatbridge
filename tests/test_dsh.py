@@ -1061,6 +1061,32 @@ class TestDshMemory(unittest.TestCase):
         # mtime should have been refreshed to current time
         self.assertAlmostEqual(os.path.getmtime(sid_path), time.time(), delta=5)
 
+    def test_load_memory_binary_tail_read_splits_cjk_multibyte_at_64kib(self):
+        """M1: a 64 KiB chunk boundary landing inside a multi-byte UTF-8 char
+        must not raise UnicodeDecodeError; newest turns still load correctly."""
+        import json as _json
+        from wechatbridge import dsh as dsh_mod
+        from wechatbridge.dsh import append_memory, load_memory, _memory_path
+
+        path = _memory_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # First line is one large CJK turn whose UTF-8 bytes exceed 64 KiB so
+        # a reverse chunk boundary lands strictly inside a 3-byte char.
+        huge = "中" * 30000
+        with open(path, "wb") as f:
+            f.write(
+                (_json.dumps({"role": "user", "text": huge}, ensure_ascii=False) + "\n").encode("utf-8")
+            )
+        # Append the newest short record via the public API so compaction path
+        # is also exercised.
+        append_memory("最新问题", "最新回答")
+        # Force the tail-read path (>64 KiB) with a small turns budget.
+        with mock.patch.object(dsh_mod.config, "dsh_memory_turns", 2):
+            turns = load_memory()  # must NOT raise UnicodeDecodeError
+        self.assertTrue(turns)
+        self.assertEqual(turns[-1], {"role": "assistant", "text": "最新回答"})
+        self.assertEqual(turns[-2], {"role": "user", "text": "最新问题"})
+
 
 class TestRunDshMemoryIntegration(unittest.IsolatedAsyncioTestCase, _DshIntegrationBase):
     """Second message must carry the first turn's context (continuity)."""

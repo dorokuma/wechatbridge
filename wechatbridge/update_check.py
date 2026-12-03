@@ -7,6 +7,8 @@ import asyncio
 import logging
 import re
 
+_LEADING_DIGITS_RE = re.compile(r"\d+")
+
 import httpx
 
 from . import __version__
@@ -31,7 +33,7 @@ def _parse_version(v: str) -> tuple:
     parts = v.split(".")
     result = []
     for seg in parts:
-        m = re.match(r"\d+", seg)
+        m = _LEADING_DIGITS_RE.match(seg)
         result.append(int(m.group()) if m else 0)
     return tuple(result)
 

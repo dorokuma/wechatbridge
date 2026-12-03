@@ -81,6 +81,9 @@ _background_tasks: set = set()
 # 每轮回传给用户的产物上限：超出只发前 N 个并合并提示（防单轮刷屏/滥用）。
 MAX_OUTBOUND_ARTIFACTS_PER_TURN = 10
 
+# 单次批量合并中并发预取媒体的上限:把同时驻留的解密媒体缓冲限制在 3 份。
+_BATCH_MEDIA_DOWNLOAD_CONCURRENCY = 3
+
 
 # Invisible / direction-overriding chars plus every "@"-equivalent stripped
 # from display filenames: zero-width U+200B–U+200F, bidi controls
@@ -648,69 +651,6 @@ async def _run_llm_with_guard(
     return reply, artifacts
 
 
-async def _maybe_handle_price(
-    client: ILinkClient, from_user: str, context_token: str, text: str
-) -> bool:
-    """Auto-trigger the price lookup for share tokens (jd short links,
-    taokouling, tb short links). Returns True when the message was fully
-    handled (price card already sent); False to continue the normal flow.
-
-    Plain product URLs deliberately pass through to the CLI — the user may
-    want the assistant to work on the page; /price covers those explicitly.
-    """
-    try:
-        from .price import detect_price_trigger, handle_price_query, price_feature_ready
-    except ImportError:
-        return False
-
-    if not price_feature_ready():
-        return False  # 未配置 key: 拦截层不激活,一切照旧
-
-    trigger = detect_price_trigger(text)
-    if not trigger or trigger["kind"] not in ("jd_short", "tkl", "tb_short"):
-        return False
-
-    logger.info("比价触发 from=%s: kind=%s", from_user, trigger["kind"])
-    reply = await handle_price_query(trigger)
-    result = await send_to_user(
-        client, reply, context_token=context_token, to_user=from_user
-    )
-    if send_succeeded(result):
-        logger.info("比价回复已发送到 %s", from_user)
-    else:
-        logger.warning("比价回复发送失败到 %s", from_user)
-    return True
-
-
-async def _cmd_price(args: str) -> str:
-    """Handle /price <链接|分享码|淘口令> — force a price lookup.
-
-    Bridge-native: no CLI subprocess, no global slot usage. This is the
-    explicit trigger for plain product URLs that otherwise pass through.
-    """
-    from .price import detect_price_trigger, handle_price_query, price_feature_ready
-
-    target = args.strip()
-    if not target:
-        return (
-            "💰 **比价** 💰\n\n"
-            "用法: `/price <商品链接|分享码|淘口令>`\n\n"
-            "京东短链/淘口令直接发消息即可自动比价；"
-            "普通商品页链接需要用 /price 触发。"
-        )
-    if not price_feature_ready():
-        return (
-            "ℹ️ **比价功能未启用** ℹ️\n\n"
-            "在桥的 .env 里配置以下任一项后重启：\n"
-            "`JDUNION_APP_KEY` / `JDUNION_APP_SECRET`（京东联盟）\n"
-            "`DATAOKE_APP_KEY` / `DATAOKE_APP_SECRET`（淘宝/天猫，大淘客代理）"
-        )
-    trigger = detect_price_trigger(target)
-    if not trigger:
-        return "❓ 没认出这是商品链接或分享码。支持：京东短链、淘口令、淘宝分享、京东/淘宝商品页链接。"
-    return await handle_price_query(trigger)
-
-
 async def _handle_slash(
     client: ILinkClient,
     text: str,
@@ -748,10 +688,6 @@ async def _handle_slash(
     # /agent 也在这里处理：统一走 gate_and_run 确认门，不能绕开 is_dangerous
     if cmd == "/agent":
         return await _cmd_agent(client, args, context_token)
-
-    # /price — bridge-native price lookup (京东联盟 / 大淘客)
-    if cmd == "/price":
-        return await _cmd_price(args)
 
     if cmd == "/version":
         return (
@@ -903,6 +839,12 @@ def _detect_image_ext(data: bytes) -> str:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp"
     return "bin"
+
+
+def _write_inbound_bytes(save_path: str, data: bytes) -> None:
+    """Write one decrypted inbound media buffer to disk (worker-thread helper)."""
+    with open(save_path, "wb") as f:
+        f.write(data)
 
 
 # ---------------------------------------------------------------------------
@@ -1123,7 +1065,9 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                     await _notify_failure(art_name, "skipped")
                     continue
             real_path = os.path.realpath(art_path)
-            if is_sensitive_artifact_path(real_path, session_dir):
+            # Sensitive scan does disk I/O (stat + credential reads); run it in a
+            # worker thread so a large artifact never blocks the long-poll loop.
+            if await asyncio.to_thread(is_sensitive_artifact_path, real_path, session_dir):
                 # The path itself may carry a live key in a segment — log
                 # the redacted form only.
                 logger.warning(
@@ -1434,6 +1378,10 @@ async def _process_batch_body(
     file_count = 0
     has_multi_media = False
 
+    # ---- Phase A: 顺序预解析 + token 推进（零并发） ----------------------------
+    # 下载协程绝不触碰全局状态；remember_context_token 仍按消息原序单线程推进，
+    # 与串行版 100% 一致（红线 2）。
+    prepared: list[dict] = []
     for m in batch_msgs:
         m_ctx = m.get("context_token", "")
         if m_ctx:
@@ -1442,24 +1390,107 @@ async def _process_batch_body(
         if media_count > 1:
             has_multi_media = True
             logger.info("批量多附件消息 from=%s count=%d", from_user, media_count)
+        prepared.append({
+            "text": text, "image": image_media, "file": file_media,
+            "file_name": file_name, "voice": voice_text,
+            "has_voice": has_voice, "kind": None, "result": None,
+        })
+
+    # ---- Phase B: Semaphore(3) 有界并发下载 + 落盘即释内存 + 取消排空 ---------
+    async def _download_and_save_one(kind, media, file_name):
+        async with sem:
+            plain_bytes = await client.download_and_decrypt_media(media)
+            try:
+                if kind == "image":
+                    ext = _detect_image_ext(plain_bytes)
+                    images_dir = os.path.join(session_dir, "images")
+                    os.makedirs(images_dir, exist_ok=True)
+                    try:
+                        os.chmod(images_dir, 0o700)
+                    except OSError:
+                        pass
+                    save_path = os.path.join(images_dir, f"{uuid.uuid4().hex[:12]}.{ext}")
+                else:
+                    files_dir = os.path.join(session_dir, "files")
+                    os.makedirs(files_dir, exist_ok=True)
+                    try:
+                        os.chmod(files_dir, 0o700)
+                    except OSError:
+                        pass
+                    ext = os.path.splitext(os.path.basename(file_name or ""))[1]
+                    save_name = f"{uuid.uuid4().hex[:12]}{ext}" if ext else uuid.uuid4().hex[:12]
+                    save_path = os.path.join(files_dir, save_name)
+                # 落盘放到工作线程，避免阻塞事件循环；落盘后立即释放解密缓冲引用。
+                await asyncio.to_thread(_write_inbound_bytes, save_path, plain_bytes)
+                return (save_path, len(plain_bytes), ext)
+            finally:
+                plain_bytes = None  # 尽早释放，最多 3 份解密缓冲驻留
+
+    media_indices = [
+        i for i, p in enumerate(prepared)
+        if (p["image"] and p["image"].get("aes_key")) or (p["file"] and p["file"].get("aes_key"))
+    ]
+    sem = asyncio.Semaphore(_BATCH_MEDIA_DOWNLOAD_CONCURRENCY)
+    tasks: dict = {}
+    if len(media_indices) >= 2:
+        # 2+ 媒体才创建并发 Task；单媒体/纯文本批次直接走下方同步单路径，零额外开销。
+        for i in media_indices:
+            p = prepared[i]
+            if p["image"]:
+                p["kind"] = "image"
+                media = p["image"]
+            else:
+                p["kind"] = "file"
+                media = p["file"]
+            tasks[i] = asyncio.create_task(
+                _download_and_save_one(p["kind"], media, p["file_name"])
+            )
+        try:
+            # return_exceptions=True:单个下载失败作为结果保留,交给 Phase C 按原
+            # 分支记 logger.exception 并生成中文错误,不中断整批其余消息。
+            outcomes = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        except BaseException:
+            # /stop、打断合并或 relogin 排空取消时：取消并 await 全部在途 async
+            # HTTP 下载任务后才退出，绝不在 client.close() 后残留悬挂流。
+            # 注：取消排空的是 async HTTP 下载任务；已启动的落盘 to_thread
+            # 线程不持有 HTTP 流、不受 cancel 影响，会自行结束，不阻塞取消。
+            for t in tasks.values():
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            raise
+        for i, outcome in zip(tasks.keys(), outcomes):
+            prepared[i]["result"] = outcome
+    elif len(media_indices) == 1:
+        # 单媒体：无并发，直接 await（结果与并发路径同构，供 Phase C 统一消费）。
+        i = media_indices[0]
+        p = prepared[i]
+        p["kind"] = "image" if p["image"] else "file"
+        media = p["image"] if p["image"] else p["file"]
+        try:
+            prepared[i]["result"] = await _download_and_save_one(
+                p["kind"], media, p["file_name"]
+            )
+        except Exception as e:
+            # 存异常对象本身，Phase C 按原逻辑记录 logger.exception 并判 "过大"。
+            prepared[i]["result"] = e
+
+    # ---- Phase C: 严格按原始下标 0..N-1 组装 ----------------------------------
+    for p in prepared:
+        text = p["text"]
+        image_media = p["image"]
+        file_media = p["file"]
+        file_name = p["file_name"]
+        voice_text = p["voice"]
+        has_voice = p["has_voice"]
         if image_media:
             if not image_media.get("aes_key"):
                 logger.warning("批量图片缺少 aes_key from=%s", from_user)
                 errors.append("部分图片信息不完整，请重新发送。")
                 continue
             try:
-                plain_bytes = await client.download_and_decrypt_media(image_media)
-                ext = _detect_image_ext(plain_bytes)
-                images_dir = os.path.join(session_dir, "images")
-                os.makedirs(images_dir, exist_ok=True)
-                try:
-                    os.chmod(images_dir, 0o700)
-                except OSError:
-                    pass
-                save_path = os.path.join(images_dir, f"{uuid.uuid4().hex[:12]}.{ext}")
-                with open(save_path, "wb") as f:
-                    f.write(plain_bytes)
-                logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, len(plain_bytes), ext)
+                save_path, nbytes, ext = p["result"]
+                logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
                 image_count += 1
                 if text.strip():
                     parts.append(_sanitize_prompt_at_paths(text.strip(), session_dir, extra_roots=extra_roots))
@@ -1477,19 +1508,8 @@ async def _process_batch_body(
                 errors.append("部分文件信息不完整，请重新发送。")
                 continue
             try:
-                plain_bytes = await client.download_and_decrypt_media(file_media)
-                files_dir = os.path.join(session_dir, "files")
-                os.makedirs(files_dir, exist_ok=True)
-                try:
-                    os.chmod(files_dir, 0o700)
-                except OSError:
-                    pass
-                ext = os.path.splitext(os.path.basename(file_name or ""))[1]
-                save_name = f"{uuid.uuid4().hex[:12]}{ext}" if ext else uuid.uuid4().hex[:12]
-                save_path = os.path.join(files_dir, save_name)
-                with open(save_path, "wb") as f:
-                    f.write(plain_bytes)
-                logger.info("批量文件已保存 %s (%d bytes)", save_path, len(plain_bytes))
+                save_path, nbytes, ext = p["result"]
+                logger.info("批量文件已保存 %s (%d bytes)", save_path, nbytes)
                 file_count += 1
                 if text.strip():
                     parts.append(_sanitize_prompt_at_paths(text.strip(), session_dir, extra_roots=extra_roots))
@@ -1670,7 +1690,8 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                 ext = _detect_image_ext(plain_bytes)
 
                 # Save to per-user session images directory
-                images_dir = os.path.join(get_session_dir(), "images")
+                session_dir = get_session_dir()
+                images_dir = os.path.join(session_dir, "images")
                 os.makedirs(images_dir, exist_ok=True)
                 try:
                     os.chmod(images_dir, 0o700)
@@ -1686,7 +1707,6 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                 )
 
                 # Build prompt: user's caption if present, else default
-                session_dir = get_session_dir()
                 raw_caption = text.strip()
                 extra_roots = [
                     r for d in (load_prefs().get("add_dirs") or [])[:MAX_ADD_DIRS]
@@ -1725,7 +1745,8 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                 plain_bytes = await client.download_and_decrypt_media(file_media)
 
                 # Save to per-user session files directory
-                files_dir = os.path.join(get_session_dir(), "files")
+                session_dir = get_session_dir()
+                files_dir = os.path.join(session_dir, "files")
                 os.makedirs(files_dir, exist_ok=True)
                 try:
                     os.chmod(files_dir, 0o700)
@@ -1742,7 +1763,6 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                     "文件已保存 %s (%d bytes)", save_path, len(plain_bytes),
                 )
 
-                session_dir = get_session_dir()
                 raw_caption = text.strip()
                 extra_roots = [
                     r for d in (load_prefs().get("add_dirs") or [])[:MAX_ADD_DIRS]
@@ -1822,13 +1842,6 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
             return
 
         logger.info("收到消息 from=%s: %.100s", from_user, text)
-
-        # Price-comparison interception: share tokens (JD short links, taokouling)
-        # auto-trigger; plain product URLs pass through to the CLI. Runs after the
-        # dangerous-prompt confirmation block so confirm flows are not disturbed,
-        # and before slash handling so `/price` resolves here.
-        if await _maybe_handle_price(client, from_user, context_token, text):
-            return
 
         # Slash command interception
         if text.startswith("/"):

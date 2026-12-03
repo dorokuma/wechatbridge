@@ -386,8 +386,7 @@ def handle_codex_persona(args: str) -> str:
     Subcommands: set <content>, show, clear, reset (same as clear).
     """
     # 用户可能在首次对话前就设人格，确保会话目录存在
-    ensure_session_dir()
-    session_dir = get_session_dir()
+    session_dir = ensure_session_dir()
     persona_path = _persona_path(session_dir)
 
     parts = args.strip().split(maxsplit=1)
@@ -775,7 +774,7 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
     cmd = _build_codex_command(safe_prompt, prefs, first, thread_id)
 
     # 执行前快照现有文件，用于 shell 产物 fallback 扫描（仅 session_dir）
-    snapshot_before = _snapshot_regular_files([session_dir])
+    snapshot_before = await asyncio.to_thread(_snapshot_regular_files, [session_dir])
 
     if first:
         logger.info("First message, running: codex exec ...")
@@ -819,7 +818,9 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
-        display, artifacts, parsed_thread_id, parse_failed = _parse_codex_output(stdout_text, session_dir, since=t0)
+        display, artifacts, parsed_thread_id, parse_failed = await asyncio.to_thread(
+            _parse_codex_output, stdout_text, session_dir, t0
+        )
         if parse_failed and process.returncode == 0:
             logger.warning(
                 "codex reported structured error (rc=0): %s",
@@ -884,7 +885,9 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
 
                 r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                 r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
-                r_display, r_artifacts, r_thread_id, r_parse_failed = _parse_codex_output(r_stdout_text, session_dir, since=t0)
+                r_display, r_artifacts, r_thread_id, r_parse_failed = await asyncio.to_thread(
+                    _parse_codex_output, r_stdout_text, session_dir, t0
+                )
                 if r_parse_failed and retry_process.returncode == 0:
                     logger.warning(
                         "codex reported structured error (rc=0): %s",
@@ -906,7 +909,9 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
                         _write_codex_thread_id(session_dir, r_thread_id)
                 # Fallback: 重试成功也扫本轮新建/覆盖的文件，与 file_change 合并
                 if not r_failed:
-                    extra = _collect_fallback_artifacts(session_dir, snapshot_before, t0)
+                    extra = await asyncio.to_thread(
+                        _collect_fallback_artifacts, session_dir, snapshot_before, t0
+                    )
                     if extra:
                         before = len(r_artifacts)
                         r_artifacts = _merge_codex_artifacts(r_artifacts, extra)
@@ -932,7 +937,9 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
         # Fallback: 成功就扫本轮新建/覆盖的文件，与 file_change 合并去重。
         # 不能再要求 artifacts 为空——先写出脚本再终端生成 pdf 时会漏文档。
         if not failed:
-            extra = _collect_fallback_artifacts(session_dir, snapshot_before, t0)
+            extra = await asyncio.to_thread(
+                _collect_fallback_artifacts, session_dir, snapshot_before, t0
+            )
             if extra:
                 before = len(artifacts)
                 artifacts = _merge_codex_artifacts(artifacts, extra)
@@ -1276,12 +1283,6 @@ def _cmd_help() -> str:
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
     ]
-    try:
-        from .price import price_feature_ready
-        if price_feature_ready():
-            lines.append("- `/price <链接/口令/词>` — 京东/淘宝查券比价")
-    except ImportError:
-        pass
     lines += [
         "",
         "提示：其他 `/` 指令会直接交给助手处理。",

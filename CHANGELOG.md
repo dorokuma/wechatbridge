@@ -5,6 +5,25 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-03
+
+### Removed
+
+- **彻底移除桥接原生比价功能**：删除 `wechatbridge/price.py` 与 `tests/test_price.py`；移除 `main.py` 的 `_maybe_handle_price` / `_cmd_price` 与两处拦截（分享短链、`/price` 斜杠）；5 后端 `/help` 不再注入 `/price`，删除 `deploy/wechatbridge.env.example` 的 `JDUNION_*` / `DATAOKE_*` / `PRICE_HTTP_TIMEOUT` 配置项及两份 README 的 `/price` 表格行。分享短链与 `/price` 现统一落入常规白名单文本透传，由当前 CLI 后端处理。
+
+### Changed
+
+- **P1 凭据扫描零拷贝与粗时钟安全缓存**：`_file_contains_live_key` 改用 1 MiB 单缓冲 `readinto` + `bytearray.find`；新增 `20 ms` 粗时钟护栏 + 读后 `lstat` 复核的三张有界缓存（密钥文件、live-key 洁净指纹、候选凭据洁净指纹），磁盘 I/O 与哈希扫描一律在锁外；`_existing_dsh_session_id_paths` 只读发现替代有副作用路径；敏感校验经 `asyncio.to_thread` 卸载。
+- **P2 iLink 大文件流式加解密与线程卸载**：出站 `send_media` 单遍读取 + MD5 + AES-128-ECB 加密（`bytes` 密文）卸载至工作线程；入站去 `bytes(buf)` 整块拷贝、流式分块解密并即时清零源缓冲；非法长度抛 `ValueError`。
+- **P3 批量媒体有界并发预取**：`_process_batch_body` 用 `Semaphore(3)` 并发下载落盘、落盘即释内存、严格按原序组装，取消时显式取消并排空全部在途下载任务。
+- **P4 快照与 grok 扫描 fd 锚定**：`_snapshot_regular_files` / `_scan_grok_session_artifacts` 改用 `O_DIRECTORY | O_NOFOLLOW` + `os.scandir(fd)` + `os.stat(dir_fd=)` 防软链 TOCTOU，`.gemini/antigravity-cli/scratch` 白名单链路逐级校验不枚举兄弟目录，根治历史目录撑爆预算导致产物漏收。
+- **P5 dsh/grok 解析提速**：`dsh_memory.jsonl` 逆向二进制 64 KiB 尾读（多字节 UTF-8 边界安全）、`>256 KiB` 原子压缩、`format_context` O(N) 截断、`_has_bridge_runner_plugin` 目录枚举收敛 + `sha256` AST 缓存；grok `chat_history.jsonl` 增量偏移读取 + `tool_calls` 快跳 + mtime 前置过滤。
+- **P6 与高频热点**：`resolve_workspace_dir` / `validate_add_dir` 冗余 syscall 收敛、`clean_session_data` 系列 `os.scandir` + `stop_at` 短路、高频正则模块级预编译、`split_message_chunks` O(L) 游标化、`send_message` 单块快路径。
+
+### Performance
+
+- 五维基准（B1–B5，同机 `PYTHONHASHSEED=0`，5 轮中位数）：B1b 大文件双次扫描事件循环最大阻塞 `~35 ms → ~6 ms`；B2 出站/入站 `tracemalloc` 峰值下降 `>= 25%`；B3 9 图批量耗时 `~368 ms → ~127 ms`（约 `2.9×`，并发上限 3）；B4a 含 `.gemini` 历史目录产物找回 `0 → 2` 且单次快照耗时 `~2.8 ms → ~0.6 ms`；B4b/B5 各项耗时全面持平或优于基线。
+
 ## [1.12.0] - 2026-12-03
 
 ### Added
