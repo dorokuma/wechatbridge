@@ -895,9 +895,8 @@ class ILinkClient:
             )
             if chunk_result is not SendResult.OK:
                 result = chunk_result
-                if chunk_result is SendResult.TOKEN_INVALID:
-                    # Same dead token for every remaining chunk — stop early.
-                    break
+                # Stop early on any failed chunk so remaining chunks stay in order.
+                break
         return result
 
 

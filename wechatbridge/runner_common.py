@@ -60,7 +60,10 @@ def _write_workspace_marker(base: str, name: str) -> None:
     )
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(name + "\n")
-    os.chmod(marker, 0o600)
+    try:
+        os.chmod(marker, 0o600)
+    except OSError as e:
+        logger.warning("Failed to chmod workspace marker %s: %s", marker, e)
 
 
 def _workspace_name_valid(name: str) -> bool:
@@ -88,7 +91,10 @@ def resolve_workspace_dir(base: str) -> str:
     never redirect HOME/cwd outside session_base_dir.
     """
     os.makedirs(base, mode=0o700, exist_ok=True)
-    os.chmod(base, 0o700)
+    try:
+        os.chmod(base, 0o700)
+    except OSError as e:
+        logger.warning("Failed to chmod workspace base %s: %s", base, e)
     marker = os.path.join(base, _WORKSPACE_MARKER)
 
     if os.path.lexists(marker):
@@ -109,7 +115,10 @@ def resolve_workspace_dir(base: str) -> str:
             raise ValueError("workspace marker target is missing")
         if not stat.S_ISDIR(dst.st_mode):
             raise ValueError("workspace marker target is not a directory")
-        os.chmod(path, 0o700)
+        try:
+            os.chmod(path, 0o700)
+        except OSError as e:
+            logger.warning("Failed to chmod workspace dir %s: %s", path, e)
         return path
 
     candidates: list = []
@@ -141,7 +150,10 @@ def resolve_workspace_dir(base: str) -> str:
             raise ValueError("workspace target is not a directory")
     else:
         os.makedirs(path, mode=0o700, exist_ok=True)
-    os.chmod(path, 0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError as e:
+        logger.warning("Failed to chmod workspace dir %s: %s", path, e)
     _write_workspace_marker(base, name)
     return path
 

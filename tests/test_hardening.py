@@ -5172,5 +5172,355 @@ class TestPigTempRootSymlinkRefused(unittest.TestCase):
             )
 
 
+class TestMainLoopSerialWiring(unittest.IsolatedAsyncioTestCase):
+    """生产 main_loop 必须通过 _enqueue_and_wait 串行派发入站用户消息。"""
+
+    def setUp(self):
+        from wechatbridge import main as main_mod
+        self.main = main_mod
+        self._orig_inbox = list(main_mod._inbox)
+        self._orig_arrived = main_mod._inbox_arrived
+        main_mod._inbox.clear()
+        main_mod._inbox_arrived = None
+        self.addCleanup(self._restore_inbox)
+
+    def _restore_inbox(self):
+        self.main._inbox.clear()
+        self.main._inbox.extend(self._orig_inbox)
+        self.main._inbox_arrived = self._orig_arrived
+
+    async def test_main_loop_dispatches_via_enqueue_and_wait(self):
+        in_flight = 0
+        max_concurrent = 0
+        processed = []
+
+        orig_sleep = asyncio.sleep
+
+        async def _fake_pm(client, msg):
+            nonlocal in_flight, max_concurrent
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            await orig_sleep(0.02)
+            processed.append(msg["context_token"])
+            in_flight -= 1
+
+        fake_client = MagicMock()
+        fake_client.state = MagicMock()
+        fake_client.state.load.return_value = True
+        fake_client.state.baseurl = "https://ilink.test"
+        fake_client.state.bot_token = "tok-1"
+        fake_client.close = AsyncMock()
+
+        poll_calls = 0
+
+        async def _fake_get_updates(buf, baseurl, bot_token):
+            nonlocal poll_calls
+            poll_calls += 1
+            if poll_calls == 1:
+                return ([
+                    {"message_type": 1, "from_user_id": "u1", "context_token": "c1", "message_id": "m1"},
+                    {"message_type": 1, "from_user_id": "u1", "context_token": "c2", "message_id": "m2"},
+                ], "buf-1")
+            fake_client.state.bot_token = ""
+            return ([], "buf-1")
+
+        fake_client.get_updates = _fake_get_updates
+
+        class _StopLoop(BaseException):
+            pass
+
+        async def _fake_sleep(secs):
+            if secs == 2:
+                raise _StopLoop()
+            return await orig_sleep(secs)
+
+        with mock.patch.object(self.main, "ILinkClient", return_value=fake_client), \
+             mock.patch.object(self.main, "_DRAIN_TIMEOUT_S", 0.1), \
+             mock.patch.object(self.main, "ensure_runtime_dirs"), \
+             mock.patch.object(self.main, "_log_access_control_state"), \
+             mock.patch.object(self.main, "clean_scratch"), \
+             mock.patch.object(self.main, "update_check_loop", new=MagicMock()), \
+             mock.patch.object(self.main, "periodic_clean_scratch", new=MagicMock()), \
+             mock.patch.object(self.main, "_spawn_bg"), \
+             mock.patch.object(self.main, "process_message", new=_fake_pm), \
+             mock.patch.object(self.main.asyncio, "sleep", new=_fake_sleep):
+            with self.assertRaises(_StopLoop):
+                await self.main.main_loop()
+
+        self.assertEqual(max_concurrent, 1, "main_loop 必须串行处理入站消息")
+        self.assertEqual(processed, ["c1", "c2"])
+        fake_client.close.assert_awaited_once()
+
+
+class TestOutboxAndTokenRefreshRegression(unittest.IsolatedAsyncioTestCase):
+    """待发队列冲刷、软链拒绝、FAILED 入队、mid-flight token 刷新与分片续传回归。"""
+
+    def setUp(self):
+        from wechatbridge import main as main_mod
+        self.main = main_mod
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self._outbox_path = os.path.join(self._td.name, "pending_replies.json")
+        self._orig_token = main_mod._latest_context_token
+        self._orig_user = main_mod._last_inbound_user
+        main_mod.reset_context_token()
+        self.addCleanup(self._restore_token)
+
+    def _restore_token(self):
+        self.main._latest_context_token = self._orig_token
+        self.main._last_inbound_user = self._orig_user
+
+    def _client(self):
+        from wechatbridge.ilink import SendResult
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "bot-tok"
+        client.send_message = AsyncMock(return_value=SendResult.OK)
+        client.send_media = AsyncMock(return_value=SendResult.OK)
+        return client
+
+    async def test_flush_pending_replies_text_and_media_with_context_token(self):
+        media_path = os.path.join(self._td.name, "doc.txt")
+        with open(media_path, "w", encoding="utf-8") as f:
+            f.write("hello")
+        client = self._client()
+        self.main.remember_context_token("ctx-init", "u1")
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            self.main._outbox_append({"kind": "text", "text": "queued reply"})
+            self.main._outbox_append({"kind": "media", "path": media_path})
+            await self.main.flush_pending_replies(client, context_token="ctx-fresh")
+            self.assertEqual(self.main._outbox_load(), [])
+
+        client.send_message.assert_awaited_once()
+        self.assertIn("queued reply", client.send_message.await_args.kwargs["text"])
+        self.assertEqual(client.send_message.await_args.kwargs["context_token"], "ctx-init")
+        client.send_media.assert_awaited_once()
+        self.assertEqual(client.send_media.await_args.kwargs["path"], media_path)
+
+    async def test_flush_pending_replies_skips_missing_media_without_blocking_text(self):
+        missing = os.path.join(self._td.name, "missing.png")
+        client = self._client()
+        self.main.remember_context_token("ctx-1", "u1")
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            self.main._outbox_append({"kind": "media", "path": missing})
+            self.main._outbox_append({"kind": "text", "text": "after missing media"})
+            await self.main.flush_pending_replies(client, context_token="ctx-1")
+            self.assertEqual(self.main._outbox_load(), [])
+
+        client.send_media.assert_not_awaited()
+        texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
+        self.assertTrue(any("已失效" in t for t in texts))
+        self.assertTrue(any("after missing media" in t for t in texts))
+
+    def test_outbox_load_refuses_symlink(self):
+        real_file = os.path.join(self._td.name, "real.json")
+        with open(real_file, "w", encoding="utf-8") as f:
+            f.write('[{"kind":"text","text":"secret"}]')
+        os.symlink(real_file, self._outbox_path)
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            self.assertEqual(self.main._outbox_load(), [])
+
+    async def test_send_to_user_and_media_queue_on_failed(self):
+        from wechatbridge.ilink import SendResult
+        client = self._client()
+        client.send_message = AsyncMock(return_value=SendResult.FAILED)
+        client.send_media = AsyncMock(return_value=SendResult.FAILED)
+        self.main.remember_context_token("ctx-1", "u1")
+
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            r1 = await self.main.send_to_user(client, "lost text", context_token="ctx-1", to_user="u1")
+            r2 = await self.main.send_media_to_user(client, "/tmp/a.pdf", context_token="ctx-1", to_user="u1")
+            items = self.main._outbox_load()
+
+        self.assertIs(r1, SendResult.FAILED)
+        self.assertIs(r2, SendResult.FAILED)
+        self.assertEqual(items, [
+            {"kind": "text", "text": "lost text"},
+            {"kind": "media", "path": "/tmp/a.pdf"},
+        ])
+
+    async def test_send_to_user_refreshes_token_updated_mid_flight(self):
+        from wechatbridge.ilink import SendResult
+        client = self._client()
+        self.main.remember_context_token("ctx-old", "u1")
+        seen_tokens = []
+
+        async def _send_msg(**kwargs):
+            seen_tokens.append(kwargs["context_token"])
+            if len(seen_tokens) == 1:
+                self.main.remember_context_token("ctx-new", "u1")
+                return SendResult.TOKEN_INVALID
+            return SendResult.OK
+
+        client.send_message = AsyncMock(side_effect=_send_msg)
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            res = await self.main.send_to_user(client, "hello", context_token="ctx-old", to_user="u1")
+            self.assertEqual(self.main._outbox_load(), [])
+
+        self.assertIs(res, SendResult.OK)
+        self.assertEqual(seen_tokens, ["ctx-old", "ctx-new"])
+
+    async def test_send_to_user_multichunk_partial_failure_retries_and_queues_remainder_only(self):
+        from wechatbridge.ilink import SendResult
+        client = self._client()
+        self.main.remember_context_token("ctx-1", "u1")
+        calls = []
+
+        async def _send_retry(**kwargs):
+            calls.append((kwargs["text"], kwargs["context_token"]))
+            if len(calls) == 1:
+                return SendResult.OK
+            if len(calls) == 2:
+                self.main.remember_context_token("ctx-2", "u1")
+                return SendResult.TOKEN_INVALID
+            return SendResult.OK
+
+        client.send_message = AsyncMock(side_effect=_send_retry)
+        with mock.patch.object(self.main.config, "message_chunk_chars", 5), \
+             mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            res = await self.main.send_to_user(client, "AAAAABBBBBCCCCC", context_token="ctx-1", to_user="u1")
+            self.assertEqual(self.main._outbox_load(), [])
+
+        self.assertIs(res, SendResult.OK)
+        self.assertEqual(calls, [
+            ("AAAAA", "ctx-1"),
+            ("BBBBB", "ctx-1"),
+            ("BBBBB", "ctx-2"),
+            ("CCCCC", "ctx-2"),
+        ])
+
+        # Case B: partial FAILED queues only unsent remainder ("BBBBBCCCCC")
+        self.main.remember_context_token("ctx-3", "u1")
+        client.send_message = AsyncMock(side_effect=[SendResult.OK, SendResult.FAILED])
+        with mock.patch.object(self.main.config, "message_chunk_chars", 5), \
+             mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            res2 = await self.main.send_to_user(client, "AAAAABBBBBCCCCC", context_token="ctx-3", to_user="u1")
+            items = self.main._outbox_load()
+
+        self.assertIs(res2, SendResult.FAILED)
+        self.assertEqual(items, [{"kind": "text", "text": "BBBBBCCCCC"}])
+
+
+class TestWorkspaceDirResolutionRegression(unittest.IsolatedAsyncioTestCase):
+    """resolve_workspace_dir 四种解析情形、非法/软链拒绝及外层错误气泡回归。"""
+
+    def test_resolve_workspace_dir_four_cases(self):
+        from wechatbridge.runner_common import resolve_workspace_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. 空目录 -> 创建 main 并写入 .workspace
+            b1 = os.path.join(td, "b1")
+            p1 = resolve_workspace_dir(b1)
+            self.assertEqual(p1, os.path.join(b1, "main"))
+            self.assertTrue(os.path.isdir(p1))
+            with open(os.path.join(b1, ".workspace"), "r", encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "main")
+
+            # 2. 单历史目录 -> 沿用该目录并写入 .workspace
+            b2 = os.path.join(td, "b2")
+            legacy = os.path.join(b2, "u_legacy")
+            os.makedirs(legacy)
+            p2 = resolve_workspace_dir(b2)
+            self.assertEqual(p2, legacy)
+            with open(os.path.join(b2, ".workspace"), "r", encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "u_legacy")
+
+            # 3. 多历史目录 -> 取 mtime 最新者
+            b3 = os.path.join(td, "b3")
+            d_old = os.path.join(b3, "u_old")
+            d_new = os.path.join(b3, "u_new")
+            os.makedirs(d_old)
+            os.makedirs(d_new)
+            now = time.time()
+            os.utime(d_old, (now - 100, now - 100))
+            os.utime(d_new, (now, now))
+            p3 = resolve_workspace_dir(b3)
+            self.assertEqual(p3, d_new)
+
+            # 4. 已有 .workspace 指向有效目录 -> 直接使用
+            with open(os.path.join(b3, ".workspace"), "w", encoding="utf-8") as f:
+                f.write("u_old\n")
+            p4 = resolve_workspace_dir(b3)
+            self.assertEqual(p4, d_old)
+
+    def test_resolve_workspace_dir_rejects_escape_and_symlink_and_handles_chmod_oserror(self):
+        from wechatbridge.runner_common import resolve_workspace_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            for bad in ("../escape", "/tmp/abs", "a/b", ".."):
+                b = os.path.join(td, f"bad_{abs(hash(bad))}")
+                os.makedirs(b)
+                with open(os.path.join(b, ".workspace"), "w", encoding="utf-8") as f:
+                    f.write(bad + "\n")
+                with self.assertRaises(ValueError):
+                    resolve_workspace_dir(b)
+
+            b_sym = os.path.join(td, "sym")
+            os.makedirs(b_sym)
+            target = os.path.join(td, "real_marker")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("main\n")
+            os.symlink(target, os.path.join(b_sym, ".workspace"))
+            with self.assertRaises(ValueError):
+                resolve_workspace_dir(b_sym)
+
+            b_chmod = os.path.join(td, "chmod_err")
+            with mock.patch("os.chmod", side_effect=OSError("chmod denied")):
+                p = resolve_workspace_dir(b_chmod)
+            self.assertEqual(p, os.path.join(b_chmod, "main"))
+
+    async def test_process_message_impl_replies_error_bubble_on_workspace_value_error(self):
+        from wechatbridge import main as main_mod
+        from wechatbridge.ilink import SendResult
+
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "tok"
+        client.send_message = AsyncMock(return_value=SendResult.OK)
+
+        msg = {
+            "from_user_id": "u_ok",
+            "context_token": "ctx-ws",
+            "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+        }
+        with mock.patch.object(main_mod, "_sender_allowed", return_value=True), \
+             mock.patch.object(main_mod, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(main_mod, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(main_mod, "_maybe_handle_price", new=AsyncMock(return_value=False)), \
+             mock.patch.object(main_mod, "gate_and_run", new=AsyncMock(side_effect=ValueError("workspace marker is not a regular file"))), \
+             mock.patch.object(main_mod, "send_to_user", new=AsyncMock(return_value=SendResult.OK)) as mock_send:
+            await main_mod._process_message_impl(client, msg)
+
+        mock_send.assert_awaited_once()
+        self.assertIn("工作区异常", mock_send.await_args.args[1])
+        self.assertFalse(mock_send.await_args.kwargs["queue_on_failure"])
+
+
+class TestGetUpdatesCursorPreservation(unittest.IsolatedAsyncioTestCase):
+    """get_updates 返回 None 或空串游标时不得抹掉旧游标。"""
+
+    async def test_get_updates_none_or_empty_cursor_preserves_old_buf(self):
+        from wechatbridge.ilink import ILinkClient
+
+        client = ILinkClient()
+        try:
+            for bad_cursor in (None, ""):
+                resp = MagicMock()
+                resp.raise_for_status = MagicMock()
+                resp.json.return_value = {
+                    "ret": 0,
+                    "msgs": [{"message_type": 1}],
+                    "get_updates_buf": bad_cursor,
+                }
+                with mock.patch.object(client.http_client, "post", new=AsyncMock(return_value=resp)):
+                    msgs, new_buf = await client.get_updates("buf-prev", "https://ilink.test", "tok")
+                self.assertEqual(len(msgs), 1)
+                self.assertEqual(new_buf, "buf-prev")
+        finally:
+            await client.close()
+
+
 if __name__ == "__main__":
     unittest.main()
