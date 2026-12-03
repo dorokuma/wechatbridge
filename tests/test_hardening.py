@@ -5604,7 +5604,6 @@ class TestAccountVerifyClassification(unittest.IsolatedAsyncioTestCase):
             "Eligibility check failed: RESOURCE_EXHAUSTED (code 429)",
             "Account is not eligible for this service",
             "Please verify your account to continue",
-            "eligibility error on control plane",
         ]
         for s in samples:
             self.assertEqual(_classify_cli_error(s, backend="agy"), "account_verify", msg=s)
@@ -5612,6 +5611,17 @@ class TestAccountVerifyClassification(unittest.IsolatedAsyncioTestCase):
             self.assertIn("❌ **账号需要验证** ❌", formatted)
             self.assertIn("运行 agy", formatted)
             self.assertFalse(is_upstream_throttle_reply(formatted), msg=s)
+
+    def test_resource_exhausted_with_eligibility_word_not_misclassified(self):
+        from wechatbridge.runner_common import _classify_cli_error
+
+        self.assertEqual(
+            _classify_cli_error(
+                "RESOURCE_EXHAUSTED: quota exceeded for eligibility checks",
+                backend="agy",
+            ),
+            "resource_exhausted",
+        )
 
     async def test_non_retryable_categories_never_trigger_upstream_retry(self):
         from wechatbridge import main as main_mod
@@ -5975,6 +5985,193 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompts, ["alice-1", "alice-2"])
         self.assertTrue(any(u == "bob" and "未授权用户" in txt for u, txt in sent))
         self.assertTrue(any(u == "alice" and "版本信息" in txt for u, txt in sent))
+
+    async def test_malformed_inbound_msg_does_not_kill_serial_worker(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        prompts = []
+
+        async def _fake_gate(_client, _user, _ctx, prompt, **_kw):
+            prompts.append(prompt)
+            return "ok", []
+
+        client = self._client()
+        malformed_none = {"from_user_id": "alice", "context_token": "ctx-bad1", "item_list": None}
+        malformed_items = {
+            "from_user_id": "alice",
+            "context_token": "ctx-bad2",
+            "item_list": [
+                "not-a-dict",
+                {"type": 1, "text_item": "not-a-dict"},
+                {"type": 1, "text_item": {"text": 12345}},
+                {"type": 2, "image_item": "not-a-dict"},
+                {"type": 3, "voice_item": None},
+                {"type": 4, "file_item": None},
+            ],
+        }
+        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+             mock.patch.object(self.main.config, "session_base_dir", base), \
+             mock.patch.object(self.main.config, "batch_debounce_text_s", 0.01), \
+             mock.patch.object(self.main.config, "batch_debounce_max_s", 0.1), \
+             mock.patch.object(self.main, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.main, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.main, "gate_and_run", side_effect=_fake_gate), \
+             mock.patch.object(self.main, "send_to_user", new=AsyncMock(return_value=MagicMock())):
+            worker = asyncio.create_task(self.main._serial_worker(client))
+            await asyncio.wait_for(
+                self.main._enqueue_and_wait(client, malformed_none), timeout=1.0
+            )
+            await asyncio.wait_for(
+                self.main._enqueue_and_wait(client, malformed_items), timeout=1.0
+            )
+            await asyncio.wait_for(
+                self.main._enqueue_and_wait(client, self._text_msg("normal-after-bad", ctx="ctx-ok")),
+                timeout=1.0,
+            )
+            self.assertFalse(worker.done())
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+        self.assertEqual(prompts, ["normal-after-bad"])
+
+    async def test_worker_cancel_simultaneous_with_user_interrupt(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        started = asyncio.Event()
+
+        async def _fake_gate(_client, _user, _ctx, _prompt, **_kw):
+            started.set()
+            await asyncio.sleep(10)
+            return "never", []
+
+        client = self._client()
+        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+             mock.patch.object(self.main.config, "session_base_dir", base), \
+             mock.patch.object(self.main.config, "batch_debounce_text_s", 0.02), \
+             mock.patch.object(self.main.config, "batch_debounce_max_s", 0.2), \
+             mock.patch.object(self.main.config, "interrupt_window_s", 30.0), \
+             mock.patch.object(self.main, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.main, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.main, "gate_and_run", side_effect=_fake_gate), \
+             mock.patch.object(self.main, "send_to_user", new=AsyncMock(return_value=MagicMock())):
+            worker = asyncio.create_task(self.main._serial_worker(client))
+            t1 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("first", ctx="c1")))
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            # Same-tick user interrupt + relogin worker.cancel()
+            t2 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("second", ctx="c2")))
+            worker.cancel()
+            await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=1.0)
+            self.assertTrue(worker.done())
+            await asyncio.wait_for(t1, timeout=1.0)
+            self.main._fail_waiters()
+            await asyncio.wait_for(t2, timeout=1.0)
+
+    async def test_worker_cancel_in_pre_batch_debounce_releases_waiters(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        started = asyncio.Event()
+
+        async def _fake_gate(_client, _user, _ctx, _prompt, **_kw):
+            started.set()
+            await asyncio.sleep(10)
+            return "never", []
+
+        client = self._client()
+        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+             mock.patch.object(self.main.config, "session_base_dir", base), \
+             mock.patch.object(self.main.config, "batch_debounce_text_s", 0.3), \
+             mock.patch.object(self.main.config, "batch_debounce_max_s", 1.0), \
+             mock.patch.object(self.main.config, "interrupt_window_s", 30.0), \
+             mock.patch.object(self.main, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.main, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.main, "gate_and_run", side_effect=_fake_gate), \
+             mock.patch.object(self.main, "send_to_user", new=AsyncMock(return_value=MagicMock())):
+            worker = asyncio.create_task(self.main._serial_worker(client))
+            t1 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("first", ctx="c1")))
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            t2 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("second", ctx="c2")))
+            await asyncio.sleep(0.03)
+            # Worker is now in _await_inbox(pre_batch=...) debounce window
+            worker.cancel()
+            await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=1.0)
+            self.assertTrue(worker.done())
+            await asyncio.wait_for(asyncio.gather(t1, t2), timeout=1.0)
+
+    async def test_stop_during_debounce_reports_cancelled_count(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        sent = []
+
+        async def _fake_send(_client, text, **_kw):
+            sent.append(text)
+            return MagicMock()
+
+        client = self._client()
+        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+             mock.patch.object(self.main.config, "session_base_dir", base), \
+             mock.patch.object(self.main.config, "batch_debounce_text_s", 0.2), \
+             mock.patch.object(self.main.config, "batch_debounce_max_s", 1.0), \
+             mock.patch.object(self.main, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.main, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.main, "gate_and_run", new=AsyncMock(return_value=("ok", []))), \
+             mock.patch.object(self.main, "send_to_user", side_effect=_fake_send):
+            worker = asyncio.create_task(self.main._serial_worker(client))
+            t1 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("m1", ctx="c1")))
+            t2 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("m2", ctx="c2")))
+            await asyncio.sleep(0.02)
+            t_stop = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("/stop", ctx="c3")))
+            await asyncio.wait_for(asyncio.gather(t1, t2, t_stop), timeout=2.0)
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0], "🛑 已取消 2 条待处理消息。")
+
+    async def test_batch_multi_media_notice_and_real_image_count(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        sent = []
+
+        async def _fake_send(_client, text, **_kw):
+            sent.append(text)
+            return MagicMock()
+
+        two_img_msg = {
+            "from_user_id": "alice",
+            "context_token": "ctx-2img",
+            "item_list": [
+                {"type": 2, "image_item": {"media": {"encrypt_query_param": "e1", "aes_key": "AAAAAAAAAAAAAAAAAAAAAA=="}}},
+                {"type": 2, "image_item": {"media": {"encrypt_query_param": "e2", "aes_key": "AAAAAAAAAAAAAAAAAAAAAA=="}}},
+            ],
+        }
+        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]):
+            info = self.main._inspect_inbound_msg(two_img_msg)
+        self.assertEqual(info.image_count, 2)
+
+        client = self._client()
+        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+             mock.patch.object(self.main.config, "session_base_dir", base), \
+             mock.patch.object(self.main.config, "batch_debounce_text_s", 0.02), \
+             mock.patch.object(self.main.config, "batch_debounce_media_s", 0.02), \
+             mock.patch.object(self.main.config, "batch_debounce_max_s", 0.2), \
+             mock.patch.object(self.main, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.main, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.main, "gate_and_run", new=AsyncMock(return_value=("batch-ok", []))), \
+             mock.patch.object(self.main, "send_to_user", side_effect=_fake_send):
+            worker = asyncio.create_task(self.main._serial_worker(client))
+            t1 = asyncio.create_task(self.main._enqueue_and_wait(client, two_img_msg))
+            t2 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("看图", ctx="ctx-t")))
+            await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("单次消息仅处理首个附件，其余附件已忽略", sent[0])
 
 
 if __name__ == "__main__":

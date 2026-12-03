@@ -1195,7 +1195,6 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         "eligibility check failed" in lower
         or "not eligible" in lower
         or "verify your account" in lower
-        or "eligibility" in lower
     ):
         return "account_verify"
 

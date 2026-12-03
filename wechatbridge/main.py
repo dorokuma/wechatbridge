@@ -711,7 +711,14 @@ async def _cmd_price(args: str) -> str:
     return await handle_price_query(trigger)
 
 
-async def _handle_slash(client: ILinkClient, text: str, context_token: str, *, stopped: bool = False):
+async def _handle_slash(
+    client: ILinkClient,
+    text: str,
+    context_token: str,
+    *,
+    stopped: bool = False,
+    stopped_queued: int = 0,
+):
     """Dispatch slash command to the active backend's handler.
 
     /backend 和 /agent 是元指令，在这里处理，不下发给后端。
@@ -730,6 +737,8 @@ async def _handle_slash(client: ILinkClient, text: str, context_token: str, *, s
     if cmd == "/stop":
         if stopped:
             return "🛑 已停止当前任务。"
+        if stopped_queued > 0:
+            return f"🛑 已取消 {stopped_queued} 条待处理消息。"
         return "当前没有正在执行的任务。"
 
     # /backend is a meta-command — switch CLI backend (single workspace)
@@ -1257,7 +1266,8 @@ async def process_message(client: ILinkClient, msg: dict) -> None:
     """
     from_user = msg.get("from_user_id", "")
     context_token = msg.get("context_token", "")
-    item_list = msg.get("item_list", [])
+    raw_items = msg.get("item_list")
+    item_list = raw_items if isinstance(raw_items, list) else []
     logger.debug(
         "process_message: from=%s msg_type=%d items=%d",
         from_user, msg.get("message_type", 0), len(item_list),
@@ -1290,8 +1300,9 @@ async def process_message(client: ILinkClient, msg: dict) -> None:
 
 
 def _extract_msg_parts(msg: dict) -> tuple:
-    """Extract (text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count)."""
-    item_list = msg.get("item_list", [])
+    """Extract (text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count)."""
+    raw_items = msg.get("item_list") if isinstance(msg, dict) else []
+    item_list = raw_items if isinstance(raw_items, list) else []
     text = ""
     image_media = None
     file_media = None
@@ -1300,35 +1311,48 @@ def _extract_msg_parts(msg: dict) -> tuple:
     has_voice = False
     unsupported_types: list = []
     media_count = 0
+    image_count = 0
     for item in item_list:
+        if not isinstance(item, dict):
+            continue
         item_type = item.get("type")
         if item_type == 1 and not text:
-            text_item = item.get("text_item", {})
-            text = text_item.get("text", "")
+            raw_ti = item.get("text_item")
+            text_item = raw_ti if isinstance(raw_ti, dict) else {}
+            raw_text = text_item.get("text")
+            text = raw_text if isinstance(raw_text, str) else ""
         elif item_type == 2:
             media_count += 1
+            image_count += 1
             if image_media is None:
-                image_item = item.get("image_item", {})
-                media = image_item.get("media", {})
+                raw_ii = item.get("image_item")
+                image_item = raw_ii if isinstance(raw_ii, dict) else {}
+                raw_media = image_item.get("media")
+                media = raw_media if isinstance(raw_media, dict) else {}
                 if media.get("encrypt_query_param") or media.get("full_url"):
                     image_media = media
         elif item_type == 3 and not has_voice:
             # Voice: WeChat transcribes to text server-side (voice_item.text).
             # Only passthrough the text — no silk decode / no ASR (dmit 1c965Mi).
-            voice_item = item.get("voice_item", {})
-            voice_text = voice_item.get("text", "") or ""
+            raw_vi = item.get("voice_item")
+            voice_item = raw_vi if isinstance(raw_vi, dict) else {}
+            raw_vt = voice_item.get("text")
+            voice_text = raw_vt if isinstance(raw_vt, str) else ""
             has_voice = True
         elif item_type == 4:
             media_count += 1
             if file_media is None:
-                fi = item.get("file_item", {})
-                media = fi.get("media", {})
+                raw_fi = item.get("file_item")
+                fi = raw_fi if isinstance(raw_fi, dict) else {}
+                raw_media = fi.get("media")
+                media = raw_media if isinstance(raw_media, dict) else {}
                 if media.get("encrypt_query_param") or media.get("full_url"):
                     file_media = media
-                    file_name = fi.get("file_name", "")
+                    raw_fn = fi.get("file_name")
+                    file_name = raw_fn if isinstance(raw_fn, str) else ""
         elif item_type not in (1, 2, 3, 4):
             unsupported_types.append(item_type)
-    return text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count
+    return text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count
 
 
 async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
@@ -1408,12 +1432,16 @@ async def _process_batch_body(
     has_text = False
     image_count = 0
     file_count = 0
+    has_multi_media = False
 
     for m in batch_msgs:
         m_ctx = m.get("context_token", "")
         if m_ctx:
             remember_context_token(m_ctx, from_user)
-        text, image_media, file_media, file_name, voice_text, has_voice, _, _ = _extract_msg_parts(m)
+        text, image_media, file_media, file_name, voice_text, has_voice, _, media_count, _ic = _extract_msg_parts(m)
+        if media_count > 1:
+            has_multi_media = True
+            logger.info("批量多附件消息 from=%s count=%d", from_user, media_count)
         if image_media:
             if not image_media.get("aes_key"):
                 logger.warning("批量图片缺少 aes_key from=%s", from_user)
@@ -1516,12 +1544,17 @@ async def _process_batch_body(
     if result is None:
         return
     reply, artifacts = result
+    multi_media_notice = (
+        "💡 单次消息仅处理首个附件，其余附件已忽略，请分条发送。\n\n"
+        if has_multi_media
+        else ""
+    )
     err_prefix = ("⚠️ " + "；".join(errors) + "\n\n") if errors else ""
     if _active_run is not None:
         _active_run.in_reply_phase = True
     send_res = await send_to_user(
         client,
-        err_prefix + reply,
+        multi_media_notice + err_prefix + reply,
         context_token=context_token,
         to_user=from_user,
     )
@@ -1539,7 +1572,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
     from_user = msg.get("from_user_id", "")
     context_token = msg.get("context_token", "")
 
-    text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count = _extract_msg_parts(msg)
+    text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, _ic = _extract_msg_parts(msg)
 
     if not context_token:
         logger.warning(
@@ -1805,6 +1838,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                 text,
                 context_token,
                 stopped=bool(msg.get("_stopped_active_run")),
+                stopped_queued=int(msg.get("_stopped_queued_count") or 0),
             )
             if handled is _HANDLED:
                 return
@@ -2072,36 +2106,46 @@ _last_stopped_by_user: bool = False
 
 def _inspect_inbound_msg(msg: dict) -> _InboundMsgInfo:
     """Classify an inbound message for batching, isolation, and interrupt decisions."""
-    from_user = msg.get("from_user_id", "")
-    context_token = msg.get("context_token", "")
-    if not context_token:
+    try:
+        if not isinstance(msg, dict):
+            return _InboundMsgInfo(kind="passthrough", from_user="")
+        raw_from = msg.get("from_user_id", "")
+        from_user = raw_from if isinstance(raw_from, str) else ""
+        raw_ctx = msg.get("context_token", "")
+        context_token = raw_ctx if isinstance(raw_ctx, str) else ""
+        if not context_token:
+            return _InboundMsgInfo(kind="passthrough", from_user=from_user)
+        if not _sender_allowed(from_user):
+            return _InboundMsgInfo(kind="unauthorized", from_user=from_user)
+
+        text, image_media, file_media, _fn, _vt, has_voice, _unsup, _mc, image_count = _extract_msg_parts(msg)
+        stripped = text.strip()
+
+        if stripped.startswith("/") and not image_media and not file_media:
+            cmd = stripped.split(maxsplit=1)[0].lower()
+            if cmd == "/stop":
+                return _InboundMsgInfo(kind="stop", from_user=from_user)
+            return _InboundMsgInfo(kind="control", from_user=from_user)
+
+        pending = pending_confirm
+        if pending is not None and time.time() < pending.expire_at:
+            return _InboundMsgInfo(kind="control", from_user=from_user)
+
+        has_content = bool(stripped or image_media or file_media or has_voice)
+        if not has_content:
+            return _InboundMsgInfo(kind="passthrough", from_user=from_user)
+
+        return _InboundMsgInfo(
+            kind="coalesceable",
+            from_user=from_user,
+            is_media=bool(image_media or file_media),
+            image_count=image_count,
+        )
+    except Exception as e:
+        raw_from = msg.get("from_user_id", "") if isinstance(msg, dict) else ""
+        from_user = raw_from if isinstance(raw_from, str) else ""
+        logger.warning("入站消息分类异常，降级 passthrough (from=%s): %s", from_user, e)
         return _InboundMsgInfo(kind="passthrough", from_user=from_user)
-    if not _sender_allowed(from_user):
-        return _InboundMsgInfo(kind="unauthorized", from_user=from_user)
-
-    text, image_media, file_media, _fn, _vt, has_voice, _unsup, _mc = _extract_msg_parts(msg)
-    stripped = text.strip()
-
-    if stripped.startswith("/") and not image_media and not file_media:
-        cmd = stripped.split(maxsplit=1)[0].lower()
-        if cmd == "/stop":
-            return _InboundMsgInfo(kind="stop", from_user=from_user)
-        return _InboundMsgInfo(kind="control", from_user=from_user)
-
-    pending = pending_confirm
-    if pending is not None and time.time() < pending.expire_at:
-        return _InboundMsgInfo(kind="control", from_user=from_user)
-
-    has_content = bool(stripped or image_media or file_media or has_voice)
-    if not has_content:
-        return _InboundMsgInfo(kind="passthrough", from_user=from_user)
-
-    return _InboundMsgInfo(
-        kind="coalesceable",
-        from_user=from_user,
-        is_media=bool(image_media or file_media),
-        image_count=1 if image_media else 0,
-    )
 
 
 def _resolve_waiters(waiter) -> None:
@@ -2126,99 +2170,107 @@ async def _await_inbox(pre_batch: list | None = None) -> tuple:
     """
     global _inbox_arrived
 
-    if pre_batch:
-        batch = list(pre_batch)
-        last_info = _inspect_inbound_msg(batch[-1][0])
-        img_count = sum(_inspect_inbound_msg(m).image_count for m, _ in batch)
-        batch_user = last_info.from_user
-    else:
-        while not _inbox:
-            if _inbox_arrived is None:
-                _inbox_arrived = asyncio.Event()
-            elif _inbox_arrived.is_set():
-                _inbox_arrived.clear()
-            await _inbox_arrived.wait()
+    batch: list = []
+    try:
+        if pre_batch:
+            batch = list(pre_batch)
+            last_info = _inspect_inbound_msg(batch[-1][0])
+            img_count = sum(_inspect_inbound_msg(m).image_count for m, _ in batch)
+            batch_user = last_info.from_user
+        else:
+            while not _inbox:
+                if _inbox_arrived is None:
+                    _inbox_arrived = asyncio.Event()
+                elif _inbox_arrived.is_set():
+                    _inbox_arrived.clear()
+                await _inbox_arrived.wait()
 
-        first_msg, first_waiter = _inbox.popleft()
-        if not _inbox and _inbox_arrived is not None:
-            _inbox_arrived.clear()
-        first_info = _inspect_inbound_msg(first_msg)
-        if first_info.kind != "coalesceable":
-            return first_msg, first_waiter
-
-        batch = [(first_msg, first_waiter)]
-        last_info = first_info
-        img_count = first_info.image_count
-        batch_user = first_info.from_user
-
-    loop = asyncio.get_running_loop()
-    max_s = max(0.0, float(config.batch_debounce_max_s))
-    deadline_max = loop.time() + max_s
-    split_notice = ""
-
-    while True:
-        stopped_in_debounce = False
-        control_boundary = False
-        while _inbox:
-            nxt_msg, _nxt_waiter = _inbox[0]
-            nxt_info = _inspect_inbound_msg(nxt_msg)
-            if nxt_info.kind == "stop":
-                stopped_in_debounce = True
-                break
-            if nxt_info.kind != "coalesceable" or nxt_info.from_user != batch_user:
-                control_boundary = True
-                break
-            max_imgs = max(1, int(config.batch_max_images))
-            if nxt_info.image_count > 0 and img_count > 0 and (img_count + nxt_info.image_count) > max_imgs:
-                split_notice = f"💡 单批图片已达上限（最多 {max_imgs} 张），已自动分批处理。"
-                break
-            _inbox.popleft()
-            batch.append((nxt_msg, _nxt_waiter))
-            img_count += nxt_info.image_count
-            last_info = nxt_info
-
-        if not _inbox and _inbox_arrived is not None:
-            _inbox_arrived.clear()
-
-        if stopped_in_debounce:
-            _resolve_waiters([w for _, w in batch])
-            stop_msg, stop_waiter = _inbox.popleft()
+            first_msg, first_waiter = _inbox.popleft()
             if not _inbox and _inbox_arrived is not None:
                 _inbox_arrived.clear()
-            return stop_msg, stop_waiter
+            first_info = _inspect_inbound_msg(first_msg)
+            if first_info.kind != "coalesceable":
+                return first_msg, first_waiter
 
-        if split_notice or control_boundary:
-            break
+            batch = [(first_msg, first_waiter)]
+            last_info = first_info
+            img_count = first_info.image_count
+            batch_user = first_info.from_user
 
-        quiet_s = float(
-            config.batch_debounce_media_s if last_info.is_media else config.batch_debounce_text_s
-        )
-        wait_s = min(max(0.0, quiet_s), max(0.0, deadline_max - loop.time()))
-        if wait_s <= 0:
-            break
+        loop = asyncio.get_running_loop()
+        max_s = max(0.0, float(config.batch_debounce_max_s))
+        deadline_max = loop.time() + max_s
+        split_notice = ""
 
-        if _inbox_arrived is None:
-            _inbox_arrived = asyncio.Event()
-        elif _inbox_arrived.is_set() and not _inbox:
-            _inbox_arrived.clear()
-        try:
-            await asyncio.wait_for(_inbox_arrived.wait(), timeout=wait_s)
-        except asyncio.TimeoutError:
-            break
+        while True:
+            stopped_in_debounce = False
+            control_boundary = False
+            while _inbox:
+                nxt_msg, _nxt_waiter = _inbox[0]
+                nxt_info = _inspect_inbound_msg(nxt_msg)
+                if nxt_info.kind == "stop":
+                    stopped_in_debounce = True
+                    break
+                if nxt_info.kind != "coalesceable" or nxt_info.from_user != batch_user:
+                    control_boundary = True
+                    break
+                max_imgs = max(1, int(config.batch_max_images))
+                if nxt_info.image_count > 0 and img_count > 0 and (img_count + nxt_info.image_count) > max_imgs:
+                    split_notice = f"💡 单批图片已达上限（最多 {max_imgs} 张），已自动分批处理。"
+                    break
+                _inbox.popleft()
+                batch.append((nxt_msg, _nxt_waiter))
+                img_count += nxt_info.image_count
+                last_info = nxt_info
 
-    if len(batch) == 1 and not split_notice:
-        return batch[0]
+            if not _inbox and _inbox_arrived is not None:
+                _inbox_arrived.clear()
 
-    batch_msgs = [m for m, _ in batch]
-    waiters = [w for _, w in batch]
-    latest_msg = batch_msgs[-1]
-    batch_dict = {
-        "from_user_id": latest_msg.get("from_user_id", ""),
-        "context_token": latest_msg.get("context_token", ""),
-        "_batch_msgs": batch_msgs,
-        "_split_notice": split_notice,
-    }
-    return batch_dict, waiters
+            if stopped_in_debounce:
+                _resolve_waiters([w for _, w in batch])
+                stop_msg, stop_waiter = _inbox.popleft()
+                if not _inbox and _inbox_arrived is not None:
+                    _inbox_arrived.clear()
+                stop_msg = dict(stop_msg)
+                stop_msg["_stopped_queued_count"] = len(batch)
+                return stop_msg, stop_waiter
+
+            if split_notice or control_boundary:
+                break
+
+            quiet_s = float(
+                config.batch_debounce_media_s if last_info.is_media else config.batch_debounce_text_s
+            )
+            wait_s = min(max(0.0, quiet_s), max(0.0, deadline_max - loop.time()))
+            if wait_s <= 0:
+                break
+
+            if _inbox_arrived is None:
+                _inbox_arrived = asyncio.Event()
+            elif _inbox_arrived.is_set() and not _inbox:
+                _inbox_arrived.clear()
+            try:
+                await asyncio.wait_for(_inbox_arrived.wait(), timeout=wait_s)
+            except asyncio.TimeoutError:
+                break
+
+        if len(batch) == 1 and not split_notice:
+            return batch[0]
+
+        batch_msgs = [m for m, _ in batch]
+        waiters = [w for _, w in batch]
+        latest_msg = batch_msgs[-1]
+        batch_dict = {
+            "from_user_id": latest_msg.get("from_user_id", ""),
+            "context_token": latest_msg.get("context_token", ""),
+            "_batch_msgs": batch_msgs,
+            "_split_notice": split_notice,
+        }
+        return batch_dict, waiters
+    except BaseException:
+        if batch:
+            _resolve_waiters([w for _, w in batch])
+        raise
 
 
 def _enqueue_inbox(msg: dict, waiter=None) -> None:
@@ -2271,56 +2323,65 @@ async def _serial_worker(client: ILinkClient) -> None:
     """
     global _active_run, _last_stopped_by_user
     pre_batch: list | None = None
-    while True:
-        msg, waiter = await _await_inbox(pre_batch=pre_batch)
-        pre_batch = None
-        info = _inspect_inbound_msg(msg)
-        is_batch = "_batch_msgs" in msg
-        is_coalesceable = is_batch or (info.kind == "coalesceable")
-        from_user = msg.get("from_user_id", "")
-        batch_items = (
-            list(zip(msg["_batch_msgs"], waiter))
-            if is_batch
-            else [(msg, waiter)]
-        )
-
-        if info.kind == "stop":
-            stopped = _last_stopped_by_user
-            _last_stopped_by_user = False
-            msg = dict(msg)
-            msg["_stopped_active_run"] = stopped
-
-        async with _serialize_lock:
-            task = asyncio.create_task(_safe_process_message(client, msg))
-            run_state = _ActiveRunState(
-                task=task,
-                from_user=from_user,
-                is_coalesceable=is_coalesceable,
-                started_at=time.monotonic(),
-                batch_items=batch_items,
+    batch_items: list = []
+    try:
+        while True:
+            msg, waiter = await _await_inbox(pre_batch=pre_batch)
+            pre_batch = None
+            info = _inspect_inbound_msg(msg)
+            is_batch = "_batch_msgs" in msg
+            is_coalesceable = is_batch or (info.kind == "coalesceable")
+            from_user = msg.get("from_user_id", "")
+            batch_items = (
+                list(zip(msg["_batch_msgs"], waiter))
+                if is_batch
+                else [(msg, waiter)]
             )
-            _active_run = run_state
-            try:
-                await task
-            except asyncio.CancelledError:
-                if not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-                    _resolve_waiters(waiter)
-                    raise
-                if run_state.stop_requested:
-                    _last_stopped_by_user = True
-                    _resolve_waiters(waiter)
-                elif run_state.interrupt_requested:
-                    pre_batch = batch_items
-                else:
-                    _resolve_waiters(waiter)
-                    raise
-            else:
+
+            if info.kind == "stop":
+                stopped = _last_stopped_by_user
                 _last_stopped_by_user = False
-                _resolve_waiters(waiter)
-            finally:
-                _active_run = None
+                msg = dict(msg)
+                msg["_stopped_active_run"] = stopped
+
+            async with _serialize_lock:
+                task = asyncio.create_task(_safe_process_message(client, msg))
+                run_state = _ActiveRunState(
+                    task=task,
+                    from_user=from_user,
+                    is_coalesceable=is_coalesceable,
+                    started_at=time.monotonic(),
+                    batch_items=batch_items,
+                )
+                _active_run = run_state
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        _resolve_waiters([w for _, w in batch_items])
+                        raise
+                    if run_state.stop_requested:
+                        _last_stopped_by_user = True
+                        _resolve_waiters([w for _, w in batch_items])
+                    elif run_state.interrupt_requested:
+                        pre_batch = batch_items
+                    else:
+                        _resolve_waiters([w for _, w in batch_items])
+                        raise
+                else:
+                    _last_stopped_by_user = False
+                    _resolve_waiters([w for _, w in batch_items])
+                finally:
+                    _active_run = None
+            batch_items = []
+    finally:
+        if pre_batch:
+            _resolve_waiters([w for _, w in pre_batch])
+        if batch_items:
+            _resolve_waiters([w for _, w in batch_items])
+        _active_run = None
 
 
 async def _enqueue_and_wait(client: ILinkClient, msg: dict) -> None:
