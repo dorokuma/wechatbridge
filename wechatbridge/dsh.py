@@ -48,7 +48,7 @@ from .runner_common import (
     format_notice,
     format_cli_error,
     format_timeout_error,
-    get_dsh_state_dir,
+    get_dsh_private_dir,
     get_session_dir,
     is_bridge_formatted_reply,
     is_dangerous,
@@ -57,7 +57,6 @@ from .runner_common import (
     mark_initialized,
     path_is_under,
     sanitize_env,
-    sanitize_user_id,
     terminate_process,
     _sanitize_prompt_at_paths,
     _snapshot_regular_files,
@@ -95,55 +94,55 @@ def _host_dsh_home() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Bridge-managed long-term memory (per WeChat user)
+# Bridge-managed long-term memory (single user)
 #
 # dsh's headless profile always starts a fresh session, so continuity must be
-# provided by the bridge: we keep the user's recent turns in a small JSONL
-# file under the per-user session dir and inject them into every prompt.
+# provided by the bridge: we keep the recent turns in a small JSONL file under
+# the bridge-private state dir and inject them into every prompt.
 # ---------------------------------------------------------------------------
 
 _MEMORY_FILE = "dsh_memory.jsonl"
 
 
-def _dsh_private_dir(user_id: str) -> str:
-    """Path of the per-user bridge-private dsh directory (outside child cwd).
+def _dsh_private_dir() -> str:
+    """Path of the bridge-private dsh directory (outside child cwd).
 
     Threat Model / Isolation Note:
-    Child processes run with cwd = session_dir (<session_base_dir>/<user_id>) under the
-    same host UID without containerized sandbox isolation. To prevent child cwd relative
-    traversal ('../') from reaching bridge-private state or other users' private data,
-    private bridge files (memory JSONL, persistent session id) are stored under
-    dsh_state_dir, which is isolated outside the session_base_dir directory tree.
-    While same-UID unconfined processes cannot be fully protected against arbitrary
-    filesystem access, this eliminates direct parent/sibling relative traversal.
+    Child processes run with cwd = session_dir under the same host UID without
+    containerized sandbox isolation. To prevent child cwd relative traversal
+    ('../') from reaching bridge-private state, private bridge files (memory
+    JSONL, persistent session id) are stored under dsh_state_dir, which lives
+    outside the session_base_dir tree.
+    While same-UID unconfined processes cannot be fully protected against
+    arbitrary filesystem access, this eliminates direct parent/sibling relative
+    traversal.
     """
-    return os.path.join(get_dsh_state_dir(), sanitize_user_id(user_id))
+    return get_dsh_private_dir()
 
 
-def ensure_dsh_private_dir(user_id: str) -> str:
-    """Create per-user bridge-private dsh dir with mode 0700 and return its path."""
-    path = _dsh_private_dir(user_id)
+def ensure_dsh_private_dir() -> str:
+    """Create the bridge-private dsh dir with mode 0700 and return its path."""
+    path = _dsh_private_dir()
     try:
-        os.makedirs(path, exist_ok=True)
         os.chmod(path, 0o700)
     except OSError as e:
         logger.warning("Failed to ensure dsh private dir %s: %s", path, e)
     return path
 
 
-def _memory_path(user_id: str) -> str:
-    """Path of the per-user dsh memory file."""
-    return os.path.join(ensure_dsh_private_dir(user_id), _MEMORY_FILE)
+def _memory_path() -> str:
+    """Path of the dsh memory file."""
+    return os.path.join(ensure_dsh_private_dir(), _MEMORY_FILE)
 
 
-def load_memory(user_id: str) -> list[dict]:
-    """Load the user's recent dsh turns: [{"role": "user"|"assistant", "text": ...}, ...].
+def load_memory() -> list[dict]:
+    """Load recent dsh turns: [{"role": "user"|"assistant", "text": ...}, ...].
 
     Returns the newest ``WECHATBRIDGE_DSH_MEMORY_TURNS`` pairs (older dropped).
     Malformed lines are ignored.
     """
-    path = _memory_path(user_id)
-    legacy_path = os.path.join(get_session_dir(user_id), _MEMORY_FILE)
+    path = _memory_path()
+    legacy_path = os.path.join(get_session_dir(), _MEMORY_FILE)
     if not os.path.exists(path) and os.path.exists(legacy_path):
         try:
             os.replace(legacy_path, path)
@@ -165,33 +164,33 @@ def load_memory(user_id: str) -> list[dict]:
                     if isinstance(obj, dict) and obj.get("role") in ("user", "assistant") and isinstance(obj.get("text"), str):
                         turns.append({"role": obj["role"], "text": obj["text"]})
     except OSError as e:
-        logger.warning("Failed to load dsh memory for %s: %s", user_id, e)
+        logger.warning("Failed to load dsh memory: %s", e)
     max_turns = max(1, int(getattr(config, "dsh_memory_turns", 10) or 10)) * 2
     return turns[-max_turns:]
 
 
-def append_memory(user_id: str, user_text: str, assistant_text: str) -> None:
-    """Persist one user+assistant turn to the per-user memory file."""
-    path = _memory_path(user_id)
+def append_memory(user_text: str, assistant_text: str) -> None:
+    """Persist one user+assistant turn to the memory file."""
+    path = _memory_path()
     try:
         with open(path, "a", encoding="utf-8") as f:
             for role, text in (("user", user_text), ("assistant", assistant_text)):
                 f.write(json.dumps({"role": role, "text": text}, ensure_ascii=False) + "\n")
     except OSError as e:
-        logger.warning("Failed to append dsh memory for %s: %s", user_id, e)
+        logger.warning("Failed to append dsh memory: %s", e)
 
 
-def clear_memory(user_id: str) -> bool:
-    """Wipe the per-user dsh memory file. Returns True when something was removed."""
+def clear_memory() -> bool:
+    """Wipe the dsh memory file. Returns True when something was removed."""
     removed = False
-    path = _memory_path(user_id)
+    path = _memory_path()
     try:
         if os.path.exists(path):
             os.remove(path)
             removed = True
     except OSError as e:
-        logger.warning("Failed to clear dsh memory for %s: %s", user_id, e)
-    legacy_path = os.path.join(get_session_dir(user_id), _MEMORY_FILE)
+        logger.warning("Failed to clear dsh memory: %s", e)
+    legacy_path = os.path.join(get_session_dir(), _MEMORY_FILE)
     try:
         if os.path.exists(legacy_path):
             os.remove(legacy_path)
@@ -251,11 +250,10 @@ def _is_policy_or_instruction(text: str) -> bool:
 
 def build_prompt_with_context(
     prompt: str,
-    user_id: str,
     *,
     out_meta: dict | None = None,
 ) -> str:
-    """Inject the user's recent memory into the prompt for continuity.
+    """Inject the recent memory into the prompt for continuity.
 
     Returns the full prompt (context + fresh question). The fresh question is
     always appended in full; memory is bounded by format_context.
@@ -265,7 +263,7 @@ def build_prompt_with_context(
     user or assistant message in a round hits danger or policy/instruction
     override, the entire round is dropped.
     """
-    memory = load_memory(user_id)
+    memory = load_memory()
     rounds: list[list[dict]] = []
     current_round: list[dict] = []
     for t in memory:
@@ -291,10 +289,10 @@ def build_prompt_with_context(
         if round_has_danger or round_has_policy:
             if round_has_danger:
                 dropped_dangerous = True
-                logger.info("Dropping memory round containing dangerous keyword for user %s", user_id)
+                logger.info("Dropping memory round containing dangerous keyword")
             if round_has_policy:
                 dropped_policy = True
-                logger.info("Dropping memory round containing policy/instruction override for user %s", user_id)
+                logger.info("Dropping memory round containing policy/instruction override")
             continue
         safe_memory.extend(rnd)
 
@@ -314,7 +312,7 @@ def build_prompt_with_context(
         f"【最新问题】{prompt}"
     )
     if not is_dangerous(prompt) and is_dangerous(full_prompt):
-        logger.warning("Memory context caused full_prompt to become dangerous for user %s; dropping context", user_id)
+        logger.warning("Memory context caused full_prompt to become dangerous; dropping context")
         if out_meta is not None:
             out_meta["context_dropped_dangerous"] = True
         return prompt
@@ -348,14 +346,14 @@ _DSH_SKIP_DIR_NAMES = frozenset({
 _SESSION_ID_FILE = "dsh_session_id"
 
 
-def _session_id_path(user_id: str) -> str:
-    return os.path.join(ensure_dsh_private_dir(user_id), _SESSION_ID_FILE)
+def _session_id_path() -> str:
+    return os.path.join(ensure_dsh_private_dir(), _SESSION_ID_FILE)
 
 
-def load_or_create_session_id(user_id: str) -> str:
-    """Return the user's persistent dsh session id, creating one if missing."""
-    path = _session_id_path(user_id)
-    legacy_path = os.path.join(get_session_dir(user_id), _SESSION_ID_FILE)
+def load_or_create_session_id() -> str:
+    """Return the persistent dsh session id, creating one if missing."""
+    path = _session_id_path()
+    legacy_path = os.path.join(get_session_dir(), _SESSION_ID_FILE)
     if not os.path.exists(path) and os.path.exists(legacy_path):
         try:
             os.replace(legacy_path, path)
@@ -374,7 +372,7 @@ def load_or_create_session_id(user_id: str) -> str:
                     pass
                 return sid
         sid = f"session-bridge-{uuid.uuid4().hex}"
-        dir_path = ensure_dsh_private_dir(user_id)
+        dir_path = ensure_dsh_private_dir()
         tmp_path = os.path.join(dir_path, f".tmp_sid_{os.getpid()}_{uuid.uuid4().hex}")
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(sid)
@@ -387,21 +385,21 @@ def load_or_create_session_id(user_id: str) -> str:
                     os.unlink(tmp_path)
             except OSError:
                 pass
-        logger.warning("Failed to manage dsh session id for %s: %s", user_id, e)
+        logger.warning("Failed to manage dsh session id: %s", e)
         return ""
 
 
-def clear_session_id(user_id: str) -> bool:
-    """Forget the user's persistent session id. True when something was removed."""
+def clear_session_id() -> bool:
+    """Forget the persistent session id. True when something was removed."""
     removed = False
-    path = _session_id_path(user_id)
+    path = _session_id_path()
     try:
         if os.path.exists(path):
             os.remove(path)
             removed = True
     except OSError as e:
-        logger.warning("Failed to clear dsh session id for %s: %s", user_id, e)
-    legacy_path = os.path.join(get_session_dir(user_id), _SESSION_ID_FILE)
+        logger.warning("Failed to clear dsh session id: %s", e)
+    legacy_path = os.path.join(get_session_dir(), _SESSION_ID_FILE)
     try:
         if os.path.exists(legacy_path):
             os.remove(legacy_path)
@@ -692,7 +690,7 @@ def _has_bridge_runner_plugin(host_dsh: str, profile: str) -> bool:
     return False
 
 
-async def run_dsh(prompt: str, user_id: str, timeout: int = None) -> tuple[str, list]:
+async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
     """Execute the dsh headless profile for a single user message.
 
     - Runs with cwd = per-user session dir (per-user workspace isolation)
@@ -716,25 +714,25 @@ async def run_dsh(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
         _warned_dsh_home_implicit = True
 
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
-        logger.warning("Prompt too large for argv from user %s", user_id)
+        logger.warning("Prompt too large for argv")
         return format_error(
             "消息过长",
             f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
         ), []
 
     t0 = time.time()
-    session_dir = ensure_session_dir(user_id)
+    session_dir = ensure_session_dir()
 
     # Audit logging
-    logger.info("[AUDIT] user=%s prompt=%.200s", user_id, prompt)
+    logger.info("[AUDIT] prompt=%.200s", prompt)
     if is_dangerous(prompt):
-        logger.warning("[AUDIT] dangerous keyword in prompt from user=%s", user_id)
+        logger.warning("[AUDIT] dangerous keyword in prompt")
 
     # Preflight: machine-wide credentials must exist (same spirit as agy's
     # auth-token copy).  Log the real path; never echo it to WeChat users.
     cred_path = os.path.join(_host_dsh_home(), ".credentials.yaml")
     if not os.path.exists(cred_path):
-        logger.warning("dsh credentials missing for user %s: %s", user_id, cred_path)
+        logger.warning("dsh credentials missing: %s", cred_path)
         return format_error(
             "未登录",
             "助手尚未登录或凭证失效，请联系管理员处理。",
@@ -755,28 +753,25 @@ async def run_dsh(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
         # user, resumed on every message by the dsh-bridge-runner plugin. The
         # windowed memory injection is skipped — the session itself holds the
         # full conversation context.
-        session_id = load_or_create_session_id(user_id)
+        session_id = load_or_create_session_id()
         if not session_id:
-            logger.error("Failed to load or create dsh session id for user %s", user_id)
+            logger.error("Failed to load or create dsh session id")
             return format_error(
                 "会话初始化失败",
                 "无法创建或读取常驻会话标识，请稍后重试或联系管理员。",
             ), []
         safe_prompt = _sanitize_prompt_at_paths(prompt, session_dir)
         cmd = _build_dsh_command(safe_prompt, task_as_env=True)
-        logger.info(
-            "Running dsh (resume) for user %s: session=%s",
-            user_id, session_id,
-        )
+        logger.info("Running dsh (resume): session=%s", session_id)
     else:
         # Bridge-managed long-term memory: inject the user's recent turns so the
         # fresh headless session still has conversation continuity.
         meta: dict[str, bool] = {}
-        full_prompt = build_prompt_with_context(prompt, user_id, out_meta=meta)
+        full_prompt = build_prompt_with_context(prompt,  out_meta=meta)
         context_dropped_dangerous = meta.get("context_dropped_dangerous", False) or meta.get("context_dropped_policy", False)
         context_dropped_oversized = False
         if len(full_prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
-            logger.warning("Full prompt (with memory) too large for argv from user %s; dropping context", user_id)
+            logger.warning("Full prompt (with memory) too large for argv; dropping context")
             full_prompt = prompt
             context_dropped_oversized = True
 
@@ -788,12 +783,12 @@ async def run_dsh(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
         safe_prompt = _sanitize_prompt_at_paths(full_prompt, session_dir)
         cmd = _build_dsh_command(safe_prompt)
         logger.info(
-            "Running dsh for user %s (first=%s, memory_chars=%d): %s",
-            user_id, first, len(full_prompt) - len(prompt), " ".join(cmd[:3]) + " ...",
+            "Running dsh (first=%s, memory_chars=%d): %s",
+            first, len(full_prompt) - len(prompt), " ".join(cmd[:3]) + " ...",
         )
 
     if is_dangerous(safe_prompt) and not is_dangerous(prompt):
-        logger.warning("[AUDIT] dangerous keyword in safe_prompt from user=%s", user_id)
+        logger.warning("[AUDIT] dangerous keyword in safe_prompt")
 
     # 执行前快照本用户 session_dir（绝不碰共享 scratch），用于成功退出后
     # 的产物回退扫描。
@@ -842,9 +837,8 @@ async def run_dsh(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
 
         if process.returncode != 0:
             logger.warning(
-                "dsh exited with code %s for user %s: %.200s",
+                "dsh exited with code %s: %.200s",
                 process.returncode,
-                user_id,
                 stderr_text,
             )
             raw = stderr_text.removeprefix("dsh: ").strip() or stdout_text or "process exited abnormally"
@@ -873,24 +867,20 @@ async def run_dsh(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
         # Persist the turn into long-term memory for continuity on next message.
         # (常驻模式下会话本身持有上下文，无需窗口记忆)
         if not resume_mode and display != EMPTY_REPLY and not is_bridge_formatted_reply(display):
-            append_memory(user_id, prompt, display)
+            append_memory(prompt, display)
 
         if not resume_mode and notice_bubble:
             display = f"{notice_bubble}\n\n{display}"
 
         elapsed = time.time() - t0
         logger.info(
-            "dsh done: user=%s elapsed=%.1fs artifacts=%d output=%d chars",
-            user_id, elapsed, len(artifacts), len(display),
+            "dsh done: elapsed=%.1fs artifacts=%d output=%d chars",
+            elapsed, len(artifacts), len(display),
         )
         return display, artifacts
 
     except asyncio.TimeoutError:
-        logger.warning(
-            "dsh execution timed out after %ss for user %s",
-            timeout,
-            user_id,
-        )
+        logger.warning("dsh execution timed out after %ss", timeout)
         await terminate_process(process, graceful=True)
         err = format_timeout_error(timeout, backend="dsh")
         if not resume_mode and notice_bubble:
@@ -977,7 +967,7 @@ def _cmd_help() -> str:
     return "\n".join(lines)
 
 
-async def handle_dsh_slash_command(text: str, user_id: str) -> str | None:
+async def handle_dsh_slash_command(text: str) -> str | None:
     """Handle /-slash commands for the dsh backend.
 
     Classification (mirrors agy.py):
@@ -1015,8 +1005,8 @@ async def handle_dsh_slash_command(text: str, user_id: str) -> str | None:
         return _cmd_help()
 
     if cmd in ("/clear", "/new"):
-        cleared = clear_memory(user_id)
-        cleared_sid = clear_session_id(user_id)
+        cleared = clear_memory()
+        cleared_sid = clear_session_id()
         if cleared or cleared_sid:
             return "✅ **对话已重置** ✅\n\n已清空记忆并开始全新会话，下次提问将不带任何历史上下文。"
         return "ℹ️ **当前没有可清空的对话** ℹ️"

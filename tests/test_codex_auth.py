@@ -146,7 +146,7 @@ class CodexRunPromoteTest(unittest.IsolatedAsyncioTestCase):
         os.makedirs(os.path.join(self.session_dir, ".codex"), mode=0o700)
         self._patchers = [
             mock.patch(
-                "wechatbridge.codex.ensure_user_codex",
+                "wechatbridge.codex.ensure_codex_dir",
                 return_value=self.session_dir,
             ),
             mock.patch("wechatbridge.codex.is_dangerous", return_value=False),
@@ -201,9 +201,7 @@ class CodexRunPromoteTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(
                 codex_mod, "_promote_session_auth", return_value=True
             ) as promote:
-                display, artifacts = await codex_mod.run_codex(
-                    "hi", "u1", timeout=30
-                )
+                display, artifacts = await codex_mod.run_codex("hi", timeout=30)
 
         promote.assert_called_once_with(
             os.path.join(self.session_dir, ".codex")
@@ -229,9 +227,7 @@ class CodexRunPromoteTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(
                 codex_mod, "_promote_session_auth", return_value=True
             ) as promote:
-                display, artifacts = await codex_mod.run_codex(
-                    "hi", "u1", timeout=30
-                )
+                display, artifacts = await codex_mod.run_codex("hi", timeout=30)
 
         promote.assert_called_once_with(
             os.path.join(self.session_dir, ".codex")
@@ -252,9 +248,7 @@ class CodexRunPromoteTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(
                 codex_mod, "_promote_session_auth", return_value=True
             ) as promote:
-                result = await codex_mod._run_codex_subcommand(
-                    ["debug", "models"], "u1"
-                )
+                result = await codex_mod._run_codex_subcommand(["debug", "models"])
 
         promote.assert_called_once_with(
             os.path.join(self.session_dir, ".codex")

@@ -67,9 +67,9 @@ class _PigTestBase(unittest.TestCase):
         for p in self._patchers:
             p.stop()
 
-    def _session_dir(self, user_id=None):
+    def _session_dir(self):
         from wechatbridge.runner_common import get_session_dir
-        return get_session_dir(user_id or _uid())
+        return get_session_dir()
 
     def _pig_shim(self, env_extra=None):
         """Return an argv-prefix list [python, fake_pig.py] as binary path.
@@ -164,7 +164,7 @@ class TestEnsureUserPig(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("nospawn")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         os.makedirs(session_dir, exist_ok=True)
         real_dir = os.path.join(self.tmp.name, "real_agent2")
         os.makedirs(real_dir)
@@ -175,7 +175,7 @@ class TestEnsureUserPig(_PigTestBase):
         env = {"FAKE_PIG_MODE": "argv_dump", "FAKE_PIG_DUMP": dump}
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(config, "pig_binary_path", self._pig_shim()):
-            display, arts = asyncio.run(pigmod.run_pig("hi", uid, timeout=10))
+            display, arts = asyncio.run(pigmod.run_pig("hi", timeout=10))
         self.assertIn("初始化失败", display)
         self.assertFalse(os.path.exists(dump))
         self.assertEqual(arts, [])
@@ -188,7 +188,7 @@ class TestEnsureUserPig(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("sesslink")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         agent = os.path.join(session_dir, ".pig", "agent")
         os.makedirs(agent)
         target = os.path.join(self.tmp.name, "host_dir")
@@ -200,7 +200,7 @@ class TestEnsureUserPig(_PigTestBase):
         env = {"FAKE_PIG_MODE": "argv_dump", "FAKE_PIG_DUMP": dump}
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(config, "pig_binary_path", self._pig_shim()):
-            display, _ = asyncio.run(pigmod.run_pig("hi", uid, timeout=10))
+            display, _ = asyncio.run(pigmod.run_pig("hi", timeout=10))
         self.assertIn("初始化失败", display)
         self.assertFalse(os.path.exists(dump))
         # host target dir permission NOT rewritten to 0o700 via the link
@@ -590,7 +590,7 @@ class TestSlashCommands(_PigTestBase):
         import asyncio
         from wechatbridge import pig as pigmod
 
-        out = asyncio.run(pigmod.handle_pig_slash_command("/models", _uid()))
+        out = asyncio.run(pigmod.handle_pig_slash_command("/models"))
         self.assertIn("gemini-web/gemini-4-neon", out)
         self.assertNotIn("gemini-4-neon-task", out.replace("不含", ""))
 
@@ -599,16 +599,14 @@ class TestSlashCommands(_PigTestBase):
         from wechatbridge import pig as pigmod
 
         out = asyncio.run(
-            pigmod.handle_pig_slash_command(
-                "/model gemini-web/gemini-4-neon-task", _uid()
-            )
+            pigmod.handle_pig_slash_command("/model gemini-web/gemini-4-neon-task")
         )
         self.assertIn("模型不可用", out)
-        out2 = asyncio.run(pigmod.handle_pig_slash_command("/model gpt-4o", _uid()))
+        out2 = asyncio.run(pigmod.handle_pig_slash_command("/model gpt-4o"))
         self.assertIn("模型不可用", out2)
         # 不污染 prefs
         from wechatbridge.runner_common import load_prefs
-        self.assertNotEqual(load_prefs(_uid()).get("model"), "gpt-4o")
+        self.assertNotEqual(load_prefs().get("model"), "gpt-4o")
 
     def test_model_thinking_suffix_accepted(self):
         import asyncio
@@ -616,17 +614,15 @@ class TestSlashCommands(_PigTestBase):
         from wechatbridge.runner_common import load_prefs
 
         out = asyncio.run(
-            pigmod.handle_pig_slash_command(
-                "/model gemini-web/gemini-4-neon:medium", _uid()
-            )
+            pigmod.handle_pig_slash_command("/model gemini-web/gemini-4-neon:medium")
         )
         self.assertIn("模型已切换", out)
-        self.assertEqual(load_prefs(_uid()).get("effort"), "medium")
+        self.assertEqual(load_prefs().get("effort"), "medium")
         out2 = asyncio.run(
-            pigmod.handle_pig_slash_command("/model gemini-4-neon-low", _uid())
+            pigmod.handle_pig_slash_command("/model gemini-4-neon-low")
         )
         self.assertIn("模型已切换", out2)
-        self.assertEqual(load_prefs(_uid()).get("effort"), "low")
+        self.assertEqual(load_prefs().get("effort"), "low")
 
     def test_fast_planning_persona_clear(self):
         import asyncio
@@ -634,24 +630,24 @@ class TestSlashCommands(_PigTestBase):
         from wechatbridge.runner_common import load_prefs
 
         uid = _uid("slash")
-        asyncio.run(pigmod.handle_pig_slash_command("/fast", uid))
-        self.assertEqual(load_prefs(uid).get("effort"), "low")
-        asyncio.run(pigmod.handle_pig_slash_command("/fast off", uid))
-        self.assertEqual(load_prefs(uid).get("effort"), "")
+        asyncio.run(pigmod.handle_pig_slash_command("/fast"))
+        self.assertEqual(load_prefs().get("effort"), "low")
+        asyncio.run(pigmod.handle_pig_slash_command("/fast off"))
+        self.assertEqual(load_prefs().get("effort"), "")
 
-        asyncio.run(pigmod.handle_pig_slash_command("/planning", uid))
-        self.assertEqual(load_prefs(uid).get("mode"), "plan")
-        asyncio.run(pigmod.handle_pig_slash_command("/planning off", uid))
-        self.assertEqual(load_prefs(uid).get("mode"), "")
+        asyncio.run(pigmod.handle_pig_slash_command("/planning"))
+        self.assertEqual(load_prefs().get("mode"), "plan")
+        asyncio.run(pigmod.handle_pig_slash_command("/planning off"))
+        self.assertEqual(load_prefs().get("mode"), "")
 
-        out = asyncio.run(pigmod.handle_pig_slash_command("/persona 你是猫娘", uid))
+        out = asyncio.run(pigmod.handle_pig_slash_command("/persona 你是猫娘"))
         self.assertIn("人格文档已更新", out)
-        persona_path = os.path.join(self._session_dir(uid), "pig_persona.txt")
+        persona_path = os.path.join(self._session_dir(), "pig_persona.txt")
         self.assertTrue(os.path.isfile(persona_path))
         self.assertEqual(stat.S_IMODE(os.lstat(persona_path).st_mode), 0o600)
 
         # /clear 清 session + flag + plan 模式
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         os.makedirs(os.path.join(session_dir, ".pig", "agent", "sessions", "cwd"), exist_ok=True)
         sess_file = os.path.join(session_dir, ".pig", "agent", "sessions", "cwd", "s.jsonl")
         with open(sess_file, "w") as f:
@@ -659,21 +655,21 @@ class TestSlashCommands(_PigTestBase):
         flag = os.path.join(session_dir, ".initialized.pig")
         with open(flag, "w") as f:
             f.write("1")
-        asyncio.run(pigmod.handle_pig_slash_command("/planning", uid))
-        out = asyncio.run(pigmod.handle_pig_slash_command("/clear", uid))
+        asyncio.run(pigmod.handle_pig_slash_command("/planning"))
+        out = asyncio.run(pigmod.handle_pig_slash_command("/clear"))
         self.assertIn("对话已重置", out)
         self.assertFalse(os.path.exists(sess_file))
         self.assertFalse(os.path.exists(flag))
-        self.assertEqual(load_prefs(uid).get("mode"), "")
+        self.assertEqual(load_prefs().get("mode"), "")
 
     def test_b_and_c_class_intercept(self):
         import asyncio
         from wechatbridge import pig as pigmod
 
-        self.assertIn("禁用", asyncio.run(pigmod.handle_pig_slash_command("/exit", _uid())))
-        self.assertIn("禁用", asyncio.run(pigmod.handle_pig_slash_command("/logout", _uid())))
-        self.assertIn("不支持", asyncio.run(pigmod.handle_pig_slash_command("/resume", _uid())))
-        self.assertIsNone(asyncio.run(pigmod.handle_pig_slash_command("/goal 拆解", _uid())))
+        self.assertIn("禁用", asyncio.run(pigmod.handle_pig_slash_command("/exit")))
+        self.assertIn("禁用", asyncio.run(pigmod.handle_pig_slash_command("/logout")))
+        self.assertIn("不支持", asyncio.run(pigmod.handle_pig_slash_command("/resume")))
+        self.assertIsNone(asyncio.run(pigmod.handle_pig_slash_command("/goal 拆解")))
 
     def test_persona_show_refuses_symlink_and_hardlink_and_redacts(self):
         """MF-2: /persona show must not follow a planted symlink/hardlink to
@@ -682,7 +678,7 @@ class TestSlashCommands(_PigTestBase):
         from wechatbridge import pig as pigmod
 
         uid = _uid("persona")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         os.makedirs(session_dir, exist_ok=True)
         secret = os.path.join(self.tmp.name, "host_secret")
         with open(secret, "w") as f:
@@ -691,14 +687,14 @@ class TestSlashCommands(_PigTestBase):
 
         # symlink → refused
         os.symlink(secret, persona_path)
-        out = asyncio.run(pigmod.handle_pig_slash_command("/persona show", uid))
+        out = asyncio.run(pigmod.handle_pig_slash_command("/persona show"))
         self.assertNotIn("test-magpie-key-0123456789", out)
         self.assertNotIn("OTHER=xyz", out)
         os.unlink(persona_path)
 
         # hardlink → refused
         os.link(secret, persona_path)
-        out = asyncio.run(pigmod.handle_pig_slash_command("/persona show", uid))
+        out = asyncio.run(pigmod.handle_pig_slash_command("/persona show"))
         self.assertNotIn("test-magpie-key-0123456789", out)
         self.assertNotIn("OTHER=xyz", out)
         os.unlink(persona_path)
@@ -706,7 +702,7 @@ class TestSlashCommands(_PigTestBase):
         # real persona containing the live key → redacted
         with open(persona_path, "w") as f:
             f.write("I am a cat. key=test-magpie-key-0123456789")
-        out = asyncio.run(pigmod.handle_pig_slash_command("/persona show", uid))
+        out = asyncio.run(pigmod.handle_pig_slash_command("/persona show"))
         self.assertIn("[REDACTED]", out)
         self.assertNotIn("test-magpie-key-0123456789", out)
 
@@ -736,7 +732,7 @@ class TestRunPigIntegration(_PigTestBase):
             env.update(env_extra)
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(config, "pig_binary_path", self._pig_shim()):
-            return asyncio.run(pigmod.run_pig(prompt, user_id or _uid(), timeout=timeout))
+            return asyncio.run(pigmod.run_pig(prompt, timeout=timeout))
 
     def test_missing_key_short_circuits(self):
         import asyncio
@@ -745,7 +741,7 @@ class TestRunPigIntegration(_PigTestBase):
 
         with mock.patch.object(config, "magpie_api_key", ""), \
              mock.patch.dict(os.environ, {}, clear=True):
-            display, arts = asyncio.run(pigmod.run_pig("hi", _uid()))
+            display, arts = asyncio.run(pigmod.run_pig("hi"))
         self.assertIn("未登录", display)
         self.assertEqual(arts, [])
 
@@ -753,11 +749,11 @@ class TestRunPigIntegration(_PigTestBase):
         uid = _uid("integ")
         display, arts = self._run("你好", uid, mode="ok")
         self.assertIn("first(", display)
-        flag = os.path.join(self._session_dir(uid), ".initialized.pig")
+        flag = os.path.join(self._session_dir(), ".initialized.pig")
         self.assertTrue(os.path.exists(flag))
         # models.json 已生成且无明文 key
         models_path = os.path.join(
-            self._session_dir(uid), ".pig", "agent", "models.json"
+            self._session_dir(), ".pig", "agent", "models.json"
         )
         self.assertTrue(os.path.isfile(models_path))
         with open(models_path, "rb") as mf:
@@ -774,7 +770,7 @@ class TestRunPigIntegration(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("heal")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         os.makedirs(os.path.join(session_dir, ".pig", "agent", "sessions", "cwd"), exist_ok=True)
         with open(os.path.join(session_dir, ".pig", "agent", "sessions", "cwd", "s.jsonl"), "w") as f:
             f.write("{}")
@@ -783,7 +779,7 @@ class TestRunPigIntegration(_PigTestBase):
         env = {"FAKE_PIG_MODE": "session_not_found", "FAKE_PIG_LOG": log}
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(config, "pig_binary_path", self._pig_shim()):
-            display, _ = asyncio.run(pigmod.run_pig("hi", uid, timeout=15))
+            display, _ = asyncio.run(pigmod.run_pig("hi", timeout=15))
         self.assertIn("first(", display)
         # 会话已清空，自愈重试成功
         with open(log, encoding="utf-8") as lf:
@@ -800,7 +796,7 @@ class TestRunPigIntegration(_PigTestBase):
         """SF-1: an EMPTY_REPLY turn must not stamp .initialized.pig."""
         uid = _uid("empty")
         display, _ = self._run("hi", uid, mode="empty")
-        flag = os.path.join(self._session_dir(uid), ".initialized.pig")
+        flag = os.path.join(self._session_dir(), ".initialized.pig")
         self.assertFalse(os.path.exists(flag))
 
     def test_upstream_error_does_not_clear_sessions(self):
@@ -813,7 +809,7 @@ class TestRunPigIntegration(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("keephist")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         bucket = os.path.join(session_dir, ".pig", "agent", "sessions", "--cwd--")
         os.makedirs(bucket, exist_ok=True)
         hist = os.path.join(bucket, "chat.jsonl")
@@ -827,7 +823,7 @@ class TestRunPigIntegration(_PigTestBase):
         }
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(config, "pig_binary_path", self._pig_shim()):
-            display, _ = asyncio.run(pigmod.run_pig("继续刚才的话题", uid, timeout=10))
+            display, _ = asyncio.run(pigmod.run_pig("继续刚才的话题", timeout=10))
         self.assertTrue(os.path.exists(hist), "upstream transient must not wipe history")
 
     def test_dns_failure_classifies_network_not_auth(self):
@@ -863,7 +859,7 @@ class TestRunPigIntegration(_PigTestBase):
         os.chmod(shim, 0o755)
         uid = _uid("grp")
         with mock.patch.object(config, "pig_binary_path", shim):
-            display, _ = asyncio.run(pigmod.run_pig("hi", uid, timeout=10))
+            display, _ = asyncio.run(pigmod.run_pig("hi", timeout=10))
         with open(self.tmp.name + "/bgpid") as f:
             bg_pid = int(f.read().strip())
         # The background child shares the pig process group; it must be
@@ -901,7 +897,7 @@ class TestRunPigIntegration(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("ttl")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         bucket = os.path.join(session_dir, ".pig", "agent", "sessions", "--cwd--")
         os.makedirs(bucket, exist_ok=True)
         old_f = os.path.join(bucket, "old.jsonl")
@@ -960,7 +956,7 @@ class TestRunPigIntegration(_PigTestBase):
             try:
                 with mock.patch.object(pigmod, "_spawn_pig", _fake_spawn), \
                      mock.patch.object(pigmod, "_register_active_pig_session", _reg_and_flag):
-                    task = asyncio.create_task(pigmod.run_pig("hi", uid, timeout=10))
+                    task = asyncio.create_task(pigmod.run_pig("hi", timeout=10))
                     # Wait until registration is live, then release the
                     # cleaner while the run is still parked on
                     # cleaner_checked — the cleaner's check therefore
@@ -1044,7 +1040,7 @@ class TestPigR3Fixes(_PigTestBase):
 
     def _plant_agent_ancestor_symlink(self, tag):
         """Return (session_dir, host_keep) with sdir/.pig/agent -> host_agent."""
-        session_dir = self._session_dir(_uid(tag))
+        session_dir = self._session_dir()
         host_agent = os.path.join(self.tmp.name, tag + "_host_agent")
         os.makedirs(os.path.join(host_agent, "sessions"))
         keep = os.path.join(host_agent, "sessions", "keep.jsonl")
@@ -1113,7 +1109,7 @@ class TestPigR3Fixes(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("7dactive")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         sessions_root = os.path.join(
             session_dir, ".pig", "agent", "sessions"
         )
@@ -1221,7 +1217,7 @@ class TestPigR3Fixes(_PigTestBase):
                      ), \
                      mock.patch.object(config, "pig_binary_path", self._pig_shim()):
                     task = asyncio.create_task(
-                        pigmod.run_pig("hi", uid, timeout=15)
+                        pigmod.run_pig("hi", timeout=15)
                     )
                     # Wait for the REAL registration-completed signal —
                     # not a sleep — then swap ``sessions`` for the decoy
@@ -1387,7 +1383,7 @@ class TestPigR3Fixes(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("healempty")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         bucket = os.path.join(session_dir, ".pig", "agent", "sessions", "cwd")
         os.makedirs(bucket, exist_ok=True)
         with open(os.path.join(bucket, "s.jsonl"), "w") as f:
@@ -1399,7 +1395,7 @@ class TestPigR3Fixes(_PigTestBase):
         }
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(config, "pig_binary_path", self._pig_shim()):
-            asyncio.run(pigmod.run_pig("hi", uid, timeout=15))
+            asyncio.run(pigmod.run_pig("hi", timeout=15))
         flag = os.path.join(session_dir, ".initialized.pig")
         self.assertFalse(
             os.path.exists(flag),
@@ -1417,7 +1413,7 @@ class TestPigR3Fixes(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("healgrp")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         bucket = os.path.join(session_dir, ".pig", "agent", "sessions", "cwd")
         os.makedirs(bucket, exist_ok=True)
         with open(os.path.join(bucket, "s.jsonl"), "w") as f:
@@ -1430,7 +1426,7 @@ class TestPigR3Fixes(_PigTestBase):
         }
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(config, "pig_binary_path", self._pig_shim()):
-            asyncio.run(pigmod.run_pig("hi", uid, timeout=15))
+            asyncio.run(pigmod.run_pig("hi", timeout=15))
         self.assertTrue(os.path.exists(bgpid_path))
         with open(bgpid_path) as bf:
             bg_pid = int(bf.read().strip())
@@ -1487,7 +1483,7 @@ class TestPigR3Fixes(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("revrace")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         sessions_root = os.path.join(session_dir, ".pig", "agent", "sessions")
         bucket = os.path.join(sessions_root, "--cwd--")
         os.makedirs(bucket, exist_ok=True)
@@ -1586,7 +1582,7 @@ class TestPigR3Fixes(_PigTestBase):
                 ):
                     th.start()
                     task = asyncio.create_task(
-                        pigmod.run_pig("hi", uid, timeout=15)
+                        pigmod.run_pig("hi", timeout=15)
                     )
                     # 1. cleaner is inside the lock, active check done.
                     result["checked_ok"] = await asyncio.to_thread(
@@ -1701,7 +1697,7 @@ class TestPigR3Fixes(_PigTestBase):
         from wechatbridge.config import config
 
         uid = _uid("cancelreg")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         pigmod.ensure_user_pig(session_dir)
         sroot = pigmod._pig_sessions_dir(session_dir)
         clean_lock = rc._pig_session_clean_lock(sroot)
@@ -1746,7 +1742,7 @@ class TestPigR3Fixes(_PigTestBase):
                     lambda *a, **k: spawn_calls.append(1),
                 ):
                     task = asyncio.create_task(
-                        pigmod.run_pig("hi", uid, timeout=5)
+                        pigmod.run_pig("hi", timeout=5)
                     )
                     # Proof the worker actually STARTED (it is now parked
                     # on the clean lock we hold) — not a queued-cancel.
@@ -1829,7 +1825,7 @@ class TestPigR3Fixes(_PigTestBase):
         from wechatbridge import pig as pigmod
 
         uid = _uid("ptrunc")
-        session_dir = self._session_dir(uid)
+        session_dir = self._session_dir()
         os.makedirs(session_dir, exist_ok=True)
         key = "test-magpie-key-0123456789"
         persona_path = os.path.join(session_dir, "pig_persona.txt")
@@ -1838,7 +1834,7 @@ class TestPigR3Fixes(_PigTestBase):
         body = "x" * 1490 + key + "y" * 200
         with open(persona_path, "w") as f:
             f.write(body)
-        out = asyncio.run(pigmod.handle_pig_slash_command("/persona show", uid))
+        out = asyncio.run(pigmod.handle_pig_slash_command("/persona show"))
         self.assertNotIn(key, out)
         self.assertNotIn(key[: len(key) // 2], out)
 

@@ -16,6 +16,9 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+
+from wechatbridge.ilink import SendResult, send_succeeded
+from wechatbridge.runner_common import get_session_dir
 from unittest.mock import AsyncMock, MagicMock
 
 
@@ -766,52 +769,78 @@ class TestILinkPostSendmessageRetry(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.http_client.aclose()
 
-    async def test_ret_minus_one_with_message_id_is_success(self):
+    def _resp(self, payload):
         mock_resp = MagicMock()
         mock_resp.raise_for_status = MagicMock()
-        mock_resp.json.return_value = {"ret": -1, "message_id": "mid-ok-1"}
-        self.client.http_client.post = AsyncMock(return_value=mock_resp)
+        mock_resp.json.return_value = payload
+        return mock_resp
 
-        ok = await self.client._post_sendmessage_with_retry(
+    async def test_ret_minus_one_with_message_id_is_success(self):
+        self.client.http_client.post = AsyncMock(
+            return_value=self._resp({"ret": -1, "message_id": "mid-ok-1"})
+        )
+
+        result = await self.client._post_sendmessage_with_retry(
             url="https://example.test/send",
             headers={},
             body={},
             to_user_id="u1",
             max_attempts=1,
         )
-        self.assertTrue(ok)
+        self.assertIs(SendResult.OK, result)
+        self.assertTrue(send_succeeded(result))
         self.client.http_client.post.assert_awaited_once()
 
     async def test_ret_nonzero_without_message_id_fails_fast(self):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.json.return_value = {"ret": -1, "message_id": ""}
-        self.client.http_client.post = AsyncMock(return_value=mock_resp)
+        self.client.http_client.post = AsyncMock(
+            return_value=self._resp({"ret": -1, "message_id": ""})
+        )
 
         with mock.patch("wechatbridge.ilink.asyncio.sleep", new_callable=AsyncMock):
-            ok = await self.client._post_sendmessage_with_retry(
+            result = await self.client._post_sendmessage_with_retry(
                 url="https://example.test/send",
                 headers={},
                 body={},
                 to_user_id="u1",
                 max_attempts=2,
             )
-        self.assertFalse(ok)
+        self.assertIs(SendResult.FAILED, result)
+        self.assertFalse(send_succeeded(result))
         self.assertEqual(self.client.http_client.post.await_count, 2)
 
     async def test_ret_zero_succeeds(self):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.json.return_value = {"ret": 0, "message_id": "m0"}
-        self.client.http_client.post = AsyncMock(return_value=mock_resp)
-        ok = await self.client._post_sendmessage_with_retry(
+        self.client.http_client.post = AsyncMock(
+            return_value=self._resp({"ret": 0, "message_id": "m0"})
+        )
+        result = await self.client._post_sendmessage_with_retry(
             url="https://example.test/send",
             headers={},
             body={},
             to_user_id="u1",
             max_attempts=1,
         )
-        self.assertTrue(ok)
+        self.assertIs(SendResult.OK, result)
+
+    async def test_ret_minus_two_context_token_invalid_no_retry(self):
+        """ret=-2: token 失效判定，禁止用同一 token 白重试。"""
+        self.client.http_client.post = AsyncMock(
+            return_value=self._resp(
+                {"ret": -2, "message_id": "", "errmsg": "prepare failed"}
+            )
+        )
+
+        with mock.patch("wechatbridge.ilink.asyncio.sleep", new_callable=AsyncMock) as slp:
+            result = await self.client._post_sendmessage_with_retry(
+                url="https://example.test/send",
+                headers={},
+                body={},
+                to_user_id="u1",
+                max_attempts=5,
+            )
+        self.assertIs(SendResult.TOKEN_INVALID, result)
+        self.assertFalse(send_succeeded(result))
+        self.assertEqual(self.client.http_client.post.await_count, 1)
+        slp.assert_not_awaited()
 
 
 class TestInboundStreamCapLogic(unittest.TestCase):
@@ -1180,32 +1209,28 @@ class TestCleanCodexSessionsOSError(unittest.TestCase):
             self.assertTrue(os.path.isdir(bad_day))
 
 
-class TestPerUserLockContract(unittest.IsolatedAsyncioTestCase):
-    """生产链路契约：main._safe_process_message 的 per-user 锁 + 全局并发门。
+class TestSerialEntryContract(unittest.IsolatedAsyncioTestCase):
+    """生产链路契约：单用户桥的所有消息必须经同一串行入口进入
+    process_message，绝不并发执行。
 
-    不触网、不依赖真实 Codex。process_message 被 mock 以控制阻塞；
-    全局 main.user_locks 与 _global_task_sem 在 setUp 保存、tearDown 还原，
-    避免污染顺序。
+    不触网、不依赖真实 Codex。process_message 被 mock 以控制阻塞。
     """
 
     def setUp(self):
         from wechatbridge import main as main_mod
         self.main = main_mod
-        # 保存并隔离全局状态，避免测试间污染顺序
-        self._orig_locks = main_mod.user_locks
-        self._orig_sem = main_mod._global_task_sem
-        main_mod.user_locks = {}
-        main_mod._global_task_sem = None
-        # 全局并发槽放大，避免 fail-fast 干扰序列化/并行断言
-        self._sem_patch = mock.patch.object(
-            main_mod.config, "max_concurrent_tasks", 16
-        )
-        self._sem_patch.start()
-        self.addCleanup(self._sem_patch.stop)
+        # 每个 IsolatedAsyncioTestCase 是独立事件循环，而 _inbox_arrived 是
+        # 模块级 Event：必须先重置，否则 worker 会在旧循环的 Event 上等待。
+        self._orig_inbox = list(main_mod._inbox)
+        self._orig_arrived = main_mod._inbox_arrived
+        main_mod._inbox.clear()
+        main_mod._inbox_arrived = None
+        self.addCleanup(self._restore_inbox)
 
-    def tearDown(self):
-        self.main.user_locks = self._orig_locks
-        self.main._global_task_sem = self._orig_sem
+    def _restore_inbox(self):
+        self.main._inbox.clear()
+        self.main._inbox.extend(self._orig_inbox)
+        self.main._inbox_arrived = self._orig_arrived
 
     def _client(self):
         client = MagicMock()
@@ -1214,53 +1239,56 @@ class TestPerUserLockContract(unittest.IsolatedAsyncioTestCase):
         client.state.bot_token = "tok"
         return client
 
-    def _msg(self, uid, kind=None):
-        m = {"from_user_id": uid, "context_token": "ctx-" + uid}
+    def _msg(self, kind=None):
+        m = {"from_user_id": "alice", "context_token": "ctx-serial"}
         if kind:
             m["_kind"] = kind
         return m
 
     async def _pump_until(self, predicate, tries=100):
-        """Yield to the loop until predicate() holds (bounded).
-
-        A single sleep(0) is not enough on Python <= 3.11: the pre-3.12
-        asyncio.wait_for in _safe_process_message costs extra loop passes
-        before process_message is entered, so first-entry assertions must
-        pump instead of assuming one yield suffices.
-        """
         for _ in range(tries):
             if predicate():
                 return
             await asyncio.sleep(0)
 
-    async def test_same_user_serializes(self):
-        """同 user 两条消息：第一条阻塞期间，第二条必须排队等待。"""
+    async def test_two_messages_never_run_concurrently(self):
+        """两条消息：第一条阻塞期间，第二条必须排队等待。"""
         released = asyncio.Event()
         started, ended = [], []
+        concurrent = []
 
         async def _pm(client, msg):
-            started.append(msg.get("from_user_id"))
+            started.append(1)
+            concurrent.append(len(started) - len(ended))
             await released.wait()
-            ended.append(msg.get("from_user_id"))
+            ended.append(1)
 
         client = self._client()
-        msg1 = self._msg("alice")
-        msg2 = self._msg("alice")
         with mock.patch.object(self.main, "process_message", new=_pm):
-            t1 = asyncio.create_task(self.main._safe_process_message(client, msg1))
-            t2 = asyncio.create_task(self.main._safe_process_message(client, msg2))
+            worker = asyncio.create_task(
+                self.main._serial_worker(client)
+            )
+            t1 = asyncio.create_task(
+                self.main._enqueue_and_wait(client, self._msg())
+            )
+            t2 = asyncio.create_task(
+                self.main._enqueue_and_wait(client, self._msg())
+            )
             await self._pump_until(lambda: len(started) >= 1)
-            # 仅第一条进入 process_message；第二条被同 user 锁串行化阻塞
-            self.assertEqual(started, ["alice"])
+            # 仅第一条进入 process_message；第二条被串行入口阻塞
+            self.assertEqual(started, [1])
             self.assertEqual(ended, [])
             released.set()
             await asyncio.gather(t1, t2, return_exceptions=True)
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
         # 第二条在第一个释放后才开始并结束
-        self.assertEqual(started, ["alice", "alice"])
-        self.assertEqual(ended, ["alice", "alice"])
+        self.assertEqual(started, [1, 1])
+        self.assertEqual(ended, [1, 1])
+        self.assertEqual(concurrent, [1, 1], "process_message 不得并发进入")
 
-    async def test_same_user_clear_queues_behind_run(self):
-        """同 user：run 进行中发 /clear，clear 必须排队，不能在 run 完成前
+    async def test_clear_queues_behind_run(self):
+        """run 进行中发 /clear，clear 必须排队，不能在 run 完成前
         删除/改写 codex thread 状态；最终 clear 生效。"""
         from wechatbridge.codex import (
             handle_codex_slash_command, _write_codex_thread_id,
@@ -1269,11 +1297,10 @@ class TestPerUserLockContract(unittest.IsolatedAsyncioTestCase):
             ensure_session_dir, mark_initialized,
         )
 
-        uid = "u-lock-clear"
         base = tempfile.mkdtemp()
         self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
         with mock.patch.object(self.main.config, "session_base_dir", base):
-            sd = ensure_session_dir(uid)
+            sd = ensure_session_dir()
             _write_codex_thread_id(sd, "tid-lock-clear")
             mark_initialized(sd, backend="codex")
             tid_path = os.path.join(sd, ".codex_thread_id")
@@ -1285,21 +1312,24 @@ class TestPerUserLockContract(unittest.IsolatedAsyncioTestCase):
                 if msg.get("_kind") == "clear":
                     order.append("clear")
                     # 真正的 /clear 会删除 codex thread 状态
-                    await handle_codex_slash_command("/clear", uid)
+                    await handle_codex_slash_command("/clear")
                 else:
                     order.append("run_start")
                     await run_release.wait()
                     order.append("run_end")
 
             client = self._client()
-            msg_run = self._msg(uid, kind="run")
-            msg_clear = self._msg(uid, kind="clear")
+            msg_run = self._msg(kind="run")
+            msg_clear = self._msg(kind="clear")
             with mock.patch.object(self.main, "process_message", new=_pm):
+                worker = asyncio.create_task(
+                    self.main._serial_worker(client)
+                )
                 t_run = asyncio.create_task(
-                    self.main._safe_process_message(client, msg_run)
+                    self.main._enqueue_and_wait(client, msg_run)
                 )
                 t_clear = asyncio.create_task(
-                    self.main._safe_process_message(client, msg_clear)
+                    self.main._enqueue_and_wait(client, msg_clear)
                 )
                 await self._pump_until(lambda: "run_start" in order)
                 # run 仍阻塞时，clear 被同 user 锁串行化阻塞，尚未删除 thread_id
@@ -1311,6 +1341,8 @@ class TestPerUserLockContract(unittest.IsolatedAsyncioTestCase):
                 )
                 run_release.set()
                 await asyncio.gather(t_run, t_clear, return_exceptions=True)
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
             # run 完成后，clear 执行并生效（thread_id 被删除）
             self.assertFalse(
                 os.path.isfile(tid_path),
@@ -1318,111 +1350,75 @@ class TestPerUserLockContract(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(order, ["run_start", "run_end", "clear"])
 
-    async def test_different_users_run_in_parallel(self):
-        """不同 user 两条消息允许并行，互不阻塞（event/barrier，不靠 sleep）。"""
-        started = []
-        both_started = asyncio.Event()
-        rel_a, rel_b = asyncio.Event(), asyncio.Event()
+    async def test_fail_waiters_clears_event_and_next_await_inbox_blocks(self):
+        """msg#1 处理中、msg#2 入队后调用 _fail_waiters()，须清除 _inbox_arrived
+        且下一代 _await_inbox() 正常阻塞等待，连续 3 轮均不热自旋。"""
+        for round_idx in range(3):
+            entered = asyncio.Event()
+            release = asyncio.Event()
 
-        async def _pm(client, msg):
-            uid = msg.get("from_user_id")
-            started.append(uid)
-            if len(started) >= 2:
-                both_started.set()
-            ev = rel_a if uid == "alice" else rel_b
-            await ev.wait()
+            async def _pm(client, msg):
+                entered.set()
+                await release.wait()
 
-        client = self._client()
-        msg_a = self._msg("alice")
-        msg_b = self._msg("bob")
-        with mock.patch.object(self.main, "process_message", new=_pm):
-            t_a = asyncio.create_task(
-                self.main._safe_process_message(client, msg_a)
-            )
-            t_b = asyncio.create_task(
-                self.main._safe_process_message(client, msg_b)
-            )
-            # 两个不同 user 同时进入 process_message（不互相阻塞）
-            await asyncio.wait_for(both_started.wait(), timeout=5)
-            self.assertEqual(sorted(started), ["alice", "bob"])
-            rel_a.set()
-            rel_b.set()
-            await asyncio.gather(t_a, t_b, return_exceptions=True)
+            client = self._client()
+            with mock.patch.object(self.main, "process_message", new=_pm):
+                worker = asyncio.create_task(self.main._serial_worker(client))
+                t1 = asyncio.create_task(
+                    self.main._enqueue_and_wait(client, self._msg(kind=f"r{round_idx}-1"))
+                )
+                await entered.wait()
 
-    async def test_prune_keeps_lock_for_queued_user(self):
-        """同 user：一条处理中、一条等锁时，prune 不得删除该用户的锁。
+                # msg#2 入队（置位 _inbox_arrived）
+                t2 = asyncio.create_task(
+                    self.main._enqueue_and_wait(client, self._msg(kind=f"r{round_idx}-2"))
+                )
+                await self._pump_until(lambda: self.main._inbox_size() == 1)
+                self.assertIsNotNone(self.main._inbox_arrived)
+                self.assertTrue(self.main._inbox_arrived.is_set())
 
-        回归：锁刚释放、等待者还没被唤醒时 lock.locked() 为 False，此时删锁
-        会让后来者拿到新锁、打破串行。用 Lock 子类在 release() 里同步调
-        prune——release() 在事件循环内同步执行，正好落在「已释放、等待者
-        尚未被唤醒」的空隙，无需手动 release。
-        """
-        release = asyncio.Event()
-        started, observed, entered = [], [], []
-        main = self.main
+                # 模拟关闭/异常清理队列：清空 _inbox 并唤醒等待者
+                self.main._fail_waiters()
+                self.assertEqual(self.main._inbox_size(), 0)
+                self.assertFalse(
+                    self.main._inbox_arrived.is_set(),
+                    f"round {round_idx}: _fail_waiters() 后 _inbox_arrived 必须清除",
+                )
 
-        class _ProbingLock(asyncio.Lock):
-            async def acquire(self):
-                entered.append(1)  # t2 已抵达锁等待点（t1 仍持有锁）
-                return await super().acquire()
-
-            def release(self):
-                super().release()
-                # 同步调用：此刻等待者必然还没被唤醒
-                main._prune_user_locks()
-                observed.append("alice" in main.user_locks)
-
-        async def _pm(client, msg):
-            started.append(msg.get("from_user_id"))
-            await release.wait()
-
-        main.user_locks["alice"] = _ProbingLock()
-        client = self._client()
-        with mock.patch.object(main, "process_message", new=_pm):
-            t1 = asyncio.create_task(main._safe_process_message(client, self._msg("alice")))
-            t2 = asyncio.create_task(main._safe_process_message(client, self._msg("alice")))
-            try:
-                await self._pump_until(lambda: len(started) >= 1)
-                # 确定性等待：t1、t2 都已进入 acquire——t1 持锁，t2 在等锁
-                await self._pump_until(lambda: len(entered) >= 2)
-            finally:
                 release.set()
-                await asyncio.gather(t1, t2)
-        # 每次 release 后的空隙里，alice 的锁都必须存活
-        self.assertTrue(observed)
-        self.assertTrue(all(observed), "等待者未唤醒时 prune 不得删除该锁")
-        # 全部完成后 prune 可以清掉空闲锁
-        main._prune_user_locks()
-        self.assertNotIn("alice", main.user_locks)
+                await asyncio.gather(t1, t2, return_exceptions=True)
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
+            # 下一代 _await_inbox() 必须正常阻塞挂起（不热自旋饿死事件循环）
+            next_wait = asyncio.create_task(self.main._await_inbox())
+            progressed = False
 
-class TestQueueAndProgressNotice(unittest.IsolatedAsyncioTestCase):
-    """UX notices: same-user queue notice + long-task progress notice.
+            async def _other_coro():
+                nonlocal progressed
+                await asyncio.sleep(0)
+                progressed = True
 
-    Both are fire-and-forget — failures must never affect processing, locks,
-    or leak background tasks. State isolation mirrors TestPerUserLockContract.
+            other = asyncio.create_task(_other_coro())
+            await other
+            self.assertTrue(progressed, "事件循环必须能正常调度其他协程")
+            self.assertFalse(next_wait.done(), "空队列时下一代 _await_inbox() 应保持阻塞")
+
+            # 入队新消息后能立即唤醒消费
+            self.main._enqueue_inbox(self._msg(kind=f"r{round_idx}-next"))
+            entry_msg, _ = await asyncio.wait_for(next_wait, timeout=1.0)
+            self.assertEqual(entry_msg["_kind"], f"r{round_idx}-next")
+
+class TestProgressNotice(unittest.IsolatedAsyncioTestCase):
+    """Long-task progress notice driven through the single serial entry.
+
+    Fire-and-forget — failures must never affect processing or leak background
+    tasks.
     """
 
     def setUp(self):
         from wechatbridge import main as main_mod
         self.main = main_mod
-        self._orig_locks = main_mod.user_locks
-        self._orig_refs = dict(main_mod._user_lock_refs)
-        self._orig_sem = main_mod._global_task_sem
-        main_mod.user_locks = {}
-        main_mod._user_lock_refs.clear()
-        main_mod._global_task_sem = None
-        self._sem_patch = mock.patch.object(
-            main_mod.config, "max_concurrent_tasks", 16
-        )
-        self._sem_patch.start()
-        self.addCleanup(self._sem_patch.stop)
-
-    def tearDown(self):
-        self.main.user_locks = self._orig_locks
-        self.main._user_lock_refs.clear()
-        self.main._user_lock_refs.update(self._orig_refs)
-        self.main._global_task_sem = self._orig_sem
 
     def _client(self):
         client = MagicMock()
@@ -1432,107 +1428,8 @@ class TestQueueAndProgressNotice(unittest.IsolatedAsyncioTestCase):
         client.send_message = AsyncMock(return_value=True)
         return client
 
-    def _msg(self, uid):
-        return {"from_user_id": uid, "context_token": "ctx-" + uid}
-
-    async def _pump_until(self, predicate, tries=200):
-        for _ in range(tries):
-            if predicate():
-                return
-            await asyncio.sleep(0)
-        self.fail("pump_until predicate never satisfied")
-
-    async def test_queue_notice_sent_when_user_lock_held(self):
-        """同 user 第二条消息在锁被占用时收到一次性排队提示。"""
-        released = asyncio.Event()
-        started = []
-
-        async def _pm(client, msg):
-            started.append(msg.get("from_user_id"))
-            await released.wait()
-
-        client = self._client()
-        with mock.patch.object(self.main.config, "queue_notice", True), \
-             mock.patch.object(self.main, "process_message", new=_pm):
-            t1 = asyncio.create_task(
-                self.main._safe_process_message(client, self._msg("alice"))
-            )
-            t2 = asyncio.create_task(
-                self.main._safe_process_message(client, self._msg("alice"))
-            )
-            # t1 holds the user lock; wait until t2 sent the queue notice
-            await self._pump_until(
-                lambda: client.send_message.await_count >= 1
-            )
-            texts = [
-                c.kwargs.get("text", "")
-                for c in client.send_message.await_args_list
-            ]
-            self.assertIn("排队", "".join(texts))
-            # Only one notice while still queued
-            self.assertEqual(client.send_message.await_count, 1)
-            released.set()
-            await asyncio.gather(t1, t2, return_exceptions=True)
-        self.assertEqual(started, ["alice", "alice"])
-        # Notice is one-shot per message: nothing more after entering the lock
-        self.assertEqual(client.send_message.await_count, 1)
-
-    async def test_queue_notice_disabled_by_env(self):
-        """WECHATBRIDGE_QUEUE_NOTICE 关闭时不发排队提示。"""
-        released = asyncio.Event()
-
-        async def _pm(client, msg):
-            await released.wait()
-
-        client = self._client()
-        with mock.patch.object(self.main.config, "queue_notice", False), \
-             mock.patch.object(self.main, "process_message", new=_pm):
-            t1 = asyncio.create_task(
-                self.main._safe_process_message(client, self._msg("alice"))
-            )
-            t2 = asyncio.create_task(
-                self.main._safe_process_message(client, self._msg("alice"))
-            )
-            # t2 must be queued behind the lock — pump enough loop passes
-            await self._pump_until(
-                lambda: self.main._user_lock_refs.get("alice", 0) >= 2
-            )
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            self.assertEqual(client.send_message.await_count, 0)
-            released.set()
-            await asyncio.gather(t1, t2, return_exceptions=True)
-        self.assertEqual(client.send_message.await_count, 0)
-
-    async def test_queue_notice_failure_does_not_break_queue(self):
-        """排队提示 send_message 抛错：排队与锁流程不受影响。"""
-        released = asyncio.Event()
-        ended = []
-
-        async def _pm(client, msg):
-            await released.wait()
-            ended.append(msg.get("from_user_id"))
-
-        client = self._client()
-        client.send_message = AsyncMock(side_effect=RuntimeError("ilink down"))
-        with mock.patch.object(self.main.config, "queue_notice", True), \
-             mock.patch.object(self.main, "process_message", new=_pm):
-            t1 = asyncio.create_task(
-                self.main._safe_process_message(client, self._msg("alice"))
-            )
-            t2 = asyncio.create_task(
-                self.main._safe_process_message(client, self._msg("alice"))
-            )
-            await self._pump_until(
-                lambda: client.send_message.await_count >= 1
-            )
-            released.set()
-            results = await asyncio.gather(t1, t2, return_exceptions=True)
-        # Neither task raised; both ran process_message to completion
-        self.assertEqual(results, [None, None])
-        self.assertEqual(ended, ["alice", "alice"])
-        # Lock released cleanly — no residual refs
-        self.assertNotIn("alice", self.main._user_lock_refs)
+    def _msg(self):
+        return {"from_user_id": "alice", "context_token": "ctx-progress"}
 
     async def test_progress_notice_fires_once_after_delay(self):
         """任务超过延迟阈值 → 发一次进度提示；任务结束不重复发。
@@ -1547,7 +1444,7 @@ class TestQueueAndProgressNotice(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.main.config, "progress_notice", True), \
              mock.patch.object(self.main.config, "progress_notice_delay", 0.05), \
              mock.patch.object(self.main, "_process_message_impl", new=_impl):
-            await self.main._safe_process_message(client, self._msg("bob"))
+            await self.main._safe_process_message(client, self._msg())
         texts = [
             c.kwargs.get("text", "")
             for c in client.send_message.await_args_list
@@ -1566,7 +1463,7 @@ class TestQueueAndProgressNotice(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "progress_notice_delay", 0.05), \
              mock.patch.object(self.main, "_process_message_impl", new=_impl):
-            await self.main._safe_process_message(client, self._msg("bob"))
+            await self.main._safe_process_message(client, self._msg())
         self.assertEqual(client.send_message.await_count, 0)
 
     async def test_progress_notice_not_sent_for_fast_task(self):
@@ -1578,7 +1475,7 @@ class TestQueueAndProgressNotice(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.main.config, "progress_notice", True), \
              mock.patch.object(self.main.config, "progress_notice_delay", 0.05), \
              mock.patch.object(self.main, "_process_message_impl", new=_impl):
-            await self.main._safe_process_message(client, self._msg("bob"))
+            await self.main._safe_process_message(client, self._msg())
         await asyncio.sleep(0.1)  # watcher window passes with nothing to send
         self.assertEqual(client.send_message.await_count, 0)
 
@@ -1595,7 +1492,7 @@ class TestQueueAndProgressNotice(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.main.config, "progress_notice", True), \
              mock.patch.object(self.main.config, "progress_notice_delay", 0.05), \
              mock.patch.object(self.main, "_process_message_impl", new=_impl):
-            await self.main._safe_process_message(client, self._msg("bob"))
+            await self.main._safe_process_message(client, self._msg())
         self.assertEqual(done, [1])
         self.assertGreaterEqual(client.send_message.await_count, 1)
 
@@ -1796,70 +1693,51 @@ class TestFormatCliErrorTightening(unittest.TestCase):
         self.assertIn("助手通道繁忙", out)
 
 
-class TestUpstreamGuard(unittest.TestCase):
-    def test_mark_and_remaining(self):
-        from wechatbridge.runner_common import UpstreamGuard
-        from wechatbridge import config as cfg_mod
+class TestUpstreamRetryClassification(unittest.TestCase):
+    """A-only upstream throttle classification helpers."""
 
-        g = UpstreamGuard()
-        with mock.patch.object(cfg_mod.config, "upstream_cooldown", 20), mock.patch.object(
-            cfg_mod.config, "upstream_user_gap", 10
-        ):
-            g.mark_throttle("u1")
-            self.assertGreater(g.global_remaining(), 15)
-            self.assertLessEqual(g.global_remaining(), 20)
-            self.assertGreater(g.user_gap_remaining("u1"), 5)
-            self.assertLessEqual(g.user_gap_remaining("u1"), 10)
-            self.assertEqual(g.user_gap_remaining("other"), 0.0)
+    def _throttle(self, title: str = "助手通道繁忙") -> str:
+        from wechatbridge.runner_common import format_notice
 
-            g.clear_user_gap("u1")
-            self.assertEqual(g.user_gap_remaining("u1"), 0.0)
-            # global cooldown kept after clear_user_gap
-            self.assertGreater(g.global_remaining(), 0)
+        return format_notice(title, "上游助手通道暂时限流或繁忙，请稍等片刻再试。")
 
-    def test_mark_extends_not_shortens(self):
-        from wechatbridge.runner_common import UpstreamGuard
-        from wechatbridge import config as cfg_mod
+    def test_classify_throttle(self):
+        from wechatbridge.runner_common import classify_upstream_failure
 
-        g = UpstreamGuard()
-        with mock.patch.object(cfg_mod.config, "upstream_cooldown", 30), mock.patch.object(
-            cfg_mod.config, "upstream_user_gap", 5
-        ):
-            g.mark_throttle("u1")
-            first_global = g.global_cooldown_until
-            with mock.patch.object(cfg_mod.config, "upstream_cooldown", 5):
-                g.mark_throttle("u1")
-            # shorter second mark must not pull global_cooldown backward
-            self.assertEqual(g.global_cooldown_until, first_global)
+        self.assertEqual(classify_upstream_failure(self._throttle()), "throttle")
+
+    def test_classify_quota(self):
+        from wechatbridge.runner_common import classify_upstream_failure
+
+        self.assertEqual(
+            classify_upstream_failure(self._throttle("额度相关")), "quota"
+        )
+
+    def test_classify_plain_reply_is_none(self):
+        from wechatbridge.runner_common import classify_upstream_failure
+
+        self.assertIsNone(classify_upstream_failure("普通回复"))
+        self.assertIsNone(classify_upstream_failure(""))
 
 
 class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
-    """Behaviour of main._run_llm_with_guard (A/B/C) with mocked _run_llm."""
+    """Behaviour of main._run_llm_with_guard (strategy A only) with mocked _run_llm."""
 
     async def asyncSetUp(self):
-        from wechatbridge.runner_common import UpstreamGuard
         from wechatbridge import main as main_mod
 
         self.main = main_mod
-        # Fresh guard so tests don't leak state
-        self.guard = UpstreamGuard()
-        self._guard_patch = mock.patch.object(main_mod, "upstream_guard", self.guard)
-        self._guard_patch.start()
         self.client = MagicMock()
         self.client.state = MagicMock()
         self.client.state.baseurl = "https://example.test"
         self.client.state.bot_token = "tok"
-        self.client.send_message = AsyncMock(return_value=True)
         self.sent_texts: list[str] = []
 
         async def _capture_send(**kwargs):
             self.sent_texts.append(kwargs.get("text") or "")
             return True
 
-        self.client.send_message.side_effect = _capture_send
-
-    async def asyncTearDown(self):
-        self._guard_patch.stop()
+        self.client.send_message = AsyncMock(side_effect=_capture_send)
 
     def _throttle(self, title: str = "助手通道繁忙") -> tuple[str, list]:
         from wechatbridge.runner_common import format_notice
@@ -1904,13 +1782,35 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(reply, "recovered")
         self.assertEqual(run.await_count, 2)
+        # A retry notice sent exactly once for this turn
         self.assertEqual(len(self.sent_texts), 1)
         self.assertIn("上游繁忙，正在重试", self.sent_texts[0])
         self.assertIn("🔔", self.sent_texts[0])
         self.assertIn("第 1/2 次", self.sent_texts[0])
         sleep.assert_awaited()
-        # user gap cleared on success
-        self.assertEqual(self.guard.user_gap_remaining("user-a"), 0.0)
+
+    async def test_A_notice_sent_at_most_once_per_turn(self):
+        """Repeat retries inside one turn must stay silent (no spam)."""
+        from wechatbridge import config as cfg_mod
+
+        throttle = self._throttle()
+        ok = self._ok("recovered")
+        run = AsyncMock(side_effect=[throttle, throttle, throttle, ok])
+        with mock.patch.object(self.main, "_run_llm", new=run), mock.patch.object(
+            self.main.asyncio, "sleep", new=AsyncMock()
+        ), mock.patch.object(
+            cfg_mod.config, "upstream_retry_max", 3
+        ), mock.patch.object(
+            cfg_mod.config, "upstream_backoff", [0, 0, 0]
+        ), mock.patch.object(
+            self.main, "_get_backend", return_value="agy"
+        ):
+            reply, _ = await self.main._run_llm_with_guard(
+                self.client, "user-a", "ctx", "hi"
+            )
+        self.assertEqual(reply, "recovered")
+        self.assertEqual(run.await_count, 4)
+        self.assertEqual(len(self.sent_texts), 1)
 
     async def test_A_exhaust_retries_returns_throttle(self):
         from wechatbridge import config as cfg_mod
@@ -1924,10 +1824,6 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
         ), mock.patch.object(
             cfg_mod.config, "upstream_backoff", [0, 0, 0]
         ), mock.patch.object(
-            cfg_mod.config, "upstream_cooldown", 20
-        ), mock.patch.object(
-            cfg_mod.config, "upstream_user_gap", 10
-        ), mock.patch.object(
             self.main, "_get_backend", return_value="codex"
         ):
             reply, _ = await self.main._run_llm_with_guard(
@@ -1936,58 +1832,11 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("请求较多", reply)
         self.assertIn("🔔", reply)
         self.assertEqual(run.await_count, 3)  # 1 + 2 retries
-        # A notices for each retry (not for the final failure)
-        self.assertEqual(len(self.sent_texts), 2)
+        # A 重试提示每回合最多一次（多次重试保持静默，避免刷屏）
+        self.assertEqual(len(self.sent_texts), 1)
         for t in self.sent_texts:
             self.assertIn("上游繁忙，正在重试", t)
             self.assertIn("🔔", t)
-        self.assertGreater(self.guard.global_remaining(), 0)
-        self.assertGreater(self.guard.user_gap_remaining("user-b"), 0)
-
-    async def test_B_global_cooldown_notifies(self):
-        from wechatbridge import config as cfg_mod
-
-        self.guard.global_cooldown_until = time.time() + 7.0
-        with mock.patch.object(
-            self.main, "_run_llm", new=AsyncMock(return_value=self._ok("after-cool"))
-        ), mock.patch.object(
-            self.main.asyncio, "sleep", new=AsyncMock()
-        ) as sleep, mock.patch.object(
-            cfg_mod.config, "upstream_retry_max", 0
-        ):
-            reply, _ = await self.main._run_llm_with_guard(
-                self.client, "user-c", "ctx", "hi"
-            )
-        self.assertEqual(reply, "after-cool")
-        self.assertEqual(len(self.sent_texts), 1)
-        self.assertIn("上游冷却中", self.sent_texts[0])
-        self.assertIn("🔔", self.sent_texts[0])
-        self.assertIn("秒后自动继续", self.sent_texts[0])
-        # slept for the remaining cooldown
-        self.assertTrue(sleep.await_count >= 1)
-        cool_arg = sleep.await_args_list[0].args[0]
-        self.assertGreater(cool_arg, 5)
-
-    async def test_C_user_gap_silent(self):
-        from wechatbridge import config as cfg_mod
-
-        self.guard.user_gap_until["user-d"] = time.time() + 4.0
-        with mock.patch.object(
-            self.main, "_run_llm", new=AsyncMock(return_value=self._ok("after-gap"))
-        ), mock.patch.object(
-            self.main.asyncio, "sleep", new=AsyncMock()
-        ) as sleep, mock.patch.object(
-            cfg_mod.config, "upstream_retry_max", 0
-        ):
-            reply, _ = await self.main._run_llm_with_guard(
-                self.client, "user-d", "ctx", "hi"
-            )
-        self.assertEqual(reply, "after-gap")
-        # C: no WeChat notice while waiting the gap
-        self.assertEqual(self.sent_texts, [])
-        self.assertTrue(sleep.await_count >= 1)
-        gap_arg = sleep.await_args_list[0].args[0]
-        self.assertGreater(gap_arg, 2)
 
     async def test_non_throttle_error_no_retry(self):
         from wechatbridge.runner_common import format_error
@@ -2012,15 +1861,11 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
         quota = self._throttle("额度相关")
         run = AsyncMock(return_value=quota)
         with mock.patch.object(self.main, "_run_llm", new=run), mock.patch.object(
-            self.main, "_guard_sleep", new=AsyncMock()
+            self.main.asyncio, "sleep", new=AsyncMock()
         ), mock.patch.object(
             cfg_mod.config, "upstream_retry_max", 2
         ), mock.patch.object(
             cfg_mod.config, "upstream_quota_retry_max", 0
-        ), mock.patch.object(
-            cfg_mod.config, "upstream_cooldown", 20
-        ), mock.patch.object(
-            cfg_mod.config, "upstream_user_gap", 10
         ), mock.patch.object(
             self.main, "_get_backend", return_value="agy"
         ):
@@ -2032,42 +1877,6 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
         # Only the first attempt — no extra retries
         self.assertEqual(run.await_count, 1)
         self.assertEqual(self.sent_texts, [])  # no A retry notices
-        # Still marks cooldown / gap so we do not hammer immediately
-        self.assertGreater(self.guard.global_remaining(), 0)
-        self.assertGreater(self.guard.user_gap_remaining("user-quota"), 0)
-
-    async def test_guard_sleep_releases_global_slot(self):
-        """#4: A/C/B sleeps must not hold the global concurrency semaphore."""
-        sem = asyncio.Semaphore(1)
-        await sem.acquire()  # we own the only slot, matching _safe_process_message
-        slot = self.main._GlobalSlot(sem)
-        token = self.main._global_slot_ctx.set(slot)
-        try:
-            self.assertTrue(slot.held)
-            # While sleeping with slot released, another waiter can acquire
-            acquired = asyncio.Event()
-
-            async def other():
-                await sem.acquire()
-                acquired.set()
-                sem.release()
-
-            t = asyncio.create_task(other())
-            # Give other a chance — should NOT acquire while we still hold
-            await asyncio.sleep(0)
-            self.assertFalse(acquired.is_set())
-
-            sleep_task = asyncio.create_task(self.main._guard_sleep(0.05))
-            # other should get the slot during our released sleep
-            await asyncio.wait_for(acquired.wait(), timeout=1.0)
-            await sleep_task
-            await t
-            self.assertTrue(slot.held)
-        finally:
-            self.main._global_slot_ctx.reset(token)
-            if slot.held:
-                sem.release()
-                slot.held = False
 
     async def test_A_send_message_failure_still_retries(self):
         """Optional polish: A retry notice send_message raise must not abort retries."""
@@ -2078,7 +1887,7 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
         run = AsyncMock(side_effect=[throttle, ok])
         self.client.send_message = AsyncMock(side_effect=RuntimeError("net down"))
         with mock.patch.object(self.main, "_run_llm", new=run), mock.patch.object(
-            self.main, "_guard_sleep", new=AsyncMock()
+            self.main.asyncio, "sleep", new=AsyncMock()
         ), mock.patch.object(
             cfg_mod.config, "upstream_retry_max", 2
         ), mock.patch.object(
@@ -2092,83 +1901,6 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply, "recovered-after-send-fail")
         self.assertEqual(run.await_count, 2)
         self.client.send_message.assert_awaited()
-
-    async def test_B_send_message_failure_still_sleeps_and_runs(self):
-        """Optional polish: B cooldown notice send_message raise must not abort."""
-        from wechatbridge import config as cfg_mod
-
-        self.guard.global_cooldown_until = time.time() + 7.0
-        self.client.send_message = AsyncMock(side_effect=RuntimeError("net down"))
-        with mock.patch.object(
-            self.main, "_run_llm", new=AsyncMock(return_value=self._ok("after-cool"))
-        ) as run, mock.patch.object(
-            self.main, "_guard_sleep", new=AsyncMock()
-        ) as sleep, mock.patch.object(
-            cfg_mod.config, "upstream_retry_max", 0
-        ):
-            reply, _ = await self.main._run_llm_with_guard(
-                self.client, "user-b-send-fail", "ctx", "hi"
-            )
-        self.assertEqual(reply, "after-cool")
-        self.assertEqual(run.await_count, 1)
-        sleep.assert_awaited()
-        self.client.send_message.assert_awaited()
-
-    async def test_slot_reacquire_timeout_returns_busy(self):
-        """Optional polish: after A backoff, re-acquire timeout → 现在有点忙, no leak."""
-        from wechatbridge import config as cfg_mod
-
-        # Simulate _safe_process_message: this task holds the only global slot.
-        # During A backoff sleep_released releases it; a peer steals it and never
-        # gives it back → re-acquire times out → busy reply, held stays False.
-        sem = asyncio.Semaphore(1)
-        await sem.acquire()
-        our_slot = self.main._GlobalSlot(sem)
-        token = self.main._global_slot_ctx.set(our_slot)
-        throttle = self._throttle()
-        run = AsyncMock(return_value=throttle)
-        peer_held = {"ok": False}
-
-        async def steal_during_sleep(_seconds):
-            if not peer_held["ok"] and not our_slot.held:
-                await asyncio.wait_for(sem.acquire(), timeout=0.2)
-                peer_held["ok"] = True  # keep holding — force re-acquire timeout
-            return None
-
-        try:
-            with mock.patch.object(self.main, "_run_llm", new=run), mock.patch.object(
-                self.main.asyncio, "sleep", new=AsyncMock(side_effect=steal_during_sleep)
-            ), mock.patch.object(
-                cfg_mod.config, "upstream_retry_max", 2
-            ), mock.patch.object(
-                cfg_mod.config, "upstream_backoff", [0.01]
-            ), mock.patch.object(
-                cfg_mod.config, "slot_reacquire_timeout", 0.05
-            ), mock.patch.object(
-                cfg_mod.config, "slot_reacquire_attempts", 2
-            ), mock.patch.object(
-                self.main, "_get_backend", return_value="agy"
-            ):
-                reply, arts = await self.main._run_llm_with_guard(
-                    self.client, "user-reaq", "ctx", "hi"
-                )
-            self.assertIn("现在有点忙", reply)
-            self.assertEqual(arts, [])
-            # Slot must not claim held if re-acquire failed (no double-release later)
-            self.assertFalse(our_slot.held)
-            self.assertTrue(peer_held["ok"])
-            # peer still owns the only permit
-            self.assertEqual(sem._value, 0)
-        finally:
-            self.main._global_slot_ctx.reset(token)
-            if our_slot.held:
-                sem.release()
-                our_slot.held = False
-            if peer_held.get("ok") and sem._value == 0:
-                try:
-                    sem.release()
-                except ValueError:
-                    pass
 
 
 class _FakeGrokProc:
@@ -2214,13 +1946,12 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
             p.stop()
         shutil.rmtree(self.td, ignore_errors=True)
 
-    def _session_dir(self, user_id: str) -> str:
-        from wechatbridge.runner_common import sanitize_user_id
+    def _session_dir(self) -> str:
+        """The single session workspace under this test's temp base dir."""
+        return get_session_dir()
 
-        return os.path.join(self.td, sanitize_user_id(user_id))
-
-    def _init_flag(self, user_id: str) -> str:
-        return os.path.join(self._session_dir(user_id), ".initialized.grok")
+    def _init_flag(self) -> str:
+        return os.path.join(self._session_dir(), ".initialized.grok")
 
     async def test_structured_rate_limit_nonzero_keeps_bell(self):
         """Non-zero exit + structured rate-limit JSON → 🔔 throttle, not ❌ 执行失败."""
@@ -2241,7 +1972,7 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
             return _FakeGrokProc(err_json, "rate limit exceeded", rc=1)
 
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            display, arts = await grok_mod.run_grok("hi", "u-rl-nz")
+            display, arts = await grok_mod.run_grok("hi")
 
         self.assertEqual(arts, [])
         self.assertTrue(display.startswith("🔔"), msg=display[:120])
@@ -2251,7 +1982,7 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
         # Must not be washed into generic execution failure
         self.assertNotIn("执行失败", display)
         self.assertNotIn("执行出错", display)
-        self.assertFalse(os.path.isfile(self._init_flag("u-rl-nz")))
+        self.assertFalse(os.path.isfile(self._init_flag()))
 
     async def test_zero_exit_structured_rate_limit_no_mark(self):
         """Zero exit + structured rate-limit bubble → failed, no mark_initialized."""
@@ -2272,7 +2003,7 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
             return _FakeGrokProc(err_json, "", rc=0)
 
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            display, arts = await grok_mod.run_grok("hi", "u-rl-z")
+            display, arts = await grok_mod.run_grok("hi")
 
         self.assertEqual(arts, [])
         self.assertTrue(display.startswith("🔔"), msg=display[:120])
@@ -2280,15 +2011,14 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_bridge_formatted_reply(display))
         self.assertTrue(is_upstream_throttle_reply(display))
         # Session flag must NOT be written on first-message throttle
-        self.assertFalse(os.path.isfile(self._init_flag("u-rl-z")))
+        self.assertFalse(os.path.isfile(self._init_flag()))
 
     async def test_guard_retries_bell_throttle_from_grok_shape(self):
-        """Guard recognises grok-shaped 🔔 rate-limit and retries."""
+        """Guard recognises grok-shaped 🔔 rate-limit and retries (strategy A)."""
         from wechatbridge import main as main_mod
         from wechatbridge import config as cfg_mod
-        from wechatbridge.runner_common import UpstreamGuard, format_cli_error
+        from wechatbridge.runner_common import format_notice
 
-        guard = UpstreamGuard()
         client = MagicMock()
         client.state = MagicMock()
         client.state.baseurl = "https://example.test"
@@ -2300,14 +2030,14 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
             return True
 
         client.send_message = AsyncMock(side_effect=_cap)
-        throttle = format_cli_error("rate limit exceeded", backend="grok"), []
+        throttle = format_notice("请求较多", "rate limit exceeded, please slow down"), []
         ok = ("recovered", [])
         run = AsyncMock(side_effect=[throttle, ok])
 
-        with mock.patch.object(main_mod, "upstream_guard", guard), mock.patch.object(
+        with mock.patch.object(
             main_mod, "_run_llm", new=run
         ), mock.patch.object(
-            main_mod, "_guard_sleep", new=AsyncMock()
+            main_mod.asyncio, "sleep", new=AsyncMock()
         ), mock.patch.object(
             cfg_mod.config, "upstream_retry_max", 2
         ), mock.patch.object(
@@ -2334,7 +2064,7 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(
             agy_mod, "_run_agy_subcommand", new=AsyncMock(return_value=thr)
         ):
-            out = await agy_mod._cmd_model("gemini-2.5", "u-model-agy")
+            out = await agy_mod._cmd_model("gemini-2.5")
         self.assertIn("无法获取模型列表", out)
         self.assertNotIn("模型已切换", out)
 
@@ -2346,7 +2076,7 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(
             grok_mod, "_run_grok_subcommand", new=AsyncMock(return_value=thr)
         ):
-            out = await grok_mod._cmd_model("grok-4.5", "u-model-grok")
+            out = await grok_mod._cmd_model("grok-4.5")
         self.assertIn("无法获取模型列表", out)
         self.assertNotIn("模型已切换", out)
 
@@ -2358,7 +2088,7 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(
             codex_mod, "_run_codex_subcommand", new=AsyncMock(return_value=thr)
         ):
-            out = await codex_mod._cmd_model("gpt-5.1-codex", "u-model-codex")
+            out = await codex_mod._cmd_model("gpt-5.1-codex")
         self.assertIn("无法获取模型列表", out)
         self.assertNotIn("模型已切换", out)
 
@@ -2395,35 +2125,20 @@ class TestEnvIntList(unittest.TestCase):
 
 
 class TestPreflightBeforeSlot(unittest.IsolatedAsyncioTestCase):
-    """#4: preflight C/B runs without holding global slot."""
+    """上游 B/C 策略已随单用户化删除：A 重试前不再有冷却/间隔前检。
 
-    async def test_preflight_gap_and_cooldown(self):
-        from wechatbridge import main as main_mod
-        from wechatbridge.runner_common import UpstreamGuard
+    保留此类只为把删除范围写成契约：_await_upstream_preflight 与
+    UpstreamGuard 的 user_gap / global_cooldown 字段均不应再出现。
+    """
 
-        guard = UpstreamGuard()
-        guard.user_gap_until["u-pre"] = time.time() + 3.0
-        guard.global_cooldown_until = time.time() + 5.0
-        client = MagicMock()
-        client.state = MagicMock()
-        client.state.baseurl = "https://example.test"
-        client.state.bot_token = "tok"
-        sent: list[str] = []
+    async def test_no_preflight_cooldown_machinery(self):
+        import wechatbridge.main as main_mod
+        import wechatbridge.runner_common as rc
 
-        async def _cap(**kwargs):
-            sent.append(kwargs.get("text") or "")
-            return True
-
-        client.send_message = AsyncMock(side_effect=_cap)
-
-        with mock.patch.object(main_mod, "upstream_guard", guard), mock.patch.object(
-            main_mod.asyncio, "sleep", new=AsyncMock()
-        ) as sleep:
-            await main_mod._await_upstream_preflight(client, "u-pre", "ctx")
-        # gap + cool sleeps
-        self.assertGreaterEqual(sleep.await_count, 2)
-        self.assertTrue(any("上游冷却中" in t for t in sent))
-        self.assertTrue(any("🔔" in t for t in sent))
+        self.assertFalse(hasattr(main_mod, "_await_upstream_preflight"))
+        self.assertFalse(hasattr(main_mod, "UpstreamGuard"))
+        self.assertFalse(hasattr(rc, "UpstreamGuard"))
+        self.assertFalse(hasattr(rc, "format_upstream_cooldown_notice"))
 
 
 class TestClassifyCliError(unittest.TestCase):
@@ -3258,7 +2973,7 @@ class TestAgyStreamRetry(unittest.IsolatedAsyncioTestCase):
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
              mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()), \
              mock.patch.object(agy_mod.asyncio, "sleep", new=AsyncMock()) as mock_sleep:
-            display, arts = await agy_mod.run_agy("hi", "u-stream-ok")
+            display, arts = await agy_mod.run_agy("hi")
 
         self.assertEqual(calls, 2)
         self.assertEqual(display, "hello from retry")
@@ -3282,7 +2997,7 @@ class TestAgyStreamRetry(unittest.IsolatedAsyncioTestCase):
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
              mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()), \
              mock.patch.object(agy_mod.asyncio, "sleep", new=AsyncMock()) as mock_sleep:
-            display, arts = await agy_mod.run_agy("hi", "u-stream-fail")
+            display, arts = await agy_mod.run_agy("hi")
 
         self.assertEqual(calls, 2)
         self.assertEqual(arts, [])
@@ -3315,7 +3030,7 @@ class TestAgyStreamRetry(unittest.IsolatedAsyncioTestCase):
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
              mock.patch.object(agy_mod, "terminate_process", new=mock_term), \
              mock.patch.object(agy_mod.asyncio, "sleep", new=AsyncMock()):
-            display, arts = await agy_mod.run_agy("hi", "u-stream-timeout")
+            display, arts = await agy_mod.run_agy("hi")
 
         self.assertEqual(calls, 2)
         self.assertEqual(arts, [])
@@ -3336,7 +3051,7 @@ class TestAgyStreamRetry(unittest.IsolatedAsyncioTestCase):
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
              mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()), \
              mock.patch.object(agy_mod.asyncio, "sleep", new=AsyncMock()) as mock_sleep:
-            display, arts = await agy_mod.run_agy("hi", "u-cascade-fail")
+            display, arts = await agy_mod.run_agy("hi")
 
         self.assertEqual(calls, 2)
         self.assertEqual(arts, [])
@@ -3353,29 +3068,31 @@ class TestCanonicalAgyModel(unittest.TestCase):
         cases = [
             # shipped suffixed id wins over any effort (verbatim — the user
             # typed a concrete, existing id)
-            ("gemini-3.8-flash-high", None, "gemini-3.8-flash-high"),
-            ("gemini-3.8-flash-low", "high", "gemini-3.8-flash-low"),
+            ("gemini-4-neon-high", None, "gemini-4-neon-high"),
+            ("gemini-4-neon-low", "high", "gemini-4-neon-low"),
+            ("gemini-4-hydrogen-xhigh", "low", "gemini-4-hydrogen-xhigh"),
             # known family + level it does not ship -> clamp to the
             # family's highest shipped level (never pass the id through)
-            ("gemini-3.8-flash-xhigh", "low", "gemini-3.8-flash-high"),
-            ("gemini-3.8-flash-xhigh", None, "gemini-3.8-flash-high"),
-            ("gpt-oss-120b-high", None, "gpt-oss-120b-medium"),
+            ("gemini-4-carbon-xhigh", "low", "gemini-4-carbon-high"),
+            ("gemini-4-carbon-xhigh", None, "gemini-4-carbon-high"),
+            ("gemini-4-neon-max", None, "gemini-4-neon-xhigh"),
             # bare known family + valid effort -> shipped suffixed id
-            ("gemini-3.8-flash", "low", "gemini-3.8-flash-low"),
-            ("gemini-4-argon", "  HIGH ", "gemini-4-argon-high"),
+            ("gemini-4-neon", "low", "gemini-4-neon-low"),
+            ("gemini-4-carbon", "  HIGH ", "gemini-4-carbon-high"),
+            ("gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"),
             # bare known family + no effort -> bare alias, agy resolves the
             # default level itself (no fabricated id)
-            ("gemini-3.8-flash", None, "gemini-3.8-flash"),
-            ("gemini-4-argon", None, "gemini-4-argon"),
+            ("gemini-4-neon", None, "gemini-4-neon"),
+            ("gemini-4-carbon", None, "gemini-4-carbon"),
             ("claude-sonnet-5-5", None, "claude-sonnet-5-5"),
             # bare known family + unshipped level -> clamp to highest
             # shipped level (never emit a nonexistent id)
-            ("gemini-4-argon", "xhigh", "gemini-4-argon-high"),
+            ("gemini-4-carbon", "xhigh", "gemini-4-carbon-high"),
             ("claude-opus-5-5", "max", "claude-opus-5-5-high"),
-            ("gpt-oss-120b", "high", "gpt-oss-120b-medium"),
+            ("gemini-4-hydrogen", "max", "gemini-4-hydrogen-xhigh"),
             # known family + unrecognized trailing word (typo'd level) ->
             # bare family alias, never the made-up id
-            ("gemini-4-argon-ultra", None, "gemini-4-argon"),
+            ("gemini-4-carbon-ultra", None, "gemini-4-carbon"),
             # unknown family + level suffix -> strip the suffix, pass the
             # base through the unknown-model path (never forward an
             # unverifiable suffixed id)
@@ -3409,8 +3126,8 @@ class TestCanonicalAgyModel(unittest.TestCase):
 
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(
-                canonical_agy_model("gemini-4-argon", "xhigh"),
-                "gemini-4-argon-high",
+                canonical_agy_model("gemini-4-carbon", "xhigh"),
+                "gemini-4-carbon-high",
             )
         self.assertTrue(any("xhigh" in m for m in cm.output))
 
@@ -3422,11 +3139,11 @@ class TestCanonicalAgyModel(unittest.TestCase):
         # known family + unshipped level suffix -> clamped id + warning
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(
-                canonical_agy_model("gemini-3.8-flash-xhigh", None),
-                "gemini-3.8-flash-high",
+                canonical_agy_model("gemini-4-carbon-xhigh", None),
+                "gemini-4-carbon-high",
             )
         self.assertTrue(
-            any("xhigh" in m and "gemini-3.8-flash-high" in m for m in cm.output)
+            any("xhigh" in m and "gemini-4-carbon-high" in m for m in cm.output)
         )
 
         # unknown family + level suffix -> stripped, base passed through,
@@ -3454,11 +3171,11 @@ class TestCanonicalAgyModel(unittest.TestCase):
         # known family + unrecognized trailing word -> bare family alias
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(
-                canonical_agy_model("gemini-4-argon-ultra", None),
-                "gemini-4-argon",
+                canonical_agy_model("gemini-4-carbon-ultra", None),
+                "gemini-4-carbon",
             )
         self.assertTrue(
-            any("ultra" in m and "gemini-4-argon" in m for m in cm.output)
+            any("ultra" in m and "gemini-4-carbon" in m for m in cm.output)
         )
 
     def test_model_suffix_overrides_stored_effort_warns(self):
@@ -3469,8 +3186,8 @@ class TestCanonicalAgyModel(unittest.TestCase):
 
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(
-                canonical_agy_model("gemini-3.8-flash-high", "low"),
-                "gemini-3.8-flash-high",
+                canonical_agy_model("gemini-4-carbon-high", "low"),
+                "gemini-4-carbon-high",
             )
         self.assertTrue(
             any(
@@ -3484,11 +3201,11 @@ class TestCanonicalAgyModel(unittest.TestCase):
         # effort consistent with the suffix -> no warning noise
         with self.assertNoLogs("wechatbridge.runner", level="WARNING"):
             self.assertEqual(
-                canonical_agy_model("gemini-3.8-flash-high", "high"),
-                "gemini-3.8-flash-high",
+                canonical_agy_model("gemini-4-carbon-high", "high"),
+                "gemini-4-carbon-high",
             )
 
-    # Expected `agy models` snapshot (ground truth 2026-11-11). Used when no
+    # Expected `agy models` snapshot (ground truth 2026-12-03). Used when no
     # live `agy` binary is runnable (CI installs Python deps only). Keep it
     # in sync with `agy models` whenever the agy side changes.
     _EXPECTED_AGY_MODEL_IDS = frozenset({
@@ -3498,16 +3215,17 @@ class TestCanonicalAgyModel(unittest.TestCase):
         "claude-sonnet-5-5-high",
         "claude-sonnet-5-5-low",
         "claude-sonnet-5-5-medium",
-        "gemini-3.8-flash-high",
-        "gemini-3.8-flash-low",
-        "gemini-3.8-flash-medium",
-        "gemini-4-argon-high",
-        "gemini-4-argon-low",
-        "gemini-4-argon-medium",
         "gemini-4-carbon-high",
         "gemini-4-carbon-low",
         "gemini-4-carbon-medium",
-        "gpt-oss-120b-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-neon-high",
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-xhigh",
     })
 
     def test_suffix_families_do_not_drift_from_agy_models(self):
@@ -3576,7 +3294,7 @@ class TestAgyModelFlag(unittest.IsolatedAsyncioTestCase):
         self.td = tempfile.mkdtemp(prefix="wb-agy-model-")
         self._patchers = [
             mock.patch.object(config, "session_base_dir", self.td),
-            # Isolate host credential paths: ensure_user_gemini reads
+            # Isolate host credential paths: ensure_gemini_dir reads
             # ~/.gemini/... via expanduser/HOST_HOME and run_agy scans
             # config.agy_scratch_dir — redirect all into the tmp dir.
             mock.patch.dict(
@@ -3600,7 +3318,7 @@ class TestAgyModelFlag(unittest.IsolatedAsyncioTestCase):
         from wechatbridge import agy as agy_mod
         from wechatbridge.runner_common import save_prefs
 
-        save_prefs(user_id, prefs)
+        save_prefs(prefs)
         captured = []
 
         async def spawn(*args, **_k):
@@ -3608,25 +3326,25 @@ class TestAgyModelFlag(unittest.IsolatedAsyncioTestCase):
             return _FakeAgyProc("ok", "", rc=0)
 
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            await agy_mod.run_agy("hi", user_id)
+            await agy_mod.run_agy("hi")
         return captured[0]
 
     async def test_no_effort_flag_and_canonical_model(self):
         cases = [
             # bare known family + valid effort -> shipped suffixed id
-            ({"backend": "agy", "model": "gemini-3.8-flash", "effort": "low", "mode": ""},
-             "gemini-3.8-flash-low"),
-            ({"backend": "agy", "model": "gemini-4-argon", "effort": "high", "mode": ""},
-             "gemini-4-argon-high"),
+            ({"backend": "agy", "model": "gemini-4-neon", "effort": "low", "mode": ""},
+             "gemini-4-neon-low"),
+            ({"backend": "agy", "model": "gemini-4-carbon", "effort": "high", "mode": ""},
+             "gemini-4-carbon-high"),
             # bare known family, unshipped level -> clamps to shipped ceiling
-            ({"backend": "agy", "model": "gemini-4-argon", "effort": "xhigh", "mode": ""},
-             "gemini-4-argon-high"),
+            ({"backend": "agy", "model": "gemini-4-carbon", "effort": "xhigh", "mode": ""},
+             "gemini-4-carbon-high"),
             # bare known family, no effort -> bare alias (agy resolves it)
-            ({"backend": "agy", "model": "gemini-3.8-flash", "effort": "", "mode": ""},
-             "gemini-3.8-flash"),
+            ({"backend": "agy", "model": "gemini-4-neon", "effort": "", "mode": ""},
+             "gemini-4-neon"),
             # suffixed model + explicit effort -> model suffix wins
-            ({"backend": "agy", "model": "gemini-3.8-flash-low", "effort": "high", "mode": ""},
-             "gemini-3.8-flash-low"),
+            ({"backend": "agy", "model": "gemini-4-neon-low", "effort": "high", "mode": ""},
+             "gemini-4-neon-low"),
             # unknown model + effort -> verbatim, effort NOT folded, no flag
             ({"backend": "agy", "model": "some-future-model", "effort": "low", "mode": ""},
              "some-future-model"),
@@ -3683,7 +3401,7 @@ class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
 
         self._cfg.backend = "agy"
         uid = "u-agy-sec"
-        sdir = ensure_session_dir(uid)
+        sdir = ensure_session_dir()
 
         # Normal artifact directly in session_dir (should be allowed)
         good_file = os.path.join(sdir, "report.pdf")
@@ -3769,32 +3487,32 @@ class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.runner_common import load_prefs
 
         uid = "u-toggle"
-        r1 = await agy_mod.handle_slash_command("/planning", uid)
+        r1 = await agy_mod.handle_slash_command("/planning")
         self.assertIn("已开启规划模式", r1)
-        self.assertEqual(load_prefs(uid).get("mode"), "plan")
+        self.assertEqual(load_prefs().get("mode"), "plan")
 
         # Calling /planning again toggles it off
-        r2 = await agy_mod.handle_slash_command("/planning", uid)
+        r2 = await agy_mod.handle_slash_command("/planning")
         self.assertIn("已关闭规划模式", r2)
-        self.assertEqual(load_prefs(uid).get("mode"), "")
+        self.assertEqual(load_prefs().get("mode"), "")
 
         # Enable again and verify /clear resets sticky mode
-        await agy_mod.handle_slash_command("/planning", uid)
-        self.assertEqual(load_prefs(uid).get("mode"), "plan")
-        await agy_mod.handle_slash_command("/clear", uid)
-        self.assertEqual(load_prefs(uid).get("mode"), "")
+        await agy_mod.handle_slash_command("/planning")
+        self.assertEqual(load_prefs().get("mode"), "plan")
+        await agy_mod.handle_slash_command("/clear")
+        self.assertEqual(load_prefs().get("mode"), "")
 
         # /fast off
-        await agy_mod.handle_slash_command("/fast", uid)
-        self.assertEqual(load_prefs(uid).get("effort"), "low")
-        r_fast_off = await agy_mod.handle_slash_command("/fast off", uid)
+        await agy_mod.handle_slash_command("/fast")
+        self.assertEqual(load_prefs().get("effort"), "low")
+        r_fast_off = await agy_mod.handle_slash_command("/fast off")
         self.assertIn("已关闭快速模式", r_fast_off)
-        self.assertEqual(load_prefs(uid).get("effort"), "")
+        self.assertEqual(load_prefs().get("effort"), "")
 
     def test_sanitize_prompt_at_paths_allows_session_and_add_dirs_blocks_external(self):
         from wechatbridge.runner_common import _sanitize_prompt_at_paths, ensure_session_dir
 
-        sdir = ensure_session_dir("u-at")
+        sdir = ensure_session_dir()
         extra_dir = os.path.join(self.session_base, "allowed_extra")
         os.makedirs(extra_dir, exist_ok=True)
         prompt = (
@@ -3873,7 +3591,7 @@ class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
             return p
 
         with mock.patch("os.path.expanduser", side_effect=_fake_expanduser):
-            sdir = agy_mod.ensure_user_gemini("u-tok-refresh")
+            sdir = agy_mod.ensure_gemini_dir()
             dst_token = os.path.join(sdir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
             with open(dst_token) as f:
                 self.assertEqual(f.read(), "old-token-value-111111")
@@ -3884,7 +3602,7 @@ class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
                 f.write("refreshed-token-value-222222")
             os.utime(src_token, (2000.0, 2000.0))
 
-            agy_mod.ensure_user_gemini("u-tok-refresh")
+            agy_mod.ensure_gemini_dir()
             with open(dst_token) as f:
                 self.assertEqual(f.read(), "refreshed-token-value-222222")
 
@@ -4163,7 +3881,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(config, "agy_binary_path", "/nonexistent/agy"):
             await self._assert_fnf_maps_to_command_not_found(
-                lambda: agy_mod.run_agy("hi", "u-fnf-agy"), "/nonexistent/agy"
+                lambda: agy_mod.run_agy("hi"), "/nonexistent/agy"
             )
 
     async def test_run_grok_binary_missing(self):
@@ -4174,7 +3892,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
              mock.patch("wechatbridge.grok._sync_grok_auth", return_value=True), \
              mock.patch("wechatbridge.grok._grok_has_credentials", return_value=True):
             await self._assert_fnf_maps_to_command_not_found(
-                lambda: grok_mod.run_grok("hi", "u-fnf-grok"), "/nonexistent/grok"
+                lambda: grok_mod.run_grok("hi"), "/nonexistent/grok"
             )
 
     async def test_run_codex_binary_missing(self):
@@ -4183,7 +3901,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(config, "codex_binary_path", "/nonexistent/codex"):
             await self._assert_fnf_maps_to_command_not_found(
-                lambda: codex_mod.run_codex("hi", "u-fnf-codex"), "/nonexistent/codex"
+                lambda: codex_mod.run_codex("hi"), "/nonexistent/codex"
             )
 
     async def test_run_dsh_binary_missing(self):
@@ -4201,7 +3919,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(config, "dsh_binary_path", "/nonexistent/dsh"), \
              mock.patch.object(config, "dsh_home", host_home), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            display, artifacts = await dsh_mod.run_dsh("hi", "u-fnf-dsh")
+            display, artifacts = await dsh_mod.run_dsh("hi")
         self.assertEqual(artifacts, [])
         self.assertIn("助手不可用", display)
         self.assertIn("/backend", display)
@@ -4215,7 +3933,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(config, "agy_binary_path", "/nonexistent/agy"), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            out = await agy_mod._run_agy_subcommand(["models"], "u-fnf-sub")
+            out = await agy_mod._run_agy_subcommand(["models"])
         self.assertIn("助手不可用", out)
 
     # ---- FileNotFoundError 指向 session_dir/其它路径 → 不得报「未安装」 -------
@@ -4230,7 +3948,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(config, "agy_binary_path", "/nonexistent/agy"), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            display, artifacts = await agy_mod.run_agy("hi", "u-fnf-cwd")
+            display, artifacts = await agy_mod.run_agy("hi")
         self.assertEqual(artifacts, [])
         self.assertIn("执行出错", display)
         self.assertNotIn("助手不可用", display)
@@ -4247,7 +3965,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
              mock.patch("wechatbridge.grok._sync_grok_auth", return_value=True), \
              mock.patch("wechatbridge.grok._grok_has_credentials", return_value=True), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            display, artifacts = await grok_mod.run_grok("hi", "u-fnf-cwd-g")
+            display, artifacts = await grok_mod.run_grok("hi")
         self.assertEqual(artifacts, [])
         self.assertIn("执行出错", display)
         self.assertNotIn("助手不可用", display)
@@ -4296,8 +4014,8 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         from wechatbridge import agy as agy_mod
         from wechatbridge.runner_common import save_prefs
 
-        save_prefs("u-m-noparam", {"model": "gemini-x"})
-        out = await agy_mod._cmd_model("", "u-m-noparam")
+        save_prefs({"model": "gemini-x"})
+        out = await agy_mod._cmd_model("")
         self.assertIn("当前模型", out)
         self.assertIn("gemini-x", out)
         self.assertIn("/model <", out)
@@ -4306,8 +4024,8 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         from wechatbridge import grok as grok_mod
         from wechatbridge.runner_common import save_prefs
 
-        save_prefs("u-m-noparam-g", {"model": "grok-9"})
-        out = await grok_mod._cmd_model("", "u-m-noparam-g")
+        save_prefs({"model": "grok-9"})
+        out = await grok_mod._cmd_model("")
         self.assertIn("当前模型", out)
         self.assertIn("grok-9", out)
         self.assertIn("/model <", out)
@@ -4316,15 +4034,15 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         from wechatbridge import agy as agy_mod
         from wechatbridge.runner_common import save_prefs, load_prefs
 
-        out_empty = agy_mod._cmd_add_dir("", "u-add-1")
+        out_empty = agy_mod._cmd_add_dir("")
         self.assertIn("/add-dir <", out_empty)
-        save_prefs("u-add-1", {"add_dirs": ["/tmp/a", "/tmp/b"]})
-        out_list = agy_mod._cmd_add_dir("", "u-add-1")
+        save_prefs({"add_dirs": ["/tmp/a", "/tmp/b"]})
+        out_list = agy_mod._cmd_add_dir("")
         self.assertIn("/tmp/a", out_list)
         self.assertIn("/tmp/b", out_list)
-        out_clear = agy_mod._cmd_add_dir("clear", "u-add-1")
+        out_clear = agy_mod._cmd_add_dir("clear")
         self.assertIn("已清空", out_clear)
-        self.assertEqual(load_prefs("u-add-1").get("add_dirs"), [])
+        self.assertEqual(load_prefs().get("add_dirs"), [])
 
     # ---- codex rc=0 结构化错误日志 --------------------------------------------
 
@@ -4342,7 +4060,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(config, "codex_binary_path", "codex"), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
              self.assertLogs("codex_runner", level="WARNING") as cm:
-            display, _ = await codex_mod.run_codex("hi", "u-rc0-err")
+            display, _ = await codex_mod.run_codex("hi")
         self.assertTrue(display.startswith("🔔"), msg=display[:80])
         self.assertTrue(
             any("structured error (rc=0)" in m for m in cm.output),
@@ -4437,7 +4155,6 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(main_mod, "ILinkClient", return_value=client), \
              mock.patch.object(main_mod, "ensure_runtime_dirs"), \
              mock.patch.object(main_mod, "clean_scratch"), \
-             mock.patch.object(main_mod, "_prune_user_locks"), \
              mock.patch.object(main_mod, "_log_access_control_state"), \
              mock.patch.object(main_mod, "_spawn_bg", side_effect=_swallow_bg), \
              mock.patch.object(config, "update_check_enabled", False), \
@@ -4774,9 +4491,9 @@ class TestAgyDisplayStripsFilePaths(unittest.IsolatedAsyncioTestCase):
         ]
         for p in self._patchers:
             p.start()
-        # 真实 per-user session_dir（ensure_user_gemini 会按需创建）
-        self.session = get_session_dir("u-agydisp")
-        os.makedirs(self.session)
+        # 单一工作区解析本身已创建目录，测试只需存在即可
+        self.session = get_session_dir()
+        os.makedirs(self.session, exist_ok=True)
 
     def tearDown(self):
         for p in self._patchers:
@@ -4799,7 +4516,7 @@ class TestAgyDisplayStripsFilePaths(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(config, "agy_binary_path", "agy"), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
              mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()):
-            return await agy_mod.run_agy("hi", "u-agydisp")
+            return await agy_mod.run_agy("hi")
 
     async def test_bare_file_uri_stripped_from_display(self):
         f = self._mkfile(self.session, "x.pdf")
@@ -5236,7 +4953,7 @@ class TestPigCredentialScanRegression(unittest.TestCase):
                  mock.patch.object(config, "add_dir_roots", [os.path.join(td, ".wt")]), \
                  mock.patch.object(config, "session_base_dir", sess):
                 # /add-dir authorization succeeds under .wt
-                ok, _ = validate_add_dir(wt_root, "u1")
+                ok, _ = validate_add_dir(wt_root)
                 self.assertTrue(ok)
                 # file inside it is not sensitive
                 self.assertFalse(is_sensitive_artifact_path(pdf, sess))
@@ -5512,6 +5229,362 @@ class TestPigTempRootSymlinkRefused(unittest.TestCase):
                 os.path.islink(os.path.join(pig3, "agent")),
                 "the intermediate symlink itself must be left in place",
             )
+
+
+class TestMainLoopSerialWiring(unittest.IsolatedAsyncioTestCase):
+    """生产 main_loop 必须通过 _enqueue_and_wait 串行派发入站用户消息。"""
+
+    def setUp(self):
+        from wechatbridge import main as main_mod
+        self.main = main_mod
+        self._orig_inbox = list(main_mod._inbox)
+        self._orig_arrived = main_mod._inbox_arrived
+        main_mod._inbox.clear()
+        main_mod._inbox_arrived = None
+        self.addCleanup(self._restore_inbox)
+
+    def _restore_inbox(self):
+        self.main._inbox.clear()
+        self.main._inbox.extend(self._orig_inbox)
+        self.main._inbox_arrived = self._orig_arrived
+
+    async def test_main_loop_dispatches_via_enqueue_and_wait(self):
+        in_flight = 0
+        max_concurrent = 0
+        processed = []
+
+        orig_sleep = asyncio.sleep
+
+        async def _fake_pm(client, msg):
+            nonlocal in_flight, max_concurrent
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            await orig_sleep(0.02)
+            processed.append(msg["context_token"])
+            in_flight -= 1
+
+        fake_client = MagicMock()
+        fake_client.state = MagicMock()
+        fake_client.state.load.return_value = True
+        fake_client.state.baseurl = "https://ilink.test"
+        fake_client.state.bot_token = "tok-1"
+        fake_client.close = AsyncMock()
+
+        poll_calls = 0
+
+        async def _fake_get_updates(buf, baseurl, bot_token):
+            nonlocal poll_calls
+            poll_calls += 1
+            if poll_calls == 1:
+                return ([
+                    {"message_type": 1, "from_user_id": "u1", "context_token": "c1", "message_id": "m1"},
+                    {"message_type": 1, "from_user_id": "u1", "context_token": "c2", "message_id": "m2"},
+                ], "buf-1")
+            fake_client.state.bot_token = ""
+            return ([], "buf-1")
+
+        fake_client.get_updates = _fake_get_updates
+
+        class _StopLoop(BaseException):
+            pass
+
+        async def _fake_sleep(secs):
+            if secs == 2:
+                raise _StopLoop()
+            return await orig_sleep(secs)
+
+        with mock.patch.object(self.main, "ILinkClient", return_value=fake_client), \
+             mock.patch.object(self.main, "_DRAIN_TIMEOUT_S", 0.1), \
+             mock.patch.object(self.main, "ensure_runtime_dirs"), \
+             mock.patch.object(self.main, "_log_access_control_state"), \
+             mock.patch.object(self.main, "clean_scratch"), \
+             mock.patch.object(self.main, "update_check_loop", new=MagicMock()), \
+             mock.patch.object(self.main, "periodic_clean_scratch", new=MagicMock()), \
+             mock.patch.object(self.main, "_spawn_bg"), \
+             mock.patch.object(self.main, "process_message", new=_fake_pm), \
+             mock.patch.object(self.main.asyncio, "sleep", new=_fake_sleep):
+            with self.assertRaises(_StopLoop):
+                await self.main.main_loop()
+
+        self.assertEqual(max_concurrent, 1, "main_loop 必须串行处理入站消息")
+        self.assertEqual(processed, ["c1", "c2"])
+        fake_client.close.assert_awaited_once()
+
+
+class TestOutboxAndTokenRefreshRegression(unittest.IsolatedAsyncioTestCase):
+    """待发队列冲刷、软链拒绝、FAILED 入队、mid-flight token 刷新与分片续传回归。"""
+
+    def setUp(self):
+        from wechatbridge import main as main_mod
+        self.main = main_mod
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self._outbox_path = os.path.join(self._td.name, "pending_replies.json")
+        self._orig_token = main_mod._latest_context_token
+        self._orig_user = main_mod._last_inbound_user
+        main_mod.reset_context_token()
+        self.addCleanup(self._restore_token)
+
+    def _restore_token(self):
+        self.main._latest_context_token = self._orig_token
+        self.main._last_inbound_user = self._orig_user
+
+    def _client(self):
+        from wechatbridge.ilink import SendResult
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "bot-tok"
+        client.send_message = AsyncMock(return_value=SendResult.OK)
+        client.send_media = AsyncMock(return_value=SendResult.OK)
+        return client
+
+    async def test_flush_pending_replies_text_and_media_with_context_token(self):
+        media_path = os.path.join(self._td.name, "doc.txt")
+        with open(media_path, "w", encoding="utf-8") as f:
+            f.write("hello")
+        client = self._client()
+        self.main.remember_context_token("ctx-init", "u1")
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            self.main._outbox_append({"kind": "text", "text": "queued reply"})
+            self.main._outbox_append({"kind": "media", "path": media_path})
+            await self.main.flush_pending_replies(client, context_token="ctx-fresh")
+            self.assertEqual(self.main._outbox_load(), [])
+
+        client.send_message.assert_awaited_once()
+        self.assertIn("queued reply", client.send_message.await_args.kwargs["text"])
+        self.assertEqual(client.send_message.await_args.kwargs["context_token"], "ctx-init")
+        client.send_media.assert_awaited_once()
+        self.assertEqual(client.send_media.await_args.kwargs["path"], media_path)
+
+    async def test_flush_pending_replies_skips_missing_media_without_blocking_text(self):
+        missing = os.path.join(self._td.name, "missing.png")
+        client = self._client()
+        self.main.remember_context_token("ctx-1", "u1")
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            self.main._outbox_append({"kind": "media", "path": missing})
+            self.main._outbox_append({"kind": "text", "text": "after missing media"})
+            await self.main.flush_pending_replies(client, context_token="ctx-1")
+            self.assertEqual(self.main._outbox_load(), [])
+
+        client.send_media.assert_not_awaited()
+        texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
+        self.assertTrue(any("已失效" in t for t in texts))
+        self.assertTrue(any("after missing media" in t for t in texts))
+
+    def test_outbox_load_refuses_symlink(self):
+        real_file = os.path.join(self._td.name, "real.json")
+        with open(real_file, "w", encoding="utf-8") as f:
+            f.write('[{"kind":"text","text":"secret"}]')
+        os.symlink(real_file, self._outbox_path)
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            self.assertEqual(self.main._outbox_load(), [])
+
+    def test_outbox_load_corrupt_non_utf8_returns_empty(self):
+        with open(self._outbox_path, "wb") as f:
+            f.write(b"\xff\xfe\x00")
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            self.assertEqual(self.main._outbox_load(), [])
+
+    async def test_send_to_user_and_media_queue_on_failed(self):
+        from wechatbridge.ilink import SendResult
+        client = self._client()
+        client.send_message = AsyncMock(return_value=SendResult.FAILED)
+        client.send_media = AsyncMock(return_value=SendResult.FAILED)
+        self.main.remember_context_token("ctx-1", "u1")
+
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            r1 = await self.main.send_to_user(client, "lost text", context_token="ctx-1", to_user="u1")
+            r2 = await self.main.send_media_to_user(client, "/tmp/a.pdf", context_token="ctx-1", to_user="u1")
+            items = self.main._outbox_load()
+
+        self.assertIs(r1, SendResult.FAILED)
+        self.assertIs(r2, SendResult.FAILED)
+        self.assertEqual(items, [
+            {"kind": "text", "text": "lost text"},
+            {"kind": "media", "path": "/tmp/a.pdf"},
+        ])
+
+    async def test_send_to_user_refreshes_token_updated_mid_flight(self):
+        from wechatbridge.ilink import SendResult
+        client = self._client()
+        self.main.remember_context_token("ctx-old", "u1")
+        seen_tokens = []
+
+        async def _send_msg(**kwargs):
+            seen_tokens.append(kwargs["context_token"])
+            if len(seen_tokens) == 1:
+                self.main.remember_context_token("ctx-new", "u1")
+                return SendResult.TOKEN_INVALID
+            return SendResult.OK
+
+        client.send_message = AsyncMock(side_effect=_send_msg)
+        with mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            res = await self.main.send_to_user(client, "hello", context_token="ctx-old", to_user="u1")
+            self.assertEqual(self.main._outbox_load(), [])
+
+        self.assertIs(res, SendResult.OK)
+        self.assertEqual(seen_tokens, ["ctx-old", "ctx-new"])
+
+    async def test_send_to_user_multichunk_partial_failure_retries_and_queues_remainder_only(self):
+        from wechatbridge.ilink import SendResult
+        client = self._client()
+        self.main.remember_context_token("ctx-1", "u1")
+        calls = []
+
+        async def _send_retry(**kwargs):
+            calls.append((kwargs["text"], kwargs["context_token"]))
+            if len(calls) == 1:
+                return SendResult.OK
+            if len(calls) == 2:
+                self.main.remember_context_token("ctx-2", "u1")
+                return SendResult.TOKEN_INVALID
+            return SendResult.OK
+
+        client.send_message = AsyncMock(side_effect=_send_retry)
+        with mock.patch.object(self.main.config, "message_chunk_chars", 5), \
+             mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            res = await self.main.send_to_user(client, "AAAAABBBBBCCCCC", context_token="ctx-1", to_user="u1")
+            self.assertEqual(self.main._outbox_load(), [])
+
+        self.assertIs(res, SendResult.OK)
+        self.assertEqual(calls, [
+            ("AAAAA", "ctx-1"),
+            ("BBBBB", "ctx-1"),
+            ("BBBBB", "ctx-2"),
+            ("CCCCC", "ctx-2"),
+        ])
+
+        # Case B: partial FAILED queues only unsent remainder ("BBBBBCCCCC")
+        self.main.remember_context_token("ctx-3", "u1")
+        client.send_message = AsyncMock(side_effect=[SendResult.OK, SendResult.FAILED])
+        with mock.patch.object(self.main.config, "message_chunk_chars", 5), \
+             mock.patch.object(self.main.config, "pending_reply_path", self._outbox_path):
+            res2 = await self.main.send_to_user(client, "AAAAABBBBBCCCCC", context_token="ctx-3", to_user="u1")
+            items = self.main._outbox_load()
+
+        self.assertIs(res2, SendResult.FAILED)
+        self.assertEqual(items, [{"kind": "text", "text": "BBBBBCCCCC"}])
+
+
+class TestWorkspaceDirResolutionRegression(unittest.IsolatedAsyncioTestCase):
+    """resolve_workspace_dir 四种解析情形、非法/软链拒绝及外层错误气泡回归。"""
+
+    def test_resolve_workspace_dir_four_cases(self):
+        from wechatbridge.runner_common import resolve_workspace_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. 空目录 -> 创建 main 并写入 .workspace
+            b1 = os.path.join(td, "b1")
+            p1 = resolve_workspace_dir(b1)
+            self.assertEqual(p1, os.path.join(b1, "main"))
+            self.assertTrue(os.path.isdir(p1))
+            with open(os.path.join(b1, ".workspace"), "r", encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "main")
+
+            # 2. 单历史目录 -> 沿用该目录并写入 .workspace
+            b2 = os.path.join(td, "b2")
+            legacy = os.path.join(b2, "u_legacy")
+            os.makedirs(legacy)
+            p2 = resolve_workspace_dir(b2)
+            self.assertEqual(p2, legacy)
+            with open(os.path.join(b2, ".workspace"), "r", encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "u_legacy")
+
+            # 3. 多历史目录 -> 取 mtime 最新者
+            b3 = os.path.join(td, "b3")
+            d_old = os.path.join(b3, "u_old")
+            d_new = os.path.join(b3, "u_new")
+            os.makedirs(d_old)
+            os.makedirs(d_new)
+            now = time.time()
+            os.utime(d_old, (now - 100, now - 100))
+            os.utime(d_new, (now, now))
+            p3 = resolve_workspace_dir(b3)
+            self.assertEqual(p3, d_new)
+
+            # 4. 已有 .workspace 指向有效目录 -> 直接使用
+            with open(os.path.join(b3, ".workspace"), "w", encoding="utf-8") as f:
+                f.write("u_old\n")
+            p4 = resolve_workspace_dir(b3)
+            self.assertEqual(p4, d_old)
+
+    def test_resolve_workspace_dir_rejects_escape_and_symlink_and_handles_chmod_oserror(self):
+        from wechatbridge.runner_common import resolve_workspace_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            for bad in ("../escape", "/tmp/abs", "a/b", ".."):
+                b = os.path.join(td, f"bad_{abs(hash(bad))}")
+                os.makedirs(b)
+                with open(os.path.join(b, ".workspace"), "w", encoding="utf-8") as f:
+                    f.write(bad + "\n")
+                with self.assertRaises(ValueError):
+                    resolve_workspace_dir(b)
+
+            b_sym = os.path.join(td, "sym")
+            os.makedirs(b_sym)
+            target = os.path.join(td, "real_marker")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("main\n")
+            os.symlink(target, os.path.join(b_sym, ".workspace"))
+            with self.assertRaises(ValueError):
+                resolve_workspace_dir(b_sym)
+
+            b_chmod = os.path.join(td, "chmod_err")
+            with mock.patch("os.chmod", side_effect=OSError("chmod denied")):
+                p = resolve_workspace_dir(b_chmod)
+            self.assertEqual(p, os.path.join(b_chmod, "main"))
+
+    async def test_process_message_impl_replies_error_bubble_on_workspace_value_error(self):
+        from wechatbridge import main as main_mod
+        from wechatbridge.ilink import SendResult
+
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "tok"
+        client.send_message = AsyncMock(return_value=SendResult.OK)
+
+        msg = {
+            "from_user_id": "u_ok",
+            "context_token": "ctx-ws",
+            "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+        }
+        with mock.patch.object(main_mod, "_sender_allowed", return_value=True), \
+             mock.patch.object(main_mod, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(main_mod, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(main_mod, "_maybe_handle_price", new=AsyncMock(return_value=False)), \
+             mock.patch.object(main_mod, "gate_and_run", new=AsyncMock(side_effect=ValueError("workspace marker is not a regular file"))), \
+             mock.patch.object(main_mod, "send_to_user", new=AsyncMock(return_value=SendResult.OK)) as mock_send:
+            await main_mod._process_message_impl(client, msg)
+
+        mock_send.assert_awaited_once()
+        self.assertIn("工作区异常", mock_send.await_args.args[1])
+        self.assertFalse(mock_send.await_args.kwargs["queue_on_failure"])
+
+
+class TestGetUpdatesCursorPreservation(unittest.IsolatedAsyncioTestCase):
+    """get_updates 返回 None 或空串游标时不得抹掉旧游标。"""
+
+    async def test_get_updates_none_or_empty_cursor_preserves_old_buf(self):
+        from wechatbridge.ilink import ILinkClient
+
+        client = ILinkClient()
+        try:
+            for bad_cursor in (None, ""):
+                resp = MagicMock()
+                resp.raise_for_status = MagicMock()
+                resp.json.return_value = {
+                    "ret": 0,
+                    "msgs": [{"message_type": 1}],
+                    "get_updates_buf": bad_cursor,
+                }
+                with mock.patch.object(client.http_client, "post", new=AsyncMock(return_value=resp)):
+                    msgs, new_buf = await client.get_updates("buf-prev", "https://ilink.test", "tok")
+                self.assertEqual(len(msgs), 1)
+                self.assertEqual(new_buf, "buf-prev")
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":

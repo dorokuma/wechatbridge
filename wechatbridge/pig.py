@@ -996,7 +996,7 @@ async def _spawn_pig(cmd: list, env: dict, session_dir: str):
     )
 
 
-async def run_pig(prompt: str, user_id: str, timeout: int = None) -> tuple:
+async def run_pig(prompt: str, timeout: int = None) -> tuple:
     """Execute pig CLI for a given user message.
 
     Returns (cleaned_display_text, list_of_(name, abs_path)_artifacts).
@@ -1005,40 +1005,37 @@ async def run_pig(prompt: str, user_id: str, timeout: int = None) -> tuple:
         timeout = int(getattr(config, "pig_timeout", 570) or 570)
 
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
-        logger.warning("Prompt too large for argv from user %s", user_id)
+        logger.warning("Prompt too large for argv")
         return format_error(
             "消息过长",
             f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
         ), []
 
     t0 = time.time()
-    session_dir = ensure_session_dir(user_id)
+    session_dir = ensure_session_dir()
 
     if not _pig_has_credentials():
         logger.warning("pig credentials missing: no MAGPIE_API_KEY")
         return format_cli_error("No API key found for magpie", backend="pig"), []
 
-    logger.info("[AUDIT] user=%s prompt=%.200s", user_id, prompt)
+    logger.info("[AUDIT] prompt=%.200s", prompt)
     if is_dangerous(prompt):
-        logger.warning("[AUDIT] dangerous keyword in prompt from user=%s", user_id)
+        logger.warning("[AUDIT] dangerous keyword in prompt")
 
     agent_dir = ensure_user_pig(session_dir)
     if not agent_dir:
         # Fail-closed: a symlinked/hijacked .pig tree or a failed config
         # write must never reach the spawn path (key injection, runtime
         # prompt write, subprocess) — return the fixed error bubble.
-        logger.error(
-            "pig agent dir failed verification for user %s; refusing to run",
-            user_id,
-        )
+        logger.error("pig agent dir failed verification; refusing to run")
         return format_error(
             "执行出错",
             "助手环境初始化失败，请稍后再试。若一直失败，请联系管理员。",
         ), []
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     extra_roots = []
     for d in (prefs.get("add_dirs") or [])[:MAX_ADD_DIRS]:
-        ok, resolved = validate_add_dir(d, user_id)
+        ok, resolved = validate_add_dir(d)
         if ok:
             extra_roots.append(resolved)
 
@@ -1059,8 +1056,8 @@ async def run_pig(prompt: str, user_id: str, timeout: int = None) -> tuple:
 
     cmd = _build_pig_command(cli_prompt, file_args, prefs, not first, append_prompt_arg)
     logger.info(
-        "pig run: user=%s continue=%s file_args=%d plan=%s thinking=%s",
-        user_id, not first, len(file_args),
+        "pig run: continue=%s file_args=%d plan=%s thinking=%s",
+        not first, len(file_args),
         (prefs.get("mode") or "") == "plan", _pig_thinking(prefs),
     )
 
@@ -1139,7 +1136,7 @@ async def run_pig(prompt: str, user_id: str, timeout: int = None) -> tuple:
                 process.communicate(), timeout=float(timeout)
             )
         except asyncio.TimeoutError:
-            logger.warning("pig execution timed out after %ss for user %s", timeout, user_id)
+            logger.warning("pig execution timed out after %ss", timeout)
             await terminate_process(process, graceful=True, pgid=_pgid_of(process))
             return format_timeout_error(timeout, backend="pig"), []
 
@@ -1175,8 +1172,8 @@ async def run_pig(prompt: str, user_id: str, timeout: int = None) -> tuple:
             stderr_lower = (stderr_text or "").lower()
             if any(m in stderr_lower for m in _SESSION_CORRUPT_MARKERS):
                 logger.warning(
-                    "pig --continue failed (session missing/corrupt) for %s, "
-                    "clearing sessions and retrying once", user_id,
+                    "pig --continue failed (session missing/corrupt), "
+                    "clearing sessions and retrying once"
                 )
                 # Reap the first-attempt process group BEFORE the retry:
                 # its background children (detached stdio) share the first
@@ -1222,8 +1219,8 @@ async def run_pig(prompt: str, user_id: str, timeout: int = None) -> tuple:
                         mark_initialized(session_dir, backend="pig")
                     elapsed = time.time() - t0
                     logger.info(
-                        "pig retry done: user=%s elapsed=%.1fs artifacts=%d failed=%s",
-                        user_id, elapsed, len(r_artifacts), r_failed,
+                        "pig retry done: elapsed=%.1fs artifacts=%d failed=%s",
+                        elapsed, len(r_artifacts), r_failed,
                     )
                     return r_display, r_artifacts
                 finally:
@@ -1245,8 +1242,8 @@ async def run_pig(prompt: str, user_id: str, timeout: int = None) -> tuple:
             mark_initialized(session_dir, backend="pig")
         elapsed = time.time() - t0
         logger.info(
-            "pig done: user=%s elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
-            user_id, elapsed, len(artifacts), len(display), failed,
+            "pig done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
+            elapsed, len(artifacts), len(display), failed,
         )
         return display, artifacts
 
@@ -1305,8 +1302,8 @@ def _split_model_thinking_suffix(arg: str) -> tuple[str, str]:
     return arg, ""
 
 
-def _cmd_pig_models(user_id: str) -> str:
-    prefs = load_prefs(user_id)
+def _cmd_pig_models() -> str:
+    prefs = load_prefs()
     thinking = _pig_thinking(prefs)
     return (
         "📋 **可用模型 (pig)** 📋\n\n"
@@ -1316,9 +1313,9 @@ def _cmd_pig_models(user_id: str) -> str:
     )
 
 
-def _cmd_pig_model(args: str, user_id: str) -> str:
+def _cmd_pig_model(args: str) -> str:
     name = args.strip()
-    prefs = load_prefs(user_id)
+    prefs = load_prefs()
     if not name:
         return (
             "📋 **当前模型** 📋\n\n"
@@ -1330,7 +1327,7 @@ def _cmd_pig_model(args: str, user_id: str) -> str:
         fields = {"model": PIG_MODEL_ID}
         if thinking:
             fields["effort"] = thinking
-        update_active_prefs(user_id, **fields)
+        update_active_prefs(**fields)
         label = PIG_MODEL_ID + (f"（思考档位 `{thinking}`）" if thinking else "")
         return f"✅ **模型已切换** ✅\n\n`{label}`"
     return (
@@ -1340,11 +1337,11 @@ def _cmd_pig_model(args: str, user_id: str) -> str:
     )
 
 
-def handle_pig_persona(args: str, user_id: str) -> str:
+def handle_pig_persona(args: str) -> str:
     """Handle /persona for pig — stored in pig_persona.txt (0o600), injected
     via runtime_prompt.txt → --append-system-prompt."""
-    ensure_session_dir(user_id)
-    session_dir = get_session_dir(user_id)
+    ensure_session_dir()
+    session_dir = get_session_dir()
     persona_path = _pig_persona_path(session_dir)
 
     parts = args.strip().split(maxsplit=1)
@@ -1362,7 +1359,7 @@ def handle_pig_persona(args: str, user_id: str) -> str:
             os.chmod(persona_path, 0o600)
             return "✅ **人格文档已更新** ✅"
         except OSError as e:
-            logger.error("Failed to write pig persona for %s: %s", user_id, e)
+            logger.error("Failed to write pig persona: %s", e)
             return "❌ **写入人格文档失败** ❌"
 
     if subcmd == "set" and rest:
@@ -1392,7 +1389,7 @@ def handle_pig_persona(args: str, user_id: str) -> str:
                 os.remove(persona_path)
                 return "✅ **人格文档已清除** ✅" if subcmd == "clear" else "✅ **人格已重置** ✅"
             except OSError as e:
-                logger.error("Failed to clear pig persona for %s: %s", user_id, e)
+                logger.error("Failed to clear pig persona: %s", e)
                 return "❌ **清除人格文档失败** ❌"
         return "ℹ️ **本就无人格文档** ℹ️"
 
@@ -1438,7 +1435,7 @@ def _cmd_pig_help() -> str:
     return "\n".join(lines)
 
 
-async def handle_pig_slash_command(text: str, user_id: str) -> str | None:
+async def handle_pig_slash_command(text: str) -> str | None:
     """Handle /-slash commands for pig backend.
 
     Returns str for A/B/C classes, None for D class (passthrough to run_pig).
@@ -1469,41 +1466,41 @@ async def handle_pig_slash_command(text: str, user_id: str) -> str | None:
         return _cmd_pig_help()
 
     if cmd in ("/clear", "/new"):
-        session_dir = get_session_dir(user_id)
+        session_dir = get_session_dir()
         clear_initialized(session_dir, backend="pig")
         _clear_pig_sessions(session_dir)
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if prefs.get("mode") == "plan":
-            update_active_prefs(user_id, mode="")
+            update_active_prefs(mode="")
         return "✅ **对话已重置** ✅"
 
     if cmd == "/fast":
         arg = args.strip().lower()
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear") or (not arg and prefs.get("effort") == "low"):
-            update_active_prefs(user_id, effort="")
+            update_active_prefs(effort="")
             return "✅ **已关闭快速模式** ✅（恢复默认 high 思考档位）"
-        update_active_prefs(user_id, effort="low")
+        update_active_prefs(effort="low")
         return "✅ **已开启快速模式** ✅（low 思考档位）"
 
     if cmd == "/planning":
         arg = args.strip().lower()
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear", "agent") or (not arg and prefs.get("mode") == "plan"):
-            update_active_prefs(user_id, mode="")
+            update_active_prefs(mode="")
             return "✅ **已退出规划模式** ✅"
-        update_active_prefs(user_id, mode="plan")
+        update_active_prefs(mode="plan")
         return "✅ **已开启规划模式** ✅（工具集已限制为 read,grep,find,ls）"
 
     if cmd == "/model":
-        return _cmd_pig_model(args, user_id)
+        return _cmd_pig_model(args)
 
     if cmd == "/models":
-        return _cmd_pig_models(user_id)
+        return _cmd_pig_models()
 
     if cmd == "/add-dir":
         path = args.strip()
-        prefs = load_prefs(user_id)
+        prefs = load_prefs()
         if not path:
             dirs = prefs.get("add_dirs", []) or []
             if dirs:
@@ -1516,9 +1513,9 @@ async def handle_pig_slash_command(text: str, user_id: str) -> str | None:
             return "ℹ️ **/add-dir 用法** ℹ️\n\n`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。"
         if path.lower() == "clear":
             prefs["add_dirs"] = []
-            save_prefs(user_id, prefs)
+            save_prefs(prefs)
             return "✅ **已清空工作目录** ✅"
-        ok, result = validate_add_dir(path, user_id)
+        ok, result = validate_add_dir(path)
         if not ok:
             return f"❌ **目录不允许** ❌\n\n{result}"
         resolved = result
@@ -1528,14 +1525,14 @@ async def handle_pig_slash_command(text: str, user_id: str) -> str | None:
                 return f"❌ **附加目录数量已达上限 ({MAX_ADD_DIRS})** ❌"
             dirs.append(resolved)
             prefs["add_dirs"] = dirs
-            save_prefs(user_id, prefs)
+            save_prefs(prefs)
         return (
             f"✅ **已记录工作目录** ✅\n\n```\n{resolved}\n```\n\n"
             "pig 的工具可读写该目录内文件。"
         )
 
     if cmd == "/persona":
-        return handle_pig_persona(args, user_id)
+        return handle_pig_persona(args)
 
     if cmd == "/agents":
         return (

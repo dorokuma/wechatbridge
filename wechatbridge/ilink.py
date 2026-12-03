@@ -6,6 +6,7 @@ Picture download and AES-128-ECB decryption for iLink CDN images.
 
 import asyncio
 import base64
+import enum
 import json
 import logging
 import hashlib
@@ -37,6 +38,44 @@ _DISPLAYABLE_IMAGE_MIMES = frozenset({
 
 MEDIA_IMAGE = 1
 MEDIA_FILE = 3
+
+# iLink business error code meaning the context_token can no longer be used to
+# address the conversation (observed in production as ``{'ret': -2, 'errmsg':
+# 'prepare failed'}`` once the token behind an inbound message expires). The
+# same body is a permanent rejection: retrying it with the same token cannot
+# ever succeed, so the caller must refresh the token or queue the reply.
+ILINK_RET_CONTEXT_TOKEN_INVALID = -2
+
+# sendmessage gets its own, much shorter read timeout than the client default:
+# a long-poll client (read=120s) would otherwise let one wedged reply hold the
+# whole serial message pipeline for two minutes.
+SENDMESSAGE_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
+
+
+class SendResult(enum.Enum):
+    """Outcome of one iLink send attempt chain.
+
+    ``TOKEN_INVALID`` is distinct from ``FAILED`` on purpose: the former means
+    "retrying with THIS context_token is pointless, try a newer one" and drives
+    the reply helper's token-refresh re-send + persistent outbox; the latter is
+    a transient/unknown failure that was already retried in place.
+    """
+
+    OK = "ok"
+    TOKEN_INVALID = "token_invalid"
+    FAILED = "failed"
+
+
+def send_succeeded(result) -> bool:
+    """True when *result* means the message was accepted by iLink.
+
+    Enum members are truthy as plain Python objects, so callers must never use
+    ``if result:`` — this helper is the single decision point. A bare ``bool``
+    is accepted so test doubles / non-iLink senders keep working.
+    """
+    if isinstance(result, SendResult):
+        return result is SendResult.OK
+    return bool(result)
 
 
 def media_type_for_path(path: str) -> int:
@@ -404,6 +443,10 @@ class ILinkClient:
             ret = data.get("ret", -1)
             msgs = data.get("msgs", [])
             new_buf = data.get("get_updates_buf", buf)
+            if not isinstance(new_buf, str) or not new_buf:
+                # A null / empty cursor from the server must never wipe the
+                # cursor we already advanced to (would replay every message).
+                new_buf = buf
             if ret != 0 and not msgs:
                 if ret == -1:
                     logger.debug("getupdates empty poll (ret=-1, no msgs)")
@@ -531,7 +574,7 @@ class ILinkClient:
         context_token: str,
         path: str,
         caption: str = "",
-    ) -> bool:
+    ) -> SendResult:
         """Encrypt and send a media file (image or file) via WeChat iLink.
 
         1. Reads the file, computes rawsize/rawfilemd5/filekey/aes_key.
@@ -542,7 +585,9 @@ class ILinkClient:
         6. If caption provided, sends text message first.
         7. Sends media message.
 
-        Returns True if the media message was sent successfully.
+        Returns the media-message SendResult (see :class:`SendResult`), so the
+        caller can distinguish an expired context_token from a transient failure
+        or from a locally rejected file (FAILED).
 
         Reference: hermes weixin.py _send_media ~L2110-2170
         """
@@ -555,26 +600,26 @@ class ILinkClient:
                 st = os.fstat(f.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     logger.warning("Refusing non-regular file in send_media: %s", path)
-                    return False
+                    return SendResult.FAILED
                 if st.st_nlink > 1:
                     logger.warning(
                         "Refusing hard-linked file in send_media (nlink=%d): %s",
                         st.st_nlink, path,
                     )
-                    return False
+                    return SendResult.FAILED
                 if st.st_size > max_out:
                     logger.warning(
                         "Refusing oversized file in send_media (%d > %d): %s",
                         st.st_size, max_out, path,
                     )
-                    return False
+                    return SendResult.FAILED
                 plaintext = f.read(max_out + 1)
             if len(plaintext) > max_out:
                 logger.warning("File grew beyond max_outbound_file_bytes during read: %s", path)
-                return False
+                return SendResult.FAILED
         except OSError as e:
             logger.error("Cannot read file %s: %s", path, e)
-            return False
+            return SendResult.FAILED
 
         rawsize = len(plaintext)
         rawfilemd5 = hashlib.md5(plaintext).hexdigest()
@@ -657,14 +702,14 @@ class ILinkClient:
             }
 
         if caption:
-            caption_ok = await self.send_message(
+            caption_result = await self.send_message(
                 to_user_id=to_user_id,
                 text=caption,
                 context_token=context_token,
                 baseurl=baseurl,
                 bot_token=bot_token,
             )
-            if not caption_ok:
+            if not send_succeeded(caption_result):
                 logger.warning("send_media: caption send failed, continuing with media")
 
         return await self.send_media_message(
@@ -683,11 +728,14 @@ class ILinkClient:
         to_user_id: str,
         log_label: str = "sendmessage",
         max_attempts: int = 5,
-    ) -> bool:
+    ) -> SendResult:
         """Helper to POST to /sendmessage with exponential backoff + jitter retry strategy.
 
         - Retries on network errors (httpx.RequestError) and 5xx HTTP status errors.
         - Fails fast on 401/403 (clears auth state) and 4xx status errors.
+        - Fails fast on ``ret == -2`` (expired/invalid context_token) returning
+          ``SendResult.TOKEN_INVALID`` — no backoff, no repeat attempts, because
+          replaying the same body can never be accepted.
         - Retries up to max_attempts with exponential backoff + random jitter.
         """
         attempt = 0
@@ -696,7 +744,7 @@ class ILinkClient:
             attempt += 1
             try:
                 response = await self.http_client.post(
-                    url, headers=headers, json=body
+                    url, headers=headers, json=body, timeout=SENDMESSAGE_TIMEOUT
                 )
                 response.raise_for_status()
                 data = response.json()
@@ -704,6 +752,13 @@ class ILinkClient:
                 ret = data.get("ret", -1)
                 message_id = data.get("message_id", "")
                 if not ilink_delivery_accepted(ret, message_id):
+                    if ret == ILINK_RET_CONTEXT_TOKEN_INVALID:
+                        logger.warning(
+                            "%s rejected: context_token invalid (ret=%s errmsg=%s) "
+                            "for %s — not retrying with the same token",
+                            log_label, ret, data.get("errmsg", ""), to_user_id,
+                        )
+                        return SendResult.TOKEN_INVALID
                     logger.warning(
                         "%s failed ret=%s for %s (attempt %d/%d): %s",
                         log_label, ret, to_user_id, attempt, max_attempts, data,
@@ -712,7 +767,7 @@ class ILinkClient:
                         delay = min(base_delay * (2 ** (attempt - 1)) * random.uniform(0.7, 1.3), 30.0)
                         await asyncio.sleep(delay)
                         continue
-                    return False
+                    return SendResult.FAILED
 
                 if ret != 0:
                     # Documented API quirk — delivered despite non-zero ret
@@ -725,7 +780,7 @@ class ILinkClient:
                     log_label, to_user_id, attempt, max_attempts,
                     message_id, ret,
                 )
-                return True
+                return SendResult.OK
 
             except httpx.HTTPStatusError as e:
                 if e.response.status_code in (401, 403):
@@ -733,7 +788,7 @@ class ILinkClient:
                         "Bot token rejected during %s (401/403), clearing state", log_label
                     )
                     self.state.clear()
-                    return False
+                    return SendResult.FAILED
                 elif e.response.status_code >= 500:
                     logger.warning(
                         "HTTP 5xx server error during %s (attempt %d/%d): %s",
@@ -744,7 +799,7 @@ class ILinkClient:
                         "HTTP client error %s during %s: %s",
                         e.response.status_code, log_label, e,
                     )
-                    return False
+                    return SendResult.FAILED
 
             except httpx.RequestError as e:
                 logger.warning(
@@ -767,7 +822,7 @@ class ILinkClient:
             "Failed to send %s to %s after %d attempts",
             log_label, to_user_id, max_attempts,
         )
-        return False
+        return SendResult.FAILED
 
     async def send_media_message(
         self,
@@ -776,7 +831,7 @@ class ILinkClient:
         bot_token: str,
         context_token: str,
         item: dict,
-    ) -> bool:
+    ) -> SendResult:
         """Send a media message (image/file/voice/video) via iLink sendmessage."""
         url = f"{baseurl}/ilink/bot/sendmessage"
         headers = _common_headers(has_auth=True, bot_token=bot_token)
@@ -804,18 +859,20 @@ class ILinkClient:
         context_token: str,
         baseurl: str,
         bot_token: str,
-    ) -> bool:
+    ) -> SendResult:
         """Send a text message reply via iLink with automatic retries.
 
         Long texts are split into chunks (config.message_chunk_chars) so WeChat
-        length limits do not silently drop the whole reply.
+        length limits do not silently drop the whole reply. Returns the worst
+        per-chunk outcome (TOKEN_INVALID wins over FAILED) so callers can tell an
+        expired context_token apart from a transient failure.
         """
         from .runner_common import split_message_chunks
 
         chunks = split_message_chunks(text, config.message_chunk_chars)
         url = f"{baseurl}/ilink/bot/sendmessage"
         headers = _common_headers(has_auth=True, bot_token=bot_token)
-        all_ok = True
+        result = SendResult.OK
         for idx, chunk in enumerate(chunks):
             client_id = f"wechatbridge-{uuid.uuid4().hex[:16]}"
             body = {
@@ -833,12 +890,14 @@ class ILinkClient:
                 "base_info": _build_base_info(),
             }
             label = "send_message" if len(chunks) == 1 else f"send_message[{idx + 1}/{len(chunks)}]"
-            ok = await self._post_sendmessage_with_retry(
+            chunk_result = await self._post_sendmessage_with_retry(
                 url=url, headers=headers, body=body, to_user_id=to_user_id, log_label=label
             )
-            if not ok:
-                all_ok = False
-        return all_ok
+            if chunk_result is not SendResult.OK:
+                result = chunk_result
+                # Stop early on any failed chunk so remaining chunks stay in order.
+                break
+        return result
 
 
     # ---- Image download and decryption ----
