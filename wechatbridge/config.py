@@ -415,6 +415,13 @@ class AppConfig:
     pending_reply_max_items: int = _env_int("WECHATBRIDGE_PENDING_REPLY_MAX_ITEMS", 30)
     pending_reply_max_bytes: int = _env_int("WECHATBRIDGE_PENDING_REPLY_MAX_BYTES", 1024 * 1024)
 
+    # Batch message coalescing + early interrupt-and-merge
+    batch_debounce_text_s: float = _env_float("WECHATBRIDGE_BATCH_DEBOUNCE_TEXT", 1.5)
+    batch_debounce_media_s: float = _env_float("WECHATBRIDGE_BATCH_DEBOUNCE_MEDIA", 4.0)
+    batch_debounce_max_s: float = _env_float("WECHATBRIDGE_BATCH_DEBOUNCE_MAX", 10.0)
+    batch_max_images: int = _env_int("WECHATBRIDGE_BATCH_MAX_IMAGES", 9)
+    interrupt_window_s: float = _env_float("WECHATBRIDGE_INTERRUPT_WINDOW", 30.0)
+
 
 config = AppConfig()
 

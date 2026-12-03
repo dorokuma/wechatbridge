@@ -1080,7 +1080,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
 
     Returns one of:
       payload_too_large, context_too_large, invalid_argument,
-      auth, resource_exhausted, rate_limit, bare_429, quota,
+      auth, account_verify, resource_exhausted, rate_limit, bare_429, quota,
       agent_stream_interrupted, network, timeout, cascade_timeout,
       permission, session_not_found, model_invalid, command_not_found,
       not_found, unknown
@@ -1188,12 +1188,22 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
     ):
         return "auth"
 
-    # --- 5. Rate limit / quota (RESOURCE_EXHAUSTED without context/token) ---------
-    # Must come AFTER context_too_large so "context/token + RESOURCE_EXHAUSTED"
-    # does not land here.
+    # --- 4.5 Account verification / eligibility (non-retryable) ---------------
+    # Must come strictly BEFORE resource_exhausted so "Eligibility check
+    # failed: RESOURCE_EXHAUSTED" lands here instead of triggering throttle retry.
     if (
-        "eligibility" in lower
-        or "resource_exhausted" in lower
+        "eligibility check failed" in lower
+        or "not eligible" in lower
+        or "verify your account" in lower
+    ):
+        return "account_verify"
+
+    # --- 5. Rate limit / quota (RESOURCE_EXHAUSTED without context/token) ---------
+    # Must come AFTER context_too_large and account_verify so neither
+    # "context/token + RESOURCE_EXHAUSTED" nor "eligibility + RESOURCE_EXHAUSTED"
+    # lands here.
+    if (
+        "resource_exhausted" in lower
         or "resource exhausted" in lower
     ):
         return "resource_exhausted"
@@ -1336,6 +1346,12 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
         return format_error(
             "未登录",
             "助手尚未登录或凭证失效，请联系管理员处理。",
+        )
+
+    if category == "account_verify":
+        return format_error(
+            "账号需要验证",
+            "助手账号需要重新验证，请在服务器上运行 agy 按提示完成验证后再试。",
         )
 
     if category == "payload_too_large":
