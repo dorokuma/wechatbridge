@@ -3009,29 +3009,31 @@ class TestCanonicalAgyModel(unittest.TestCase):
         cases = [
             # shipped suffixed id wins over any effort (verbatim — the user
             # typed a concrete, existing id)
-            ("gemini-3.8-flash-high", None, "gemini-3.8-flash-high"),
-            ("gemini-3.8-flash-low", "high", "gemini-3.8-flash-low"),
+            ("gemini-4-neon-high", None, "gemini-4-neon-high"),
+            ("gemini-4-neon-low", "high", "gemini-4-neon-low"),
+            ("gemini-4-hydrogen-xhigh", "low", "gemini-4-hydrogen-xhigh"),
             # known family + level it does not ship -> clamp to the
             # family's highest shipped level (never pass the id through)
-            ("gemini-3.8-flash-xhigh", "low", "gemini-3.8-flash-high"),
-            ("gemini-3.8-flash-xhigh", None, "gemini-3.8-flash-high"),
-            ("gpt-oss-120b-high", None, "gpt-oss-120b-medium"),
+            ("gemini-4-carbon-xhigh", "low", "gemini-4-carbon-high"),
+            ("gemini-4-carbon-xhigh", None, "gemini-4-carbon-high"),
+            ("gemini-4-neon-max", None, "gemini-4-neon-xhigh"),
             # bare known family + valid effort -> shipped suffixed id
-            ("gemini-3.8-flash", "low", "gemini-3.8-flash-low"),
-            ("gemini-4-argon", "  HIGH ", "gemini-4-argon-high"),
+            ("gemini-4-neon", "low", "gemini-4-neon-low"),
+            ("gemini-4-carbon", "  HIGH ", "gemini-4-carbon-high"),
+            ("gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"),
             # bare known family + no effort -> bare alias, agy resolves the
             # default level itself (no fabricated id)
-            ("gemini-3.8-flash", None, "gemini-3.8-flash"),
-            ("gemini-4-argon", None, "gemini-4-argon"),
+            ("gemini-4-neon", None, "gemini-4-neon"),
+            ("gemini-4-carbon", None, "gemini-4-carbon"),
             ("claude-sonnet-5-5", None, "claude-sonnet-5-5"),
             # bare known family + unshipped level -> clamp to highest
             # shipped level (never emit a nonexistent id)
-            ("gemini-4-argon", "xhigh", "gemini-4-argon-high"),
+            ("gemini-4-carbon", "xhigh", "gemini-4-carbon-high"),
             ("claude-opus-5-5", "max", "claude-opus-5-5-high"),
-            ("gpt-oss-120b", "high", "gpt-oss-120b-medium"),
+            ("gemini-4-hydrogen", "max", "gemini-4-hydrogen-xhigh"),
             # known family + unrecognized trailing word (typo'd level) ->
             # bare family alias, never the made-up id
-            ("gemini-4-argon-ultra", None, "gemini-4-argon"),
+            ("gemini-4-carbon-ultra", None, "gemini-4-carbon"),
             # unknown family + level suffix -> strip the suffix, pass the
             # base through the unknown-model path (never forward an
             # unverifiable suffixed id)
@@ -3065,8 +3067,8 @@ class TestCanonicalAgyModel(unittest.TestCase):
 
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(
-                canonical_agy_model("gemini-4-argon", "xhigh"),
-                "gemini-4-argon-high",
+                canonical_agy_model("gemini-4-carbon", "xhigh"),
+                "gemini-4-carbon-high",
             )
         self.assertTrue(any("xhigh" in m for m in cm.output))
 
@@ -3078,11 +3080,11 @@ class TestCanonicalAgyModel(unittest.TestCase):
         # known family + unshipped level suffix -> clamped id + warning
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(
-                canonical_agy_model("gemini-3.8-flash-xhigh", None),
-                "gemini-3.8-flash-high",
+                canonical_agy_model("gemini-4-carbon-xhigh", None),
+                "gemini-4-carbon-high",
             )
         self.assertTrue(
-            any("xhigh" in m and "gemini-3.8-flash-high" in m for m in cm.output)
+            any("xhigh" in m and "gemini-4-carbon-high" in m for m in cm.output)
         )
 
         # unknown family + level suffix -> stripped, base passed through,
@@ -3110,11 +3112,11 @@ class TestCanonicalAgyModel(unittest.TestCase):
         # known family + unrecognized trailing word -> bare family alias
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(
-                canonical_agy_model("gemini-4-argon-ultra", None),
-                "gemini-4-argon",
+                canonical_agy_model("gemini-4-carbon-ultra", None),
+                "gemini-4-carbon",
             )
         self.assertTrue(
-            any("ultra" in m and "gemini-4-argon" in m for m in cm.output)
+            any("ultra" in m and "gemini-4-carbon" in m for m in cm.output)
         )
 
     def test_model_suffix_overrides_stored_effort_warns(self):
@@ -3125,8 +3127,8 @@ class TestCanonicalAgyModel(unittest.TestCase):
 
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(
-                canonical_agy_model("gemini-3.8-flash-high", "low"),
-                "gemini-3.8-flash-high",
+                canonical_agy_model("gemini-4-carbon-high", "low"),
+                "gemini-4-carbon-high",
             )
         self.assertTrue(
             any(
@@ -3140,11 +3142,11 @@ class TestCanonicalAgyModel(unittest.TestCase):
         # effort consistent with the suffix -> no warning noise
         with self.assertNoLogs("wechatbridge.runner", level="WARNING"):
             self.assertEqual(
-                canonical_agy_model("gemini-3.8-flash-high", "high"),
-                "gemini-3.8-flash-high",
+                canonical_agy_model("gemini-4-carbon-high", "high"),
+                "gemini-4-carbon-high",
             )
 
-    # Expected `agy models` snapshot (ground truth 2026-11-11). Used when no
+    # Expected `agy models` snapshot (ground truth 2026-12-03). Used when no
     # live `agy` binary is runnable (CI installs Python deps only). Keep it
     # in sync with `agy models` whenever the agy side changes.
     _EXPECTED_AGY_MODEL_IDS = frozenset({
@@ -3154,16 +3156,17 @@ class TestCanonicalAgyModel(unittest.TestCase):
         "claude-sonnet-5-5-high",
         "claude-sonnet-5-5-low",
         "claude-sonnet-5-5-medium",
-        "gemini-3.8-flash-high",
-        "gemini-3.8-flash-low",
-        "gemini-3.8-flash-medium",
-        "gemini-4-argon-high",
-        "gemini-4-argon-low",
-        "gemini-4-argon-medium",
         "gemini-4-carbon-high",
         "gemini-4-carbon-low",
         "gemini-4-carbon-medium",
-        "gpt-oss-120b-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-neon-high",
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-xhigh",
     })
 
     def test_suffix_families_do_not_drift_from_agy_models(self):
@@ -3270,19 +3273,19 @@ class TestAgyModelFlag(unittest.IsolatedAsyncioTestCase):
     async def test_no_effort_flag_and_canonical_model(self):
         cases = [
             # bare known family + valid effort -> shipped suffixed id
-            ({"backend": "agy", "model": "gemini-3.8-flash", "effort": "low", "mode": ""},
-             "gemini-3.8-flash-low"),
-            ({"backend": "agy", "model": "gemini-4-argon", "effort": "high", "mode": ""},
-             "gemini-4-argon-high"),
+            ({"backend": "agy", "model": "gemini-4-neon", "effort": "low", "mode": ""},
+             "gemini-4-neon-low"),
+            ({"backend": "agy", "model": "gemini-4-carbon", "effort": "high", "mode": ""},
+             "gemini-4-carbon-high"),
             # bare known family, unshipped level -> clamps to shipped ceiling
-            ({"backend": "agy", "model": "gemini-4-argon", "effort": "xhigh", "mode": ""},
-             "gemini-4-argon-high"),
+            ({"backend": "agy", "model": "gemini-4-carbon", "effort": "xhigh", "mode": ""},
+             "gemini-4-carbon-high"),
             # bare known family, no effort -> bare alias (agy resolves it)
-            ({"backend": "agy", "model": "gemini-3.8-flash", "effort": "", "mode": ""},
-             "gemini-3.8-flash"),
+            ({"backend": "agy", "model": "gemini-4-neon", "effort": "", "mode": ""},
+             "gemini-4-neon"),
             # suffixed model + explicit effort -> model suffix wins
-            ({"backend": "agy", "model": "gemini-3.8-flash-low", "effort": "high", "mode": ""},
-             "gemini-3.8-flash-low"),
+            ({"backend": "agy", "model": "gemini-4-neon-low", "effort": "high", "mode": ""},
+             "gemini-4-neon-low"),
             # unknown model + effort -> verbatim, effort NOT folded, no flag
             ({"backend": "agy", "model": "some-future-model", "effort": "low", "mode": ""},
              "some-future-model"),

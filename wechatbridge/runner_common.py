@@ -1776,11 +1776,11 @@ def parse_model_effort(model: str) -> tuple[str, str | None]:
 # agy model canonicalization
 # ---------------------------------------------------------------------------
 
-# agy CLI ground truth (2026-11-11, `agy models` output + live resolver logs):
-#   - Model ids carry effort as a suffix: <family>-<low|medium|high>.
-#   - Families with suffixed ids: gemini-4-carbon, gemini-4-argon,
-#     gemini-3.8-flash, claude-opus-5-5, claude-sonnet-5-5, and gpt-oss-120b
-#     (medium only). No -xhigh/-max ids exist.
+# agy CLI ground truth (2026-12-03, `agy models` output + live resolver logs):
+#   - Model ids carry effort as a suffix: <family>-<low|medium|high|xhigh>.
+#   - Families with suffixed ids: gemini-4-neon (low/medium/high/xhigh),
+#     gemini-4-carbon, gemini-4-hydrogen (low/medium/high/xhigh),
+#     claude-opus-5-5, claude-sonnet-5-5. No -max ids exist.
 #   - `--model <family>-<eff>` + `--effort` is a hard error
 #     ("conflicts with --effort"); `--effort` alone is accepted and applied
 #     to the current/default model.
@@ -1790,18 +1790,20 @@ def parse_model_effort(model: str) -> tuple[str, str | None]:
 # Invariant: NEVER emit a model id agy does not know — only fold effort into
 # a suffix for families that actually ship suffixed ids.
 _AGY_SUFFIX_FAMILIES = frozenset({
+    "gemini-4-neon",
     "gemini-4-carbon",
-    "gemini-4-argon",
-    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
-    "gpt-oss-120b",
 })
-# Suffix levels `agy models` actually lists. gpt-oss-120b ships only -medium.
-_AGY_FAMILY_SUFFIXES: dict[str, frozenset] = {
-    "gpt-oss-120b": frozenset({"medium"}),
-}
 _AGY_DEFAULT_SUFFIXES = frozenset({"low", "medium", "high"})
+_AGY_XHIGH_SUFFIXES = frozenset({"low", "medium", "high", "xhigh"})
+# Suffix levels `agy models` actually lists.
+_AGY_FAMILY_SUFFIXES: dict[str, frozenset] = {
+    "gemini-4-neon": _AGY_XHIGH_SUFFIXES,
+    "gemini-4-hydrogen": _AGY_XHIGH_SUFFIXES,
+}
+_AGY_LEVEL_ORDER = ("low", "medium", "high", "xhigh", "max")
 _AGY_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
 
 
@@ -1856,7 +1858,7 @@ def canonical_agy_model(model: str, effort: str | None) -> str:
                             )
                         return m
                     ceiling = max(
-                        allowed, key=lambda v: ("low", "medium", "high").index(v)
+                        allowed, key=_AGY_LEVEL_ORDER.index
                     )
                     logger.warning(
                         "agy model id %r carries level %r that family %s does "
@@ -1892,7 +1894,7 @@ def canonical_agy_model(model: str, effort: str | None) -> str:
         if e in ("low", "medium", "high", "xhigh", "max"):
             allowed = _AGY_FAMILY_SUFFIXES.get(m, _AGY_DEFAULT_SUFFIXES)
             if e not in allowed:
-                ceiling = max(allowed, key=lambda v: ("low", "medium", "high").index(v))
+                ceiling = max(allowed, key=_AGY_LEVEL_ORDER.index)
                 logger.warning(
                     "agy model %s does not ship effort %r; clamping to %r "
                     "(highest available: %s)",
