@@ -5,6 +5,24 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-03
+
+### Added
+
+- **批量消息自适应防抖与合并**：在 `main.py` 单一串行入口 `_await_inbox` 边界内实现普通消息（文字、图片、语音、文件）自适应防抖合并：
+  - 末条为图片/文件时静默窗口 `batch_debounce_media_s`（`WECHATBRIDGE_BATCH_DEBOUNCE_MEDIA`，默认 `4.0`s），末条为文字/语音时静默窗口 `batch_debounce_text_s`（`WECHATBRIDGE_BATCH_DEBOUNCE_TEXT`，默认 `1.5`s），总等待上限 `batch_debounce_max_s`（`WECHATBRIDGE_BATCH_DEBOUNCE_MAX`，默认 `10.0`s）。
+  - 单批图片上限 `batch_max_images`（`WECHATBRIDGE_BATCH_MAX_IMAGES`，默认 `9`），超出自动截断分批并提示用户。
+  - 多条合并按序下载解密保存媒体并拼装提示词（纯多图与图文混合分别使用专用引导前缀），单条消息保持 100% 原行为。
+  - 非白名单、斜杠命令及 `pending_confirm` 确认回复严格隔离，不与普通消息合并；控制命令到达时先冲出前批（`/stop` 除外）再单独执行。
+- **30 秒初期可打断合并与 `/stop` 指令**：
+  - 白名单用户在任务开跑 `interrupt_window_s`（`WECHATBRIDGE_INTERRUPT_WINDOW`，默认 `30.0`s，`<=0` 关闭）内且未进入最终发送回复阶段时发送新普通消息，立即取消当前运行任务（回收子进程）、合并原批与新消息重跑；超过窗口则留在 `_inbox` 等当前任务完成后合并为下一轮。
+  - 新增 `/stop` 斜杠指令：白名单用户无论运行多久立即取消当前任务并回复 `🛑 已停止当前任务。`，空闲时回复 `当前没有正在执行的任务。`。
+- **`account_verify` 错误分类**：`_classify_cli_error` 新增 `account_verify`（置于 `auth` 附近、严格先于 `resource_exhausted`），命中 `"eligibility check failed"`、`"not eligible"`、`"verify your account"`、`"eligibility"`（从 `resource_exhausted` 移除 `"eligibility"`），`format_cli_error` 映射为 ❌ 错误气泡 `账号需要验证`，不再误触发 `UpstreamGuard` 限流重试。
+
+### Fixed
+
+- 确保不可重试错误类别（`auth`、`account_verify`、`invalid_argument`、`context_too_large`、`payload_too_large`）均使用 ❌ 错误气泡，绝不进入限流重试循环。
+
 ## [1.11.0] - 2026-11-29
 
 ### Removed
