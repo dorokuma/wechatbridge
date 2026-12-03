@@ -2355,24 +2355,32 @@ async def _serial_worker(client: ILinkClient) -> None:
                 )
                 _active_run = run_state
                 try:
-                    await asyncio.shield(task)
+                    await asyncio.wait({task})
                 except asyncio.CancelledError:
                     if not task.done():
                         task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
-                        _resolve_waiters([w for _, w in batch_items])
-                        raise
-                    if run_state.stop_requested:
-                        _last_stopped_by_user = True
-                        _resolve_waiters([w for _, w in batch_items])
-                    elif run_state.interrupt_requested:
-                        pre_batch = batch_items
-                    else:
-                        _resolve_waiters([w for _, w in batch_items])
-                        raise
-                else:
-                    _last_stopped_by_user = False
+                    await asyncio.gather(task, return_exceptions=True)
                     _resolve_waiters([w for _, w in batch_items])
+                    raise
+                else:
+                    if task.cancelled():
+                        if run_state.stop_requested:
+                            _last_stopped_by_user = True
+                            _resolve_waiters([w for _, w in batch_items])
+                        elif run_state.interrupt_requested:
+                            pre_batch = batch_items
+                        else:
+                            _last_stopped_by_user = False
+                            _resolve_waiters([w for _, w in batch_items])
+                    else:
+                        exc = task.exception()
+                        if exc is not None:
+                            if not isinstance(exc, Exception):
+                                _resolve_waiters([w for _, w in batch_items])
+                                raise exc
+                            logger.exception("处理消息任务异常: %s", exc)
+                        _last_stopped_by_user = False
+                        _resolve_waiters([w for _, w in batch_items])
                 finally:
                     _active_run = None
             batch_items = []
