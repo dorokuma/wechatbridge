@@ -8055,19 +8055,25 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(self.mm, "load_prefs", return_value={}):
             # Seed a record so turn_prompt_ctx has a user_text even when the
             # body is driven directly; real process_message replaces it.
+            # Reset in a finally inside this task: on Python 3.10,
+            # IsolatedAsyncioTestCase runs addCleanup callbacks in a
+            # different Context, so resetting this token there raises
+            # ValueError ("was created in a different Context").
             tok = current_turn.set(TurnRecord())
-            self.addCleanup(current_turn.reset, tok)
-            # First turn: real gate_and_run sets pending_confirm via is_dangerous.
-            await self.mm.process_message(self._client(), msg_danger)
-            self.assertIsNotNone(self.mm.pending_confirm)
-            self.assertEqual(self.mm.pending_confirm.prompt, "rm -rf /tmp/x")
-            rec1 = records[-1]
-            self.assertIs(rec1.send_ok, True)  # confirm bubble actually sent
-            self.assertEqual(rec1.user_text, "rm -rf /tmp/x")
-            seen_contexts.clear()
-            # Second turn: reply 'y' consumes pending and runs the target prompt.
-            await self.mm.process_message(self._client(), msg_yes)
-            self.assertIsNone(self.mm.pending_confirm)
+            try:
+                # First turn: real gate_and_run sets pending_confirm via is_dangerous.
+                await self.mm.process_message(self._client(), msg_danger)
+                self.assertIsNotNone(self.mm.pending_confirm)
+                self.assertEqual(self.mm.pending_confirm.prompt, "rm -rf /tmp/x")
+                rec1 = records[-1]
+                self.assertIs(rec1.send_ok, True)  # confirm bubble actually sent
+                self.assertEqual(rec1.user_text, "rm -rf /tmp/x")
+                seen_contexts.clear()
+                # Second turn: reply 'y' consumes pending and runs the target prompt.
+                await self.mm.process_message(self._client(), msg_yes)
+                self.assertIsNone(self.mm.pending_confirm)
+            finally:
+                current_turn.reset(tok)
 
         # seam-1 PromptContext must carry the original danger prompt, not 'y'.
         self.assertGreaterEqual(len(seen_contexts), 1)
@@ -8146,18 +8152,24 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
             return "ok", []
 
         # Real gate_and_run (writes user_text); only the backend is stubbed.
+        # Reset in a finally inside this task: on Python 3.10,
+        # IsolatedAsyncioTestCase runs addCleanup callbacks in a
+        # different Context, so resetting this token there raises
+        # ValueError ("was created in a different Context").
         tok = current_turn.set(TurnRecord())
-        self.addCleanup(current_turn.reset, tok)
-        with mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_run_llm)), \
-             mock.patch.object(self.mm.config, "confirm_keywords", []), \
-             mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
-             mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
-             mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
-             mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
-             mock.patch.object(im, "download_media_batch",
-                               new=AsyncMock(wraps=im.download_media_batch)) as dl:
-            await self.mm._process_batch_body(self._client(reply=data), batch)
-        seen = [current_turn.get()]
+        try:
+            with mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_run_llm)), \
+                 mock.patch.object(self.mm.config, "confirm_keywords", []), \
+                 mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
+                 mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
+                 mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
+                 mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
+                 mock.patch.object(im, "download_media_batch",
+                                   new=AsyncMock(wraps=im.download_media_batch)) as dl:
+                await self.mm._process_batch_body(self._client(reply=data), batch)
+            seen = [current_turn.get()]
+        finally:
+            current_turn.reset(tok)
 
         dl.assert_awaited()
         self.assertEqual(len(seen), 1)
