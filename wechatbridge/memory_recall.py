@@ -116,14 +116,23 @@ def build_query_terms(text: str) -> list[str]:
         # CJK run
         if len(seg) < 3:
             continue
-        # Non-overlapping tiles from the left; keep a tail tile only if the
-        # remainder is >= 3 so we never emit overlapping duplicates.
+        # Non-overlapping tiles from the left (the coverage/hit-count base).
         i = 0
         while i + 3 <= len(seg) and len(terms) < _MAX_QUERY_TERMS:
             tri = seg[i:i + 3]
             if tri not in _STOP_TRIGRAMS:
                 _add(tri)
             i += 3
+        # A 4-5 char run yields only ONE left tile, so a query like
+        # "天气怎么样" cannot reach the >=2-terms admission gate even when a
+        # historical turn contains that exact phrase (oracle S1). Add the
+        # right-edge trigram (de-duplicated) as a second boundary term. Runs
+        # of length 3 still produce exactly one term -> still blocked by the
+        # len(terms) < 2 gate (S2 preserved).
+        if 4 <= len(seg) <= 5 and len(terms) < _MAX_QUERY_TERMS:
+            tail = seg[-3:]
+            if tail not in _STOP_TRIGRAMS:
+                _add(tail)
     return terms[:_MAX_QUERY_TERMS]
 
 
@@ -193,8 +202,8 @@ def _text_candidates(conn: sqlite3.Connection, terms: list[str], epoch: int,
     out: list[dict] = []
     for r in rows:
         tid, ts, ep, user_text, reply_text, raw = r
-        hits = _count_independent_hits(terms, user_text) + _count_independent_hits(terms, reply_text)
-        # Distinct-term coverage: a term appearing in both columns still counts once.
+        # Distinct-term coverage over BOTH columns: a term appearing in both
+        # still counts once (removed the dead double-count line).
         combined = f"{user_text}\n{reply_text}"
         hits = _count_independent_hits(terms, combined)
         coverage = hits / len(terms) if terms else 0.0
@@ -230,12 +239,13 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, epoch: int,
         if not sha and not inbound_hash:
             continue
         rows = conn.execute(
-            "SELECT m.sha256, m.dhash, m.rel_path, t.id, t.ts, t.user_text, t.reply_text "
+            "SELECT m.sha256, m.dhash, m.rel_path, t.id, t.ts, t.epoch, "
+            "t.user_text, t.reply_text "
             "FROM media m JOIN turn_media tm ON tm.sha256 = m.sha256 "
             "JOIN turns t ON t.id = tm.turn_id WHERE t.epoch < ?",
             (epoch,),
         ).fetchall()
-        for msha, dhash, rel_path, tid, ts, user_text, reply_text in rows:
+        for msha, dhash, rel_path, tid, ts, tep, user_text, reply_text in rows:
             if dl.expired():
                 break
             dist = 0 if (sha and sha == msha) else (
@@ -245,7 +255,7 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, epoch: int,
                 decay = _decay(ts, float(getattr(config, "recall_half_life_days", 90.0)), now)
                 score = 0.85 * (1.0 - dist / 16.0) + 0.15 * decay
                 out.append({
-                    "id": tid, "ts": ts, "epoch": epoch, "user_text": user_text,
+                    "id": tid, "ts": ts, "epoch": tep, "user_text": user_text,
                     "reply_text": reply_text, "reason": "同一张图片", "dist": dist,
                     "score": score, "rel_path": rel_path,
                 })
@@ -256,8 +266,11 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, epoch: int,
 # Formatting
 # ---------------------------------------------------------------------------
 def _format_block(cands: list[dict], dl: _Deadline) -> str:
-    lines = ["[可能相关的历史 · 自动召回 · 仅供参考，可能已过时]"]
+    header = "[可能相关的历史 · 自动召回 · 仅供参考，可能已过时]"
+    lines = [header]
     budget = int(getattr(config, "recall_budget_bytes", 2400))
+    if budget <= 0:
+        return ""
     mem_dir = store.memory_dir()
     for i, c in enumerate(cands, 1):
         if dl.expired():
@@ -272,11 +285,14 @@ def _format_block(cands: list[dict], dl: _Deadline) -> str:
         rel = c.get("rel_path", "")
         if rel and os.path.isfile(os.path.join(mem_dir, "media", rel)):
             head += f"（媒体路径：memory/media/{rel}）"
-        candidate = head + "\n"
-        # Conservative: if adding this item breaches the budget, stop here.
-        if len(("".join(lines[1:]) + candidate).encode("utf-8")) > budget:
+        # Conservative byte check on the FULL block (header + newline joins +
+        # this candidate). Never emit a header-only empty shell (oracle S4).
+        full = "\n".join(lines + [head])
+        if len(full.encode("utf-8")) > budget:
             break
-        lines.append(candidate.rstrip("\n"))
+        lines.append(head)
+    if len(lines) <= 1:
+        return ""
     return "\n".join(lines)
 
 
@@ -296,6 +312,11 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
     try:
         if not getattr(config, "memory_enabled", False):
             _last_recall["reason"] = "memory_off"
+            return None
+        # Cold start: no db yet -> zero injection, no empty db creation and no
+        # error log (reviewer #3).
+        if not store.db_exists():
+            _last_recall["reason"] = "no_history"
             return None
         meta_recall = store.get_meta("recall_enabled", "on")
         if str(meta_recall).lower() in ("off", "false", "0", "no"):
@@ -319,10 +340,15 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
 
         terms = build_query_terms(ctx.user_text)
         cands: dict[int, dict] = {}
+        half_life = float(getattr(config, "recall_half_life_days", 90.0))
         if terms:
             for c in _text_candidates(conn, terms, epoch, dl):
+                # Decay text scores ONCE, before any image merge.
+                c["score"] = c["score"] * _decay(c["ts"], half_life, now)
                 cands[c["id"]] = c
         for c in _image_candidates(ctx, conn, epoch, dl, now):
+            # Image score already includes its own decay factor; never decay
+            # again after merging (reviewer #8a: double-decay of dual hits).
             if c["id"] in cands:
                 merged = cands[c["id"]]
                 reasons = [r for r in (merged.get("reason"), c.get("reason")) if r]
@@ -332,13 +358,11 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             else:
                 cands[c["id"]] = c
 
-        # Apply time decay to text scores and filter by conservative threshold.
+        # Filter by conservative threshold (no second decay here).
         ready: list[dict] = []
         for c in cands.values():
             if dl.expired():
                 break
-            if "hits" in c:  # text candidate
-                c["score"] = c["score"] * _decay(c["ts"], float(getattr(config, "recall_half_life_days", 90.0)), now)
             if c["score"] >= _RECALL_SCORE_THRESHOLD:
                 ready.append(c)
         ready.sort(key=lambda x: (x["score"], x["ts"]), reverse=True)
@@ -353,8 +377,11 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             _last_recall["reason"] = "below_threshold"
             return None
         block_text = _format_block(ready, dl)
-        if not block_text or dl.expired():
-            _last_recall["reason"] = "deadline_or_empty"
+        if not block_text:
+            _last_recall["reason"] = "empty_budget"
+            return None
+        if dl.expired():
+            _last_recall["reason"] = "deadline"
             return None
         _last_recall["injected"] = True
         logger.info(
@@ -376,4 +403,5 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
 
 def get_last_recall() -> dict:
     """Return a copy of the last recall snapshot (no user content in INFO logs)."""
-    return dict(_last_recall)
+    snapshot = _last_recall
+    return dict(snapshot)

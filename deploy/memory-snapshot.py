@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sqlite3
 import sys
 import tempfile
+
+_INSTANCE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _iter_stores(data_root: str, instance: str | None):
@@ -46,7 +49,11 @@ def snapshot_one(db_path: str) -> bool:
     fd, tmp_path = tempfile.mkstemp(prefix=".memory.db.snapshot.tmp.", dir=directory)
     os.close(fd)
     try:
-        src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
+        # Plain connect (matches memory_store.create_snapshot): a URI with an
+        # unescaped path breaks on '?'/'#'/spaces, and a read-only connection
+        # cannot checkpoint a WAL that lacks -shm. VACUUM INTO reads committed
+        # state consistently without modifying the source.
+        src = sqlite3.connect(db_path, timeout=30.0)
         try:
             # VACUUM INTO cannot target an existing file; the temp file from
             # mkstemp exists, so remove it first and let VACUUM INTO create it.
@@ -81,14 +88,21 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--all", action="store_true", help="snapshot every instance")
     args = parser.parse_args(argv)
 
+    if args.instance and not _INSTANCE_RE.match(args.instance):
+        print(f"invalid --instance: {args.instance!r}", file=sys.stderr)
+        return 2
     made = 0
+    failed = 0
     for name, db_path in _iter_stores(args.data_root, args.instance):
         try:
             if snapshot_one(db_path):
                 made += 1
         except Exception as exc:  # noqa: BLE001 - never abort other instances
+            failed += 1
             print(f"snapshot failed for {name}: {exc}", file=sys.stderr)
-            return 1
+    if failed:
+        print(f"snapshot completed with {failed} failure(s)", file=sys.stderr)
+        return 1
     return 0
 
 

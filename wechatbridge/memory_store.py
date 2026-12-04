@@ -50,10 +50,19 @@ _registry: dict[int, sqlite3.Connection] = {}
 _migration_locks: dict[str, threading.Lock] = {}
 _migration_locks_guard = threading.Lock()
 
-# Process-wide monotonic epoch floor, keyed by instance. Set synchronously by
-# the serial worker on /new|/clear so the very next message (recall + ingest in
-# other threads) already sees the new epoch even if the async db write lagged
-# or was dropped. NEVER persisted; a restart re-derives from meta['epoch'].
+# Monotonic connection generation: close_all_memory_connections() bumps it so
+# every other thread's cached per-thread slots are deemed stale and rebuilt on
+# next use. Without this, a thread handed a connection that was closed by
+# teardown would raise ProgrammingError on its next statement.
+_conn_generation = 0
+_conn_generation_lock = threading.Lock()
+
+# Process-wide monotonic epoch floor, keyed by the ABSOLUTE db path (never by
+# instance name: two instances may share a process but must never share a
+# floor). Set synchronously by the serial worker on /new|/clear so the very
+# next message (recall + ingest in other threads) already sees the new epoch
+# even if the async db write lagged or was dropped. NEVER persisted;
+# setup_memory() seeds it from meta['epoch'] when the db already exists.
 _epoch_floor_lock = threading.Lock()
 _epoch_floors: dict[str, int] = {}
 
@@ -100,10 +109,15 @@ def fts_trigram_available() -> bool:
 # Per-thread connection management
 # ---------------------------------------------------------------------------
 def _thread_conns() -> OrderedDict:
+    with _conn_generation_lock:
+        gen = _conn_generation
     slots = getattr(_tls, "conns", None)
-    if slots is None:
+    if slots is None or getattr(_tls, "conn_gen", -1) != gen:
+        # Either first use in this thread, or teardown closed every connection
+        # (generation advanced) -> discard the stale slots before reuse.
         slots = OrderedDict()
         _tls.conns = slots
+        _tls.conn_gen = gen
     return slots
 
 
@@ -126,11 +140,15 @@ def _connect(db_path: str) -> sqlite3.Connection:
 
 
 def get_connection(db_path: str | None = None) -> sqlite3.Connection:
-    """Return this thread's connection for *db_path* (created + migrated once)."""
+    """Return this thread's connection for *db_path* (created + migrated once).
+
+    ``db_path=None`` ALWAYS resolves the current instance path at call time —
+    there is no thread-local ``current_db`` that could leak a previous
+    instance's connection across a hot reload.
+    """
     if db_path is None:
-        db_path = getattr(_tls, "current_db", None) or db_path_for_instance()
+        db_path = db_path_for_instance()
     abs_path = os.path.abspath(db_path)
-    _tls.current_db = abs_path
     slots = _thread_conns()
     conn = slots.get(abs_path)
     if conn is not None:
@@ -151,10 +169,17 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
 
 
 def close_all_memory_connections() -> None:
-    """Close every registered connection (used by teardown / tests)."""
+    """Close every registered connection (used by teardown / tests).
+
+    Advances the global generation so OTHER threads' cached slots are also
+    invalidated on their next ``_thread_conns()`` call (not just this thread).
+    """
+    global _conn_generation
     with _registry_lock:
         conns = list(_registry.values())
         _registry.clear()
+    with _conn_generation_lock:
+        _conn_generation += 1
     for conn in conns:
         try:
             conn.close()
@@ -163,18 +188,25 @@ def close_all_memory_connections() -> None:
     slots = getattr(_tls, "conns", None)
     if slots is not None:
         slots.clear()
-    if hasattr(_tls, "current_db"):
-        delattr(_tls, "current_db")
+        _tls.conn_gen = _conn_generation
 
 
 # ---------------------------------------------------------------------------
 # Paths and schema
 # ---------------------------------------------------------------------------
 def memory_dir(instance: str | None = None) -> str:
-    inst = instance if instance is not None else getattr(config, "instance", "default")
+    if instance is None:
+        # Single source of truth: the config instance_path helper (which also
+        # honours any patched ``config.instance`` at call time).
+        return config.instance_path("memory")
     return os.path.join(
-        os.path.expanduser("~"), ".local", "share", "wechatbridge", inst, "memory"
+        os.path.expanduser("~"), ".local", "share", "wechatbridge", instance, "memory"
     )
+
+
+def db_exists(instance: str | None = None) -> bool:
+    """True iff the instance's memory.db file exists (no side effects)."""
+    return os.path.isfile(db_path_for_instance(instance))
 
 
 def db_path_for_instance(instance: str | None = None) -> str:
@@ -285,12 +317,28 @@ def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
             return
         if ver == SCHEMA_VERSION:
             # Still ensure FTS DDL exists if it became available after a prior
-            # LIKE-mode creation (harmless IF NOT EXISTS).
+            # LIKE-mode creation (harmless IF NOT EXISTS). When we are the ones
+            # that just created the virtual table over a db that already has
+            # historical turns, its shadow index is empty: rebuild it so the
+            # history becomes searchable AND subsequent DELETE triggers no
+            # longer raise "database disk image is malformed" (oracle M1/S2).
             if probe_fts5_trigram():
+                had_fts = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns_fts'"
+                ).fetchone() is not None
                 try:
                     conn.executescript(_FTS_DDL)
                 except sqlite3.OperationalError:
                     pass
+                has_fts = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns_fts'"
+                ).fetchone() is not None
+                if not had_fts and has_fts:
+                    try:
+                        if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone():
+                            conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('rebuild')")
+                    except sqlite3.Error:
+                        pass
             return
         # ver == 0: create schema. executescript() issues an implicit COMMIT,
         # so group the DDL into single script strings rather than nesting an
@@ -312,7 +360,6 @@ def init_db(db_path: str | None = None) -> str:
     parent = os.path.dirname(abs_path)
     os.makedirs(parent, exist_ok=True)
     os.chmod(parent, 0o700)
-    _tls.current_db = abs_path
     conn = get_connection(abs_path)
     try:
         os.chmod(abs_path, 0o600)
@@ -427,23 +474,23 @@ def evict_media_lru(media_dir: str, conn: sqlite3.Connection | None = None) -> i
         return 0
     evicted = 0
     rows = conn.execute(
-        "SELECT sha256, rel_path FROM media WHERE rel_path != '' ORDER BY last_used ASC, first_seen ASC"
+        "SELECT sha256, rel_path, size FROM media WHERE rel_path != '' "
+        "ORDER BY last_used ASC, first_seen ASC"
     ).fetchall()
-    for sha256, rel in rows:
+    for sha256, rel, db_size in rows:
         if total <= cap:
             break
         fpath = os.path.join(media_dir, rel)
-        try:
-            fsize = os.path.getsize(fpath)
-        except OSError:
-            fsize = 0
         try:
             if os.path.isfile(fpath):
                 os.unlink(fpath)
         except OSError:
             continue
+        # Always decrement by the DB-recorded size (same basis as `total`), and
+        # clear rel_path in the same statement, so `total` and the DB cannot
+        # diverge when a disk file is missing (oracle/reviewer LRU finding).
         conn.execute("UPDATE media SET rel_path = '' WHERE sha256 = ?", (sha256,))
-        total -= fsize
+        total -= int(db_size or 0)
         evicted += 1
     return evicted
 
@@ -467,30 +514,68 @@ def set_meta(key: str, value: str, conn: sqlite3.Connection | None = None) -> No
     )
 
 
+def _floor_key(conn: sqlite3.Connection | None = None) -> str:
+    """Absolute db path used as the epoch-floor key (never an instance name)."""
+    if conn is not None:
+        try:
+            rows = conn.execute("PRAGMA database_list").fetchall()
+            for row in rows:
+                # row = (seq, name, file); the main db is name == 'main'.
+                if row[1] == "main" and row[2]:
+                    return os.path.abspath(row[2])
+        except sqlite3.Error:
+            pass
+    return os.path.abspath(db_path_for_instance())
+
+
 def current_epoch(conn: sqlite3.Connection | None = None) -> int:
-    """Monotonic epoch: max(persisted db epoch, in-process floor)."""
-    inst = getattr(config, "instance", "default")
+    """Monotonic epoch: max(persisted db epoch, in-process floor for THIS db)."""
+    key = _floor_key(conn)
     with _epoch_floor_lock:
-        floor = _epoch_floors.get(inst, 0)
+        floor = _epoch_floors.get(key, 0)
     return max(get_epoch(conn), floor)
 
 
 def bump_epoch_floor(instance: str | None = None) -> int:
-    """Advance the in-process epoch floor immediately (no disk I/O)."""
-    inst = instance if instance is not None else getattr(config, "instance", "default")
+    """Advance the in-process epoch floor immediately (PURE memory, no SQLite I/O).
+
+    The caller (synchronous post-run hook) must never open a db. If this is
+    the first bump for a db, the floor starts from the best value already known
+    in memory (0 -> treated as epoch 1 by callers); ``setup_memory`` seeds the
+    persisted value in a worker thread at startup when the db exists.
+    """
+    key = _floor_key(None) if instance is None else os.path.abspath(
+        db_path_for_instance(instance)
+    )
     with _epoch_floor_lock:
-        cur = _epoch_floors.get(inst, 0)
+        cur = _epoch_floors.get(key, 0)
         if cur <= 0:
-            cur = get_epoch()
+            # Unset floor: the baseline epoch is 1 (a fresh db seeds meta.epoch
+            # to 1), so the first boundary must advance to 2.
+            cur = 1
         cur += 1
-        _epoch_floors[inst] = cur
+        _epoch_floors[key] = cur
         return cur
 
 
-def reset_epoch_floor(instance: str | None = None) -> None:
-    inst = instance if instance is not None else getattr(config, "instance", "default")
+def seed_epoch_floor(db_path: str | None = None) -> None:
+    """Initialise the floor from a persisted epoch (worker thread / db only).
+
+    Called by ``setup_memory`` (already in ``asyncio.to_thread``) when the db
+    already exists; never raises if the floor was advanced concurrently.
+    """
+    key = os.path.abspath(db_path or db_path_for_instance())
+    persisted = get_epoch(get_connection(key))
     with _epoch_floor_lock:
-        _epoch_floors.pop(inst, None)
+        cur = _epoch_floors.get(key, 0)
+        if persisted > cur:
+            _epoch_floors[key] = persisted
+
+
+def reset_epoch_floor(instance: str | None = None) -> None:
+    key = os.path.abspath(db_path_for_instance(instance))
+    with _epoch_floor_lock:
+        _epoch_floors.pop(key, None)
 
 
 def get_epoch(conn: sqlite3.Connection | None = None) -> int:
@@ -550,28 +635,34 @@ def forget_turns(turn_ids: list[int], conn: sqlite3.Connection | None = None) ->
 def wipe_memory(conn: sqlite3.Connection | None = None) -> None:
     """Clear all memory rows (NOT the db file, NOT the epoch).
 
-    Clears ``turns`` / ``turn_media`` / ``media`` / ``turns_fts`` / ``embeddings``
-    inside one transaction and deletes ``memory/media/*`` disk files, while
-    keeping ``meta['epoch']`` monotonic. This avoids cross-thread
-    ``ProgrammingError`` from closing/replacing the db file and epoch rollback.
+    Deletes ``turns`` / ``turn_media`` / ``media`` / ``embeddings`` in one
+    transaction. The AFTER DELETE trigger on ``turns`` keeps the external
+    content FTS index in sync — NEVER issue ``DELETE FROM turns_fts`` directly
+    (that desynchronises the shadow index and raises "database disk image is
+    malformed" on the next delete; oracle M1/S2). The media directory to clean
+    on disk is derived from *conn*'s own db path, not the global instance.
     """
     conn = conn or get_connection()
+    # Derive the media root from this connection's db file before deleting.
+    db_file = ""
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                db_file = row[2]
+                break
+    except sqlite3.Error:
+        pass
     conn.execute("BEGIN IMMEDIATE")
     try:
         for table in ("turn_media", "turns", "media", "embeddings"):
             conn.execute(f"DELETE FROM {table}")
-        try:
-            conn.execute("DELETE FROM turns_fts")
-        except sqlite3.OperationalError:
-            pass  # LIKE-mode db has no FTS table
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
         raise
     # Disk cleanup outside the transaction (best-effort).
-    base = memory_dir()
-    media_root = os.path.join(base, "media")
-    if os.path.isdir(media_root):
+    media_root = os.path.join(os.path.dirname(db_file), "media") if db_file else ""
+    if media_root and os.path.isdir(media_root):
         for root, _dirs, files in os.walk(media_root):
             for fn in files:
                 try:

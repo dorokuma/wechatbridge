@@ -159,8 +159,17 @@ def _current_rec():
 
 
 def _is_success_card(res) -> bool:
-    """True only for a non-error backend card (not ImportError / 🔴 error)."""
-    return isinstance(res, str) and bool(res) and not res.lstrip().startswith("🔴")
+    """True only for a non-error backend card.
+
+    Rejects both 🔴 error cards and 🟡 warning cards (oracle O2): neither may
+    advance the epoch boundary. Also rejects non-str / empty results.
+    """
+    return (
+        isinstance(res, str)
+        and bool(res)
+        and not res.lstrip().startswith("🔴")
+        and not res.lstrip().startswith("🟡")
+    )
 
 
 def _memory_disabled_card() -> str:
@@ -233,15 +242,19 @@ async def _cmd_recall(args: str):
     from .memory import last_recall, recall_status, set_recall_enabled
 
     sub = args.strip().lower()
-    if sub == "on":
-        await asyncio.to_thread(set_recall_enabled, True)
-        return format_ok("自动召回已开启")
-    if sub == "off":
-        await asyncio.to_thread(set_recall_enabled, False)
-        return format_ok("自动召回已关闭")
-    if sub == "last":
-        return _fmt_last_recall(await asyncio.to_thread(last_recall))
-    return _fmt_recall_status(await asyncio.to_thread(recall_status))
+    try:
+        if sub == "on":
+            await asyncio.to_thread(set_recall_enabled, True)
+            return format_ok("自动召回已开启")
+        if sub == "off":
+            await asyncio.to_thread(set_recall_enabled, False)
+            return format_ok("自动召回已关闭")
+        if sub == "last":
+            return _fmt_last_recall(await asyncio.to_thread(last_recall))
+        return _fmt_recall_status(await asyncio.to_thread(recall_status))
+    except Exception:
+        logger.warning("/recall failed (isolated)")
+        return format_error("记忆操作失败", "读取召回状态时出错，请稍后重试。")
 
 
 async def _cmd_memory(client, args: str, context_token: str):
@@ -249,6 +262,14 @@ async def _cmd_memory(client, args: str, context_token: str):
     cfg = _facade("config", _ORIG_CONFIG)
     if not getattr(cfg, "memory_enabled", False):
         return _memory_disabled_card()
+    try:
+        return await _cmd_memory_inner(client, args, context_token, cfg)
+    except Exception:
+        logger.warning("/memory failed (isolated)")
+        return format_error("记忆操作失败", "执行记忆操作时出错，请稍后重试。")
+
+
+async def _cmd_memory_inner(client, args: str, context_token: str, cfg):
     from .memory import memory_forget, memory_stats
 
     parts = args.strip().split(maxsplit=1)

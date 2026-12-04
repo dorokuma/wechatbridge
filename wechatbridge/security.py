@@ -431,8 +431,8 @@ def redact_sensitive_text(text: str, session_dir: str = "") -> str:
                         data = f.read(65536).strip()
                 except OSError:
                     continue
-            if len(data) >= 6 and data.decode("utf-8", "ignore") in out:
-                out = out.replace(data.decode("utf-8", "ignore"), "[REDACTED]")
+            decoded = data.decode("utf-8", "ignore").strip()
+            if len(decoded) >= 6 and decoded in out: out = out.replace(decoded, "[REDACTED]")
     except Exception:
         pass
     try:
