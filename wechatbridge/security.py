@@ -85,6 +85,8 @@ _SENSITIVE_ARTIFACT_FILE_NAMES = frozenset({
     "settings.json",
     "ilink_state.json",
     ".env",
+    "memory.db",
+    "memory.db.snapshot",
 })
 
 
@@ -109,6 +111,7 @@ _SENSITIVE_ARTIFACT_PREFIXES = (
     "claude.md",
     "settings.json",
     "ilink_state.json",
+    "memory.db",
     "id_rsa",
     "id_ed25519",
 )
@@ -346,6 +349,99 @@ def _existing_dsh_session_id_paths() -> list:
     return out
 
 
+def _collect_secret_file_paths(sess_real: str) -> list:
+    """Collect the credential / state file paths to scan (pure, read-only).
+
+    This is the path-construction half of ``_matches_session_secret_content``
+    factored out verbatim so ``redact_sensitive_text`` can reuse the exact same
+    dual-root credential set. The ``_host_home()`` + ``expanduser("~")``
+    deduplicated roots are a red line and are preserved unchanged.
+    """
+    secret_files: list = []
+    if sess_real:
+        secret_files += [
+            os.path.join(sess_real, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+            os.path.join(sess_real, ".gemini", "antigravity-oauth-token"),
+            os.path.join(sess_real, ".grok", "auth.json"),
+            os.path.join(sess_real, ".codex", "auth.json"),
+            os.path.join(sess_real, "prefs.json"),
+            os.path.join(sess_real, ".codex_thread_id"),
+            os.path.join(sess_real, "grok_persona.txt"),
+            os.path.join(sess_real, "pig_persona.txt"),
+            os.path.join(sess_real, ".pig", "agent", "auth.json"),
+            os.path.join(sess_real, ".pig", "agent", "models.json"),
+            os.path.join(sess_real, ".pig", "agent", "settings.json"),
+            os.path.join(sess_real, ".pig", "agent", "runtime_prompt.txt"),
+            os.path.join(sess_real, ".gemini", "GEMINI.md"),
+            os.path.join(sess_real, "GEMINI.md"),
+            os.path.join(sess_real, "AGENTS.md"),
+        ]
+        secret_files.extend(_existing_dsh_session_id_paths())
+    host_home = _host_home()
+    secret_files.append(os.path.join(host_dsh_home(), ".credentials.yaml"))
+    secret_files.append(os.path.join(host_home, ".grok", "auth.json"))
+    secret_files.append(os.path.join(host_home, ".codex", "auth.json"))
+    # Dual-root (dedup) agy OAuth token + pig/pi credential scan — unchanged.
+    token_roots = [host_home]
+    env_home = os.path.expanduser("~")
+    if env_home and env_home not in token_roots:
+        token_roots.append(env_home)
+    for token_root in token_roots:
+        secret_files.append(
+            os.path.join(
+                token_root, ".gemini", "antigravity-cli", "antigravity-oauth-token"
+            )
+        )
+        secret_files.append(os.path.join(token_root, ".pig", "agent", "auth.json"))
+        secret_files.append(os.path.join(token_root, ".pi", "agent", "auth.json"))
+    return secret_files
+
+
+def redact_sensitive_text(text: str, session_dir: str = "") -> str:
+    """Redact live keys and verbatim credential bytes from free text.
+
+    Reuses the exact same credential file set / ``_CRED_FILE_CACHE`` as the
+    artifact scanner, plus ``_sanitize_prompt_at_paths`` to neutralise ``@``
+    mentions of sensitive artifacts. Best-effort: a redaction failure must never
+    crash the ingest path.
+    """
+    if not text:
+        return text
+    out = _redact_live_key(text)
+    sess_real = ""
+    if session_dir:
+        try:
+            sess_real = os.path.realpath(session_dir)
+        except OSError:
+            sess_real = ""
+    try:
+        for sf in _collect_secret_file_paths(sess_real):
+            try:
+                ss = os.stat(sf)
+            except OSError:
+                continue
+            if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0 or ss.st_size > 256 * 1024:
+                continue
+            hit, val = _ordered_cache_get(_CRED_FILE_CACHE, sf, _CRED_FILE_CACHE_MAX)
+            if hit and val[0] == _stat_sig(ss):
+                data = val[1]
+            else:
+                try:
+                    with open(sf, "rb") as f:
+                        data = f.read(65536).strip()
+                except OSError:
+                    continue
+            if len(data) >= 6 and data.decode("utf-8", "ignore") in out:
+                out = out.replace(data.decode("utf-8", "ignore"), "[REDACTED]")
+    except Exception:
+        pass
+    try:
+        out = _sanitize_prompt_at_paths(out, session_dir or os.getcwd())
+    except Exception:
+        pass
+    return out
+
+
 def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool:
     """Return True if *candidate_real* contains the raw bytes of any session
     credential / state file (defending against copy/rename to an innocent filename
@@ -435,57 +531,7 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
         # Whole-file verbatim copy check keeps its historical 256KiB budget.
         return False
 
-    secret_files = []
-    if sess_real:
-        secret_files += [
-            os.path.join(sess_real, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-            os.path.join(sess_real, ".gemini", "antigravity-oauth-token"),
-            os.path.join(sess_real, ".grok", "auth.json"),
-            os.path.join(sess_real, ".codex", "auth.json"),
-            os.path.join(sess_real, "prefs.json"),
-            os.path.join(sess_real, ".codex_thread_id"),
-            os.path.join(sess_real, "grok_persona.txt"),
-            os.path.join(sess_real, "pig_persona.txt"),
-            os.path.join(sess_real, ".pig", "agent", "auth.json"),
-            os.path.join(sess_real, ".pig", "agent", "models.json"),
-            os.path.join(sess_real, ".pig", "agent", "settings.json"),
-            os.path.join(sess_real, ".pig", "agent", "runtime_prompt.txt"),
-            os.path.join(sess_real, ".gemini", "GEMINI.md"),
-            os.path.join(sess_real, "GEMINI.md"),
-            os.path.join(sess_real, "AGENTS.md"),
-        ]
-        # Real dsh persistent session id lives under the bridge-private dsh
-        # state root (outside child cwd, see get_dsh_private_dir). Read-only
-        # discovery avoids resolve_workspace_dir's mkdir/chmod side effects.
-        secret_files.extend(_existing_dsh_session_id_paths())
-    # Machine-wide host credentials — independent of session dir: the dsh
-    # child reads the host DSH_HOME, and grok/codex children read the host
-    # ~/.grok / ~/.codex (same UID as the bridge).
-    host_home = _host_home()
-    secret_files.append(os.path.join(host_dsh_home(), ".credentials.yaml"))
-    secret_files.append(os.path.join(host_home, ".grok", "auth.json"))
-    secret_files.append(os.path.join(host_home, ".codex", "auth.json"))
-    # Host agy OAuth token (agy.py copies it from this exact path into each
-    # per-user session; a verbatim host copy under an innocent name must
-    # still be blocked even when the session copy never got created).
-    # agy.py resolves the source via os.path.expanduser("~") (HOME-based),
-    # which differs from host_home when WECHATBRIDGE_HOST_HOME is overridden
-    # — so cover BOTH roots, deduplicated, regardless of which env var is set.
-    token_roots = [host_home]
-    env_home = os.path.expanduser("~")
-    if env_home and env_home not in token_roots:
-        token_roots.append(env_home)
-    for token_root in token_roots:
-        secret_files.append(
-            os.path.join(
-                token_root, ".gemini", "antigravity-cli", "antigravity-oauth-token"
-            )
-        )
-        # Host pig/pi credentials live at ~/.pig/agent/auth.json (native pig)
-        # and ~/.pi/agent/auth.json (PIG_USE_PI_DIRS=1 wrapped builds); both
-        # are covered under the same dual-root scan as the agy token above.
-        secret_files.append(os.path.join(token_root, ".pig", "agent", "auth.json"))
-        secret_files.append(os.path.join(token_root, ".pi", "agent", "auth.json"))
+    secret_files = _collect_secret_file_paths(sess_real)
     # Resolve the ACTUAL existing credential set and its content digest. Any
     # host/session credential rotation, addition or removal changes this digest
     # and invalidates the whole-file clean cache immediately. All stat/read and

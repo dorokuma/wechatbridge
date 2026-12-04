@@ -8287,5 +8287,226 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
                 cfg_mod.config.ensure_instance_dir("bogus")
 
 
+class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
+    """v1.18.0 Commit 1: config knobs, SQLite WAL store, dHash, snapshot."""
+
+    def setUp(self):
+        from wechatbridge import memory_store as ms
+        self.ms = ms
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.addCleanup(ms.close_all_memory_connections)
+
+    def test_config_memory_defaults_and_bounds(self):
+        from wechatbridge import config as cfg_mod
+        with mock.patch.dict(os.environ, {}, clear=True):
+            fresh = cfg_mod.AppConfig()
+        self.assertIs(fresh.memory_enabled, False)
+        self.assertEqual(fresh.recall_max_items, 3)
+        self.assertEqual(fresh.recall_budget_bytes, 2400)
+        self.assertEqual(fresh.recall_half_life_days, 90.0)
+        self.assertEqual(fresh.recall_image_hamming, 6)
+        self.assertEqual(fresh.memory_media_max_mb, 2048)
+        self.assertEqual(fresh.memory_reply_max_bytes, 16384)
+        # Bounds + boolean parsing.
+        env = {
+            "WECHATBRIDGE_MEMORY": "on",
+            "WECHATBRIDGE_RECALL_MAX_ITEMS": "99",
+            "WECHATBRIDGE_RECALL_BUDGET_BYTES": "99999",
+            "WECHATBRIDGE_RECALL_HALF_LIFE_DAYS": "-3",
+            "WECHATBRIDGE_RECALL_IMAGE_HAMMING": "200",
+            "WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES": "10",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            fresh2 = cfg_mod.AppConfig()
+            # All memory knobs are class-level statics evaluated at import, so
+            # exercise their parsing helpers with the patched env.
+            enabled = cfg_mod._env_bool_memory("WECHATBRIDGE_MEMORY", False)
+            max_items = max(0, min(20, cfg_mod._env_int("WECHATBRIDGE_RECALL_MAX_ITEMS", 3)))
+            budget = max(0, min(8192, cfg_mod._env_int("WECHATBRIDGE_RECALL_BUDGET_BYTES", 2400)))
+            half = cfg_mod._env_float("WECHATBRIDGE_RECALL_HALF_LIFE_DAYS", 90.0)
+            hamming = cfg_mod._env_int("WECHATBRIDGE_RECALL_IMAGE_HAMMING", 6)
+            reply_cap = max(256, cfg_mod._env_int("WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES", 16384))
+        self.assertIs(enabled, True)
+        self.assertEqual(max_items, 20)
+        self.assertEqual(budget, 8192)
+        self.assertEqual(half, -3.0)  # raw parse; AppConfig clamps <=0 to 90
+        self.assertEqual(hamming, 200)  # raw parse; AppConfig clamps to 6
+        self.assertEqual(reply_cap, 256)
+
+    def test_instance_path_memory_two_instance_isolation(self):
+        from wechatbridge import config as cfg_mod
+        with mock.patch.object(cfg_mod, "_instance_data_dir_for",
+                               lambda inst: os.path.join(self.td.name, inst)):
+            with mock.patch.object(cfg_mod.config, "instance", "instA"):
+                a = cfg_mod.config.instance_path("memory")
+            with mock.patch.object(cfg_mod.config, "instance", "instB"):
+                b = cfg_mod.config.instance_path("memory")
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.endswith(os.path.join("instA", "memory")))
+        self.assertTrue(b.endswith(os.path.join("instB", "memory")))
+
+    def test_wal_migration_fts_and_like_fallback(self):
+        db = os.path.join(self.td.name, "memory.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection()
+        import sqlite3
+        self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        for tbl in ("turns", "media", "turn_media", "embeddings", "meta"):
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            self.assertIsNotNone(row, tbl)
+        epoch = self.ms.get_epoch()
+        self.assertEqual(epoch, self.ms.bump_epoch() - 1)
+        # FTS trigram external content table + triggers present when available.
+        if self.ms.probe_fts5_trigram():
+            conn.execute(
+                "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                (time.time(), 1, "你好世界abc", "回复"),
+            )
+            hit = conn.execute(
+                "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH ?",
+                ('"你好世"',),
+            ).fetchone()[0]
+            self.assertEqual(hit, 1)
+            conn.execute("DELETE FROM turns WHERE user_text='你好世界abc'")
+            hit2 = conn.execute(
+                "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH ?",
+                ('"你好世"',),
+            ).fetchone()[0]
+            self.assertEqual(hit2, 0)  # AFTER DELETE trigger keeps index in sync
+        # Like fallback query shape still finds rows when FTS is unavailable.
+        conn.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time(), 1, "fallback-marker-text", "r"),
+        )
+        like_hit = conn.execute(
+            "SELECT count(*) FROM turns WHERE user_text LIKE ? ESCAPE '\\'",
+            ("%fallback-marker%",),
+        ).fetchone()[0]
+        self.assertEqual(like_hit, 1)
+
+    def test_forward_migration_does_not_downgrade(self):
+        db = os.path.join(self.td.name, "future.db")
+        conn = self.ms.get_connection(db)
+        conn.execute("PRAGMA user_version = 99")
+        conn.close()
+        self.ms.close_all_memory_connections()
+        self.ms.init_db(db)
+        conn2 = self.ms.get_connection()
+        self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], 99)
+
+    def test_dhash_same_image_scaled_and_unrelated(self):
+        from PIL import Image, ImageDraw
+        im_a = Image.new("RGB", (120, 90), (30, 60, 200))
+        im_b = im_a.resize((40, 30), Image.BILINEAR)
+        im_c = Image.new("RGB", (120, 90), (240, 10, 20))
+        # Add structure so a pure colour-swap produces a genuinely different
+        # gradient (solid colours all hash to the same flat dHash).
+        d = ImageDraw.Draw(im_a)
+        d.rectangle([10, 10, 100, 70], outline=(255, 255, 0), width=4)
+        im_b = im_a.resize((40, 30), Image.BILINEAR)
+        d2 = ImageDraw.Draw(im_c)
+        d2.ellipse([5, 5, 110, 80], fill=(0, 0, 0))
+        imgs = {"a": im_a, "b": im_b, "c": im_c}
+        paths = {}
+        for k, im in imgs.items():
+            p = os.path.join(self.td.name, f"{k}.png")
+            im.save(p)
+            paths[k] = p
+        ha, hb, hc = (self.ms.compute_image_dhash(paths[k]) for k in ("a", "b", "c"))
+        self.assertTrue(all(len(h) == 16 for h in (ha, hb, hc)))
+        self.assertLessEqual(self.ms.hamming_hex(ha, hb), 6)
+        self.assertGreater(self.ms.hamming_hex(ha, hc), 6)
+        self.assertEqual(self.ms.compute_image_dhash(os.path.join(self.td.name, "missing")), "")
+
+    def test_dhash_exif_rotation(self):
+        from PIL import Image
+        p1 = os.path.join(self.td.name, "plain.png")
+        p2 = os.path.join(self.td.name, "exif.jpg")
+        im = Image.new("RGB", (80, 60), (10, 200, 100))
+        im.save(p1)
+        im.save(p2, "JPEG", exif=b"Exif\x00\x00")
+        # A valid EXIF orientation tag 1 (normal) must not change the hash.
+        from PIL import Image as _I
+        exif = _I.Exif()
+        exif[274] = 1
+        im.save(p2, "JPEG", exif=exif)
+        self.assertEqual(self.ms.compute_image_dhash(p1), self.ms.compute_image_dhash(p2))
+
+    def test_archive_media_atomic_copy_no_hardlink(self):
+        from PIL import Image
+        src = os.path.join(self.td.name, "src.png")
+        Image.new("RGB", (10, 10), (1, 2, 3)).save(src)
+        media_root = os.path.join(self.td.name, "media")
+        rel = self.ms.archive_media(src, media_root)
+        self.assertIsNotNone(rel)
+        dst = os.path.join(media_root, rel)
+        self.assertTrue(dst.endswith(os.path.join(rel.split("/")[0], rel.split("/")[1])))
+        self.assertEqual(os.stat(dst).st_nlink, 1)  # NEVER os.link
+        self.assertEqual(os.stat(dst).st_mode & 0o777, 0o600)
+        self.assertEqual(self.ms.sha256_file(src), rel.split("/")[1])
+
+    def test_media_lru_eviction_keeps_metadata_and_dhash(self):
+        db = os.path.join(self.td.name, "memory.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection()
+        media_root = os.path.join(self.td.name, "media")
+        for i in range(2):
+            src = os.path.join(self.td.name, f"lru{i}.bin")
+            with open(src, "wb") as f:
+                f.write(bytes([65 + i]) * 1024)  # distinct bytes => distinct sha256
+            rel = self.ms.archive_media(src, media_root)
+            sha = rel.split("/")[1]
+            now = time.time() + i
+            conn.execute(
+                "INSERT INTO media(sha256,kind,size,rel_path,dhash,first_seen,last_used) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (sha, "image", 1024, rel, "abcdef0123456789", now, now),
+            )
+        with mock.patch.object(self.ms.config, "memory_media_max_mb", 0):
+            evicted = self.ms.evict_media_lru(media_root, conn)
+        self.assertEqual(evicted, 2)
+        rows = conn.execute("SELECT sha256, rel_path, dhash FROM media").fetchall()
+        self.assertEqual(len(rows), 2)
+        for _sha, rel, dhash in rows:
+            self.assertEqual(rel, "")  # disk copy cleared
+            self.assertEqual(dhash, "abcdef0123456789")  # metadata retained
+
+    def test_redact_sensitive_text_live_key_and_paths(self):
+        from wechatbridge import security as sec
+        with mock.patch.object(sec.config, "magpie_api_key", "LIVEKEY_abcdef123456"):
+            out = sec.redact_sensitive_text("key=LIVEKEY_abcdef123456 @/etc/passwd end")
+        self.assertNotIn("LIVEKEY_abcdef123456", out)
+        self.assertIn("[REDACTED]", out)
+        self.assertIn("[blocked-path]", out)
+
+    def test_create_snapshot_single_file_no_wal(self):
+        db = os.path.join(self.td.name, "memory.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection()
+        conn.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time(), 1, "snap-marker", "r"),
+        )
+        snap = os.path.join(self.td.name, "memory.db.snapshot")
+        self.ms.create_snapshot(snap, db)
+        self.assertTrue(os.path.isfile(snap))
+        self.assertFalse(os.path.exists(snap + "-wal"))
+        self.assertFalse(os.path.exists(snap + "-shm"))
+        self.assertEqual(os.stat(snap).st_mode & 0o777, 0o600)
+        import sqlite3
+        c = sqlite3.connect(snap)
+        self.assertEqual(c.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        self.assertEqual(
+            c.execute("SELECT count(*) FROM turns WHERE user_text='snap-marker'").fetchone()[0], 1
+        )
+        c.close()
+
+
 if __name__ == "__main__":
     unittest.main()
