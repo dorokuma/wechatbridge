@@ -8612,6 +8612,94 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         )
         c.close()
 
+    def test_teardown_during_connect_does_not_publish_stale_migration(self):
+        """reviewer-r5: pair generation bump + migrated wipe atomically.
+
+        get_connection() must capture the connection's generation BEFORE
+        _connect(). If close_all_memory_connections() tears down while the
+        fresh connection is being opened, that captured generation is stale
+        and _mark_migrated() must refuse to publish the path as migrated.
+        Under the old code _migrate() read the generation AFTER _connect(),
+        saw the post-teardown value, and wrongly cached the stale path as
+        healthy -- so a later reopen skipped migration entirely.
+        """
+        ms = self.ms
+        db = os.path.join(self.td.name, "teardown_race.db")
+        abs_path = os.path.abspath(db)
+        orig_connect = ms._connect
+        fired = {"n": 0}
+
+        def racing_connect(path):
+            # Land teardown exactly once, between the generation sample in
+            # get_connection() and the real connection creation.
+            if path == db and fired["n"] == 0:
+                fired["n"] += 1
+                ms.close_all_memory_connections()
+            return orig_connect(path)
+
+        with mock.patch.object(ms, "_connect", side_effect=racing_connect):
+            conn = ms.get_connection(db)
+            # The connection opened AFTER teardown is healthy and migrated.
+            self.assertEqual(
+                conn.execute("PRAGMA user_version").fetchone()[0],
+                ms.SCHEMA_VERSION,
+            )
+
+        # The stale captured generation must have made _mark_migrated()
+        # refuse the write: the path is NOT cached as migrated.
+        with ms._migration_locks_guard:
+            self.assertNotIn(abs_path, ms._migrated_paths)
+
+        # Reopen (after the teardown invalidated thread-local slots) must
+        # migrate + publish normally -- no stale "already migrated" cache.
+        ms.close_all_memory_connections()
+        fresh = ms.get_connection(db)
+        self.assertEqual(
+            fresh.execute("PRAGMA user_version").fetchone()[0],
+            ms.SCHEMA_VERSION,
+        )
+        with ms._migration_locks_guard:
+            self.assertIn(abs_path, ms._migrated_paths)
+
+        # Concurrent multi-threaded stress: many threads open the SAME db at
+        # once (first-open migration races on the per-path lock) and each uses
+        # its own thread-local connection. No global teardown runs during the
+        # storm -- teardown is GLOBAL by design and legitimately closes in-use
+        # connections, so a teardown-during-statement is not the invariant
+        # under test. The single teardown-during-connect race is covered
+        # deterministically above; here we assert get_connection is race-free
+        # across threads and every returned connection is usable.
+        import threading
+        errors = []
+        start = threading.Event()
+
+        def opener():
+            try:
+                start.wait(5)
+                for _ in range(25):
+                    c = ms.get_connection(db)
+                    self.assertEqual(c.execute("SELECT 1").fetchone()[0], 1)
+            except Exception as exc:  # pragma: no cover - failure evidence
+                errors.append(exc)
+
+        threads = [threading.Thread(target=opener) for _ in range(6)]
+        for t in threads:
+            t.start()
+        start.set()
+        for t in threads:
+            t.join(10)
+        for t in threads:
+            self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [], [repr(e) for e in errors])
+        # A teardown followed by a fresh open on the main thread is still
+        # fully usable after the concurrent storm.
+        ms.close_all_memory_connections()
+        final = ms.get_connection(db)
+        self.assertEqual(
+            final.execute("PRAGMA user_version").fetchone()[0],
+            ms.SCHEMA_VERSION,
+        )
+
 
 class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
     """v1.18.0 Commit 2: recall provider + async post-run ingest."""

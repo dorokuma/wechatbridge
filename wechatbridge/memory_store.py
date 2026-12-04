@@ -159,11 +159,12 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     conn = slots.get(abs_path)
     if conn is not None:
         return conn
-    # Snapshot the migrated flag under the SAME lock _is_migrated() uses, so
-    # the fast-path probe and _migrate()'s double-check agree. Another thread
-    # may migrate this db between this probe and the connection creation below;
-    # _migrate() then re-checks under the per-path lock before doing any work.
-    already_migrated = _is_migrated(abs_path)
+    # Capture THIS connection's generation from the thread-local that
+    # _thread_conns() just synchronized under _conn_generation_lock. If
+    # close_all_memory_connections() tears down while _connect() runs below,
+    # the global generation advances but this snapshot stays stale, so
+    # _mark_migrated() refuses to publish the now-dead connection as migrated.
+    conn_gen = getattr(_tls, "conn_gen", 0)
     conn = _connect(abs_path)
     slots[abs_path] = conn
     # Evict the least-recently-used connection if this thread holds too many.
@@ -175,11 +176,12 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
             pass
         with _registry_lock:
             _registry.pop(id(old_conn), None)
-    # Fast path: once this process has migrated this db there is nothing to
-    # check; _migrate() also double-checks under the per-path lock so racing
-    # first-open threads migrate it exactly once.
-    if not already_migrated:
-        _migrate(conn, abs_path)
+    # Check migration status AFTER connect + LRU registration, not before:
+    # a torn-down path must be re-migrated by the freshly opened connection.
+    # _migrate() double-checks under the per-path lock so racing first-open
+    # threads migrate it exactly once.
+    if not _is_migrated(abs_path):
+        _migrate(conn, abs_path, start_gen=conn_gen)
     return conn
 
 
@@ -193,10 +195,15 @@ def close_all_memory_connections() -> None:
     with _registry_lock:
         conns = list(_registry.values())
         _registry.clear()
-    with _migration_locks_guard:
-        _migrated_paths.clear()
-    with _conn_generation_lock:
+    # Pair the generation bump with the migrated-path wipe in ONE double-lock
+    # critical section, using the SAME lock order as _mark_migrated()
+    # (_conn_generation_lock -> _migration_locks_guard). Splitting the two
+    # guards let a migration observe a bumped generation with still-cached
+    # migrated paths (or vice versa); an atomic pair cannot be half-observed.
+    with _conn_generation_lock, _migration_locks_guard:
         _conn_generation += 1
+        _migrated_paths.clear()
+        new_gen = _conn_generation
     for conn in conns:
         try:
             conn.close()
@@ -205,7 +212,7 @@ def close_all_memory_connections() -> None:
     slots = getattr(_tls, "conns", None)
     if slots is not None:
         slots.clear()
-        _tls.conn_gen = _conn_generation
+        _tls.conn_gen = new_gen
 
 
 # ---------------------------------------------------------------------------
@@ -349,9 +356,15 @@ def _mark_migrated(abs_path: str, start_gen: int, fts_ok: bool) -> bool:
         return True
 
 
-def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
-    with _conn_generation_lock:
-        start_gen = _conn_generation
+def _migrate(
+    conn: sqlite3.Connection, abs_path: str, start_gen: int | None = None
+) -> None:
+    # start_gen is normally captured by get_connection() BEFORE _connect() so
+    # a teardown racing the connection open cannot be mistaken for a healthy
+    # migration. Direct callers may omit it; fall back to a locked read.
+    if start_gen is None:
+        with _conn_generation_lock:
+            start_gen = _conn_generation
     with _migration_lock(abs_path):
         # Real double-check: the unlocked get_connection() probe can go stale
         # while we waited on the per-path lock. Another thread may have
