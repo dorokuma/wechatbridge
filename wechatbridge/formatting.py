@@ -189,6 +189,11 @@ _KNOWN_BRIDGE_BUBBLE_TITLES: frozenset[str] = frozenset({
     "wechatbridge 支持指令 (pig)",
     "codex 可用模型", "codex 可用模型（参考）", "codex 的 agents",
     "可用模型 (pig)", "/add-dir 用法", "/persona 用法",
+    # v1.18.0 persistent-memory slash cards
+    "清空持久记忆确认", "用法错误", "记忆操作失败",
+    "持久记忆未启用", "持久记忆已清空", "已取消待确认的危险操作",
+    "自动召回状态", "最近一次召回", "持久记忆统计",
+    "自动召回已开启", "自动召回已关闭", "记忆删除完成",
 })
 
 

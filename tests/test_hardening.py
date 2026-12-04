@@ -8009,7 +8009,7 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
              mock.patch.object(self.mm, "load_prefs", return_value={}):
             self.mm.pending_confirm = p1
-            await self.mm._process_message_body(self._client(), msg)
+            await self.mm.process_message(self._client(), msg)
             # p1 consumed on confirm; p2 written during guard must survive.
             self.assertIs(self.mm.pending_confirm, p2)
             self.assertEqual(seen, ["rm -rf /tmp/A"])
@@ -8693,6 +8693,301 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
         conn = self.ms.get_connection()
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
         self.assertEqual(self.ms.get_epoch(), before)  # epoch never rolls back
+
+
+class TestV118MemorySlashAndE2ECommit3(unittest.IsolatedAsyncioTestCase):
+    """v1.18.0 Commit 3: /recall + /memory slash wiring, S3, E2E isolation."""
+
+    def setUp(self):
+        from wechatbridge import main as mm, memory as mem, memory_recall as rec
+        from wechatbridge import memory_store as ms, postrun, prompting, slash_meta as sm
+        self.mm, self.mem, self.rec, self.ms = mm, mem, rec, ms
+        self.postrun, self.prompting, self.sm = postrun, prompting, sm
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.db = os.path.join(self.td.name, "memory.db")
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        ms.init_db(self.db)
+        ms.get_connection(self.db)
+        prompting.clear_context_providers()
+        postrun.clear_post_run_hooks()
+        self.addCleanup(prompting.clear_context_providers)
+        self.addCleanup(postrun.clear_post_run_hooks)
+        self.addCleanup(lambda: setattr(self.mem, "_hooks_registered", False))
+        self.addCleanup(lambda: setattr(self.mm, "pending_confirm", None))
+        self.mm.pending_confirm = None
+        self.enabled_patches = []
+        self.patchers = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: self.td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: self.db),
+            mock.patch.object(self.mm.config, "confirm_token", "y"),
+            mock.patch.object(self.mm.config, "pending_confirm_ttl", 300),
+            mock.patch.object(self.mm.config, "session_base_dir", self.td.name),
+            mock.patch.object(self.mm.config, "progress_notice", False),
+        ]
+        for mod in (sm, self.mem, self.rec, self.mm):
+            p = mock.patch.object(mod.config, "memory_enabled", True)
+            self.enabled_patches.append(p)
+        for p in self.patchers + self.enabled_patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _set_enabled(self, value):
+        # Temporarily override the patched memory_enabled on each config object.
+        self._enable_overrides = []
+        for mod in (self.sm, self.mem, self.rec, self.mm):
+            p = mock.patch.object(mod.config, "memory_enabled", value)
+            p.start()
+            self._enable_overrides.append(p)
+
+    def _restore_enabled(self):
+        for p in getattr(self, "_enable_overrides", []):
+            p.stop()
+        self._enable_overrides = []
+
+    async def asyncTearDown(self):
+        from wechatbridge import postrun as pr
+        try:
+            await asyncio.wait_for(pr.shutdown_background(timeout=0.5), 1.0)
+        except Exception:
+            pass
+
+    def _client(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client._reply_to_user = "u"
+        client.send_message = AsyncMock(return_value=True)
+        client.download_and_decrypt_media = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+        return client
+
+    def _insert_turn(self, user_text, reply_text="", epoch=1):
+        return self.ms.get_connection().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time(), epoch, user_text, reply_text),
+        ).lastrowid
+
+    def _base_patches(self):
+        return [
+            mock.patch.object(self.mm, "gate_and_run", new=AsyncMock(return_value=("ok", []))),
+            mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()),
+            mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()),
+            mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)),
+            mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()),
+            mock.patch.object(self.mm, "load_prefs", return_value={}),
+            mock.patch.object(self.mm.config, "confirm_keywords", []),
+        ]
+
+    async def test_recall_on_off_status_last(self):
+        self._insert_turn("上海天气怎么样今天", "回复说上海天气不错", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        from wechatbridge.prompting import PromptContext
+        self.assertIsNotNone(self.rec.memory_context_provider(PromptContext(user_text="上海天气怎么样")))
+        out = await self.sm._handle_slash(self._client(), "/recall last", "c")
+        self.assertIn("最近一次召回", out)
+        self.assertIn("是否注入：是", out)
+        out = await self.sm._handle_slash(self._client(), "/recall status", "c")
+        self.assertIn("自动召回状态", out)
+        out = await self.sm._handle_slash(self._client(), "/recall off", "c")
+        self.assertIn("已关闭", out)
+        self.assertEqual(self.ms.get_meta("recall_enabled", "on"), "off")
+        out = await self.sm._handle_slash(self._client(), "/recall on", "c")
+        self.assertIn("已开启", out)
+        self.assertEqual(self.ms.get_meta("recall_enabled", "on"), "on")
+
+    async def test_memory_stats_and_forget_keyword_and_id(self):
+        tid = self._insert_turn("上海天气怎么样今天", "回复说上海天气不错", epoch=1)
+        self._insert_turn("北京烤鸭很好吃呀", "回复", epoch=1)
+        out = await self.sm._handle_slash(self._client(), "/memory stats", "c")
+        self.assertIn("持久记忆统计", out)
+        out = await self.sm._handle_slash(self._client(), "/memory forget 北京烤鸭", "c")
+        self.assertIn("记忆删除完成", out)
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
+        out = await self.sm._handle_slash(self._client(), f"/memory forget #{tid}", "c")
+        self.assertIn("记忆删除完成", out)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        out = await self.sm._handle_slash(self._client(), "/memory forget", "c")
+        self.assertIn("用法错误", out)
+
+    async def test_memory_wipe_confirm_no_llm_and_no_ingest(self):
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        from wechatbridge.result import RunResult, RunStatus
+        self._insert_turn("历史内容", "回复", epoch=1)
+        start_background_worker(maxsize=8)
+        records = []
+        self.postrun.register_post_run_hook(lambda rec: records.append(rec))
+        llm = AsyncMock(return_value=RunResult(text="SHOULD-NOT-RUN", status=RunStatus.OK))
+        patches = self._base_patches()
+        patches.append(mock.patch.object(self.mm, "_run_llm_with_guard", new=llm))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        out = await self.sm._handle_slash(self._client(), "/memory wipe", "c")
+        self.assertIs(out, self.sm._HANDLED)
+        pending = self.mm.pending_confirm
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending.action, "memory_wipe")
+        msg = {"from_user_id": "u", "context_token": "c",
+               "item_list": [{"type": 1, "text_item": {"text": "y"}}]}
+        await self.mm.process_message(self._client(), msg)
+        llm.assert_not_awaited()
+        self.assertIsNone(self.mm.pending_confirm)
+        rec = records[-1]
+        self.assertTrue(rec.is_control_cmd)
+        self.assertTrue(rec.consumed_pending_confirm)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.ms.get_connection().execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+
+    async def test_memory_wipe_cancel_word_not_ingested(self):
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        start_background_worker(maxsize=8)
+        records = []
+        self.postrun.register_post_run_hook(lambda rec: records.append(rec))
+        self.mm.pending_confirm = self.mm.PendingConfirm(
+            prompt="/memory wipe", expire_at=time.time() + 60, action="memory_wipe",
+        )
+        for p in self._base_patches():
+            p.start()
+            self.addCleanup(p.stop)
+        msg = {"from_user_id": "u", "context_token": "c",
+               "item_list": [{"type": 1, "text_item": {"text": "n"}}]}
+        await self.mm.process_message(self._client(), msg)
+        rec = records[-1]
+        self.assertTrue(rec.is_control_cmd)
+        self.assertTrue(rec.consumed_pending_confirm)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.ms.get_connection().execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+
+    async def test_memory_wipe_cancel_by_media_s3(self):
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        start_background_worker(maxsize=8)
+        records = []
+        self.postrun.register_post_run_hook(lambda rec: records.append(rec))
+        self.mm.pending_confirm = self.mm.PendingConfirm(
+            prompt="/memory wipe", expire_at=time.time() + 60, action="memory_wipe",
+        )
+        for p in self._base_patches():
+            p.start()
+            self.addCleanup(p.stop)
+        msg = {"from_user_id": "u", "context_token": "c", "client_id": 99,
+               "item_list": [
+                   {"type": 2, "image_item": {"media": {"encrypt_query_param": "q", "aes_key": "AAAA"}}},
+                   {"type": 1, "text_item": {"text": "n"}},
+               ]}
+        await self.mm.process_message(self._client(), msg)
+        rec = records[-1]
+        self.assertTrue(rec.is_control_cmd)
+        self.assertTrue(rec.consumed_pending_confirm)
+        await asyncio.sleep(0.05)
+        # S3: post-run hook short-circuits on consumed_pending_confirm so the
+        # cancelling media never reaches the store.
+        self.assertEqual(self.ms.get_connection().execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+
+    async def test_off_state_slash_cards_and_help_zero_change(self):
+        from wechatbridge.agy import _cmd_help
+        help_text = _cmd_help()
+        self._set_enabled(False)
+        try:
+            for cmd in ("/recall", "/recall on", "/memory", "/memory wipe", "/memory stats"):
+                out = await self.sm._handle_slash(self._client(), cmd, "c")
+                self.assertIn("持久记忆未启用", out)
+            out = await self.sm._handle_slash(self._client(), "/help", "c")
+            self.assertEqual(out, help_text)
+            self.assertNotIn("持久记忆", out)
+        finally:
+            self._restore_enabled()
+
+    async def test_help_injects_memory_block_when_enabled(self):
+        from wechatbridge.agy import _cmd_help
+        help_text = _cmd_help()
+        out = await self.sm._handle_slash(self._client(), "/help", "c")
+        self.assertNotEqual(out, help_text)
+        self.assertIn("**持久记忆**", out)
+        self.assertLess(out.index("**持久记忆**"), out.index("**其他**"))
+
+    async def test_new_clears_epoch_boundary(self):
+        from wechatbridge.postrun import TurnRecord, current_turn
+        rec = TurnRecord()
+        tok = current_turn.set(rec)
+        self.addCleanup(current_turn.reset, tok)
+        with mock.patch.object(self.mm, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock()):
+            await self.sm._handle_slash(self._client(), "/new", "c")
+        self.assertTrue(rec.epoch_boundary)
+
+    async def test_dual_instance_isolation(self):
+        from wechatbridge.prompting import PromptContext
+        self.ms.reset_epoch_floor()
+        db_a = os.path.join(self.td.name, "a.db")
+        db_b = os.path.join(self.td.name, "b.db")
+        self.ms.init_db(db_a)
+        self.ms.init_db(db_b)
+        ca = self.ms.get_connection(db_a)
+        cb = self.ms.get_connection(db_b)
+        ca.execute("INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                   (time.time(), 1, "实例甲专属上海天气内容", "回复",))
+        cb.execute("INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                   (time.time(), 1, "实例乙专属北京烤鸭内容", "回复",))
+        for c in (ca, cb):
+            c.execute("UPDATE meta SET v='2' WHERE k='epoch'")
+        self.ms.close_all_memory_connections()
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: db_a):
+            blk = self.rec.memory_context_provider(PromptContext(user_text="上海天气内容"))
+        self.assertIsNotNone(blk)
+        self.assertIn("上海天气", blk.text)
+        self.assertNotIn("北京烤鸭", blk.text)
+        self.ms.close_all_memory_connections()
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: db_b):
+            blk = self.rec.memory_context_provider(PromptContext(user_text="北京烤鸭内容"))
+        self.assertIsNotNone(blk)
+        self.assertIn("北京烤鸭", blk.text)
+        self.assertNotIn("上海天气", blk.text)
+
+    async def test_e2e_fake_agy_full_chain(self):
+        """Real process_message: ingest -> /new -> auto recall injected."""
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        from wechatbridge.result import RunResult, RunStatus
+        self.ms.reset_epoch_floor()
+        self.mem._hooks_registered = False
+        self.mem.setup_memory()
+        start_background_worker(maxsize=32)
+        self.addCleanup(self.mem.teardown_memory)
+        prompts = []
+
+        async def _llm(prompt):
+            prompts.append(prompt)
+            return RunResult(text="答复", status=RunStatus.OK, backend="agy")
+
+        def _msg(text):
+            return {"from_user_id": "u", "context_token": "c",
+                    "item_list": [{"type": 1, "text_item": {"text": text}}]}
+
+        peripheral = [
+            mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()),
+            mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()),
+            mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)),
+            mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()),
+            mock.patch.object(self.mm, "load_prefs", return_value={}),
+            mock.patch.object(self.mm.config, "confirm_keywords", []),
+        ]
+        for p in peripheral:
+            p.start()
+            self.addCleanup(p.stop)
+        # gate_and_run and _run_llm_with_guard are REAL so recall is assembled
+        # on the real path; only the CLI backend (_run_llm) is faked.
+        with mock.patch.object(self.mm, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_llm)):
+            await self.mm.process_message(self._client(), _msg("上海天气怎么样今天"))
+            await asyncio.sleep(0.08)
+            await self.mm.process_message(self._client(), _msg("/new"))
+            await asyncio.sleep(0.08)
+            await self.mm.process_message(self._client(), _msg("上海天气怎么样"))
+            await asyncio.sleep(0.02)
+        self.assertTrue(any("可能相关的历史" in p for p in prompts),
+                        f"no recall injected: {prompts}")
 
 
 if __name__ == "__main__":

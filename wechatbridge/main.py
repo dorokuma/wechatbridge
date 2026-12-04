@@ -100,6 +100,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 class PendingConfirm:
     prompt: str
     expire_at: float
+    # v1.18.0: "llm" (default, existing dangerous prompts) or "memory_wipe".
+    # The confirm branch dispatches on this so /memory wipe never reaches the LLM.
+    action: str = "llm"
 
 
 pending_confirm: PendingConfirm | None = None

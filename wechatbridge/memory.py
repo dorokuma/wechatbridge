@@ -256,6 +256,7 @@ def memory_stats() -> dict:
     stats = store.get_stats(conn)
     dbp = store.db_path_for_instance()
     stats["db_bytes"] = os.path.getsize(dbp) if os.path.isfile(dbp) else 0
+    stats["recall_enabled"] = str(store.get_meta("recall_enabled", "on"))
     return stats
 
 
@@ -295,3 +296,20 @@ def memory_wipe() -> None:
 
 def last_recall() -> dict:
     return recall.get_last_recall()
+
+
+def execute_memory_wipe() -> str:
+    """Confirm-time local wipe: no LLM, no user content in logs.
+
+    Runs in a worker thread (caller uses ``asyncio.to_thread``). Returns a
+    bridge-formatted card safe to send straight to the user.
+    """
+    from .formatting import format_error, format_ok
+
+    try:
+        memory_wipe()
+        logger.info("[AUDIT] memory wipe executed")
+        return format_ok("持久记忆已清空", "本实例的全部历史记忆已删除；会话纪元保持不变。")
+    except Exception:
+        logger.warning("memory wipe failed (isolated): %s", type(sys.exc_info()[1]).__name__)
+        return format_error("记忆操作失败", "清空持久记忆时出错，请稍后重试。")
