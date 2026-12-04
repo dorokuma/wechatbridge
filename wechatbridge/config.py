@@ -416,10 +416,11 @@ config = AppConfig()
 # *current* ``config.instance`` at call time (not the import-time ``_instance``)
 # so multi-instance tests can patch ``config.instance`` dynamically.  The rest
 # map to explicitly configurable fields, preserving every env-var override.
-_INSTANCE_KINDS = (
-    "data", "sessions", "dsh_state", "state", "qrcode",
-    "qrcode_url", "pending_replies", "scratch",
-)
+# Directory-valued kinds: the configured path IS a directory and must exist
+# with tight perms.  File-valued kinds: only the parent directory is created.
+_DIR_KINDS = ("data", "sessions", "dsh_state", "scratch")
+_FILE_KINDS = ("state", "qrcode", "qrcode_url", "pending_replies")
+_INSTANCE_KINDS = _DIR_KINDS + _FILE_KINDS
 
 
 def _instance_data_dir_for(instance: str) -> str:
@@ -450,12 +451,17 @@ def instance_path(self, kind: str) -> str:
 
 
 def ensure_instance_dir(self, kind: str) -> str:
-    """Create the parent dir for *kind* (0700) and return its configured path."""
+    """Ensure *kind*'s directory exists (0700) and return its configured path.
+
+    Directory kinds get the path itself created+chmodded; file kinds only get
+    their parent directory created.  Unknown kinds raise ``KeyError`` via
+    ``instance_path``.
+    """
     path = self.instance_path(kind)
-    parent = os.path.dirname(os.path.abspath(path)) or "."
-    if parent and parent != ".":
-        os.makedirs(parent, exist_ok=True)
-        os.chmod(parent, 0o700)
+    target = path if kind in _DIR_KINDS else (os.path.dirname(os.path.abspath(path)) or ".")
+    if target and target != ".":
+        os.makedirs(target, exist_ok=True)
+        os.chmod(target, 0o700)
     return path
 
 
@@ -465,13 +471,17 @@ AppConfig.ensure_instance_dir = ensure_instance_dir
 
 
 def ensure_runtime_dirs() -> None:
-    """Create instance data / session / state / qrcode parent dirs with tight perms."""
-    for kind in _INSTANCE_KINDS:
+    """Create dir-valued instance paths and file-valued paths' parents (0700).
+
+    ``sessions`` and ``dsh_state`` are created as directories themselves; the
+    four file kinds only get their parent created.  ``scratch`` is intentionally
+    NOT created eagerly — it is only created when explicitly requested via
+    ``ensure_instance_dir("scratch")`` (and ``data`` remains lazily created by
+    its consumers).
+    """
+    for kind in ("sessions", "dsh_state") + _FILE_KINDS:
         cfg_path = config.instance_path(kind)
-        if kind in ("data", "scratch"):
-            path = cfg_path
-        else:
-            path = os.path.dirname(os.path.abspath(cfg_path)) or "."
+        path = cfg_path if kind in _DIR_KINDS else (os.path.dirname(os.path.abspath(cfg_path)) or ".")
         if not path or path == ".":
             continue
         try:

@@ -1,11 +1,11 @@
-"""Inbound message-processing pipeline (L5, Commit 4).
+"""Inbound message-processing pipeline (L5, Commit 4/5).
 
 Holds the single-message and batch body functions extracted from ``main`` so
 ``main`` stays under the 1100-line budget, with the ref/part extraction helpers.
-Every cross-cutting dependency is a ``mock.patch.object(main, ...)`` target in
-the legacy suite; each public entry point calls ``_sync_from_main()`` which
-copies the *live* attribute values from ``wechatbridge.main`` into this module's
-globals immediately before use (runtime sys.modules access only — no import cycle).
+Cross-cutting dependencies that tests patch on ``wechatbridge.main`` are
+resolved *dynamically* at each call site via :func:`_main_attr` (single source
+of truth in ``main`` — no module-global shadow copy, no copy-back).  Media
+download/write/hash goes through the single ``inbound_media`` pipeline.
 The serial-entry invariants and ``_active_run.in_reply_phase`` remain in ``main``.
 """
 
@@ -17,16 +17,21 @@ import os
 import time
 import uuid
 import logging
+from dataclasses import replace as _dc_replace
 from io import StringIO
 
 from .ilink import ILinkClient, SendResult, send_succeeded
 from .formatting import format_error, format_info, format_notice
-from .inbound_media import prepare_media_validation
+from . import inbound_media
 from .config import config
 from .runner_common import get_session_dir, load_prefs, validate_add_dir, MAX_ADD_DIRS
 from .security import _sanitize_prompt_at_paths
 from .update_check import maybe_notify_admin
 from .outbox import flush_pending_replies, remember_context_token, send_media_to_user, send_to_user
+from .outbound_artifacts import send_artifacts_back
+from .postrun import current_turn
+from .prompting import current_record as _current_record
+from .slash_meta import _HANDLED, _handle_slash
 from .result import RunResult
 from . import __version__  # noqa: F401
 
@@ -34,19 +39,53 @@ logger = logging.getLogger("wechatbridge")
 
 _REF_TEXT_MAX = 1200
 _BATCH_MEDIA_DOWNLOAD_CONCURRENCY = 3
+# Fallback used only when ``wechatbridge.main`` is not imported at all.  While
+# main is loaded every read/write goes through sys.modules (never cached), so
+# ``mock.patch.object(main, ...)`` is always honoured and no value is copied
+# back into main by a leaving call frame.
+_pending_confirm_fallback = None
 
-_SYNC_NAMES = ['ILinkClient', 'MAX_ADD_DIRS', 'RunResult', '_BATCH_MEDIA_DOWNLOAD_CONCURRENCY', '_HANDLED', '_REF_TEXT_MAX', '_active_run', '_current_record', '_detect_image_ext', '_handle_slash', '_run_llm_with_guard', '_sanitize_display_filename', '_sanitize_prompt_at_paths', '_write_inbound_bytes', 'asyncio', 'config', 'flush_pending_replies', 'format_error', 'format_info', 'format_notice', 'gate_and_run', 'get_session_dir', 'load_prefs', 'logger', 'maybe_notify_admin', 'os', 'prepare_media_validation', 'remember_context_token', 'send_artifacts_back', 'send_succeeded', 'send_to_user', 'time', 'uuid', 'validate_add_dir', 'current_turn', 'TurnRecord', 'MediaItem', 'format_error_card']
 
-
-def _sync_from_main() -> None:
-    """Copy live values of patchable symbols from ``main`` into our globals."""
+def _get_main_mod():
+    """Return the live main module (never cached), importing it if needed."""
     mod = sys.modules.get("wechatbridge.main")
     if mod is None:
-        return
-    g = globals()
-    for name in _SYNC_NAMES:
-        if hasattr(mod, name):
-            g[name] = getattr(mod, name)
+        import importlib
+        mod = importlib.import_module("wechatbridge.main")
+    return mod
+
+
+def _main_attr(name, default=None):
+    """Resolve a possibly-patched symbol from the live ``main`` module."""
+    return getattr(_get_main_mod(), name, default)
+
+
+def _get_pending_confirm():
+    """Read the single-source ``pending_confirm`` slot owned by ``main``."""
+    return getattr(_get_main_mod(), "pending_confirm", _pending_confirm_fallback)
+
+
+def _set_pending_confirm(value) -> None:
+    """Write ``pending_confirm`` in place — no leaving-frame write-back."""
+    global _pending_confirm_fallback
+    setattr(_get_main_mod(), "pending_confirm", value)
+    _pending_confirm_fallback = value
+
+
+def _current_rec():
+    """The current turn's mutable record (seam 3), if inside process_message."""
+    return current_turn.get()
+
+
+def _source_msg_id(msg: dict) -> str:
+    """Best-effort upstream message id for MediaItem provenance."""
+    if not isinstance(msg, dict):
+        return ""
+    for key in ("msg_id", "message_id", "msgId", "msgID"):
+        val = msg.get(key)
+        if isinstance(val, (str, int)) and str(val):
+            return str(val)
+    return ""
 
 
 
@@ -104,7 +143,9 @@ def _extract_ref_text(msg: dict) -> str:
 
     # @path injection defence: sanitise against the session/extra roots.
     try:
-        body = _sanitize_prompt_at_paths(body, get_session_dir())
+        body = _main_attr("_sanitize_prompt_at_paths", _sanitize_prompt_at_paths)(
+            body, _main_attr("get_session_dir", get_session_dir)()
+        )
     except Exception:
         logger.debug("引用消息清洗失败，按原文截断处理", exc_info=True)
     if len(body) > _REF_TEXT_MAX:
@@ -176,6 +217,26 @@ def _extract_msg_parts(msg: dict) -> tuple:
     return text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count, ref_text
 
 
+def _fill_media_provenance(item, msg: dict):
+    """Attach source_msg_id / transcript to a freshly built MediaItem."""
+    if item is None:
+        return item
+    kw = {}
+    if not item.source_msg_id:
+        kw["source_msg_id"] = _source_msg_id(msg)
+    if kw:
+        try:
+            return _dc_replace(item, **kw)
+        except Exception:
+            pass
+    return item
+
+
+def _record_media(rec, item) -> None:
+    """Append one MediaItem to the current turn record (seam 3)."""
+    if rec is not None and item is not None:
+        rec.media_items.append(item)
+
 
 async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
     """Message body of process_message (runs under the progress watcher).
@@ -183,7 +244,6 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
     Same contract as before: early returns are fine — the caller's finally
     cancels the progress watcher on every path.
     """
-    _sync_from_main()
     try:
         if "_batch_msgs" in msg:
             await _process_batch_body(
@@ -198,7 +258,7 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
         context_token = msg.get("context_token", "")
         logger.exception("工作区异常 from=%s: %s", from_user, e)
         if from_user and context_token:
-            await send_to_user(
+            await _main_attr("send_to_user", send_to_user)(
                 client,
                 format_error("工作区异常", "工作区标记异常，请检查工作区 `.workspace` 标记后重试。"),
                 context_token=context_token,
@@ -215,7 +275,12 @@ async def _process_batch_body(
     split_notice: str = "",
 ) -> None:
     """Process a coalesced batch of normal messages (single-user BOT)."""
-    _sync_from_main()
+    _send_to_user = _main_attr("send_to_user", send_to_user)
+    _gate_and_run = _main_attr("gate_and_run", _main_attr("gate_and_run"))
+    _get_session_dir = _main_attr("get_session_dir", get_session_dir)
+    _load_prefs = _main_attr("load_prefs", load_prefs)
+    _flush = _main_attr("flush_pending_replies", flush_pending_replies)
+    _notify = _main_attr("maybe_notify_admin", maybe_notify_admin)
     if not batch_msgs:
         return
     latest_msg = batch_msgs[-1]
@@ -224,15 +289,31 @@ async def _process_batch_body(
     if not context_token:
         return
 
+    rec = _current_rec()
+    if rec is not None:
+        # Batch raw text: the user's own text across each message, extracted
+        # with the same parts parser used downstream (quote/media excluded).
+        raw_texts = []
+        for _m in batch_msgs:
+            if isinstance(_m, dict):
+                try:
+                    _t = _extract_msg_parts(_m)[0]
+                except Exception:
+                    _t = ""
+                if _t:
+                    raw_texts.append(_t)
+        if raw_texts:
+            rec.raw_user_text = "\n".join(raw_texts)
+
     remember_context_token(context_token, from_user)
-    await flush_pending_replies(client, context_token=context_token)
-    await maybe_notify_admin(
-        lambda t: send_to_user(client, t, context_token=context_token, to_user=from_user),
+    await _flush(client, context_token=context_token)
+    await _notify(
+        lambda t: _send_to_user(client, t, context_token=context_token, to_user=from_user),
         from_user,
     )
 
     if split_notice:
-        await send_to_user(
+        await _send_to_user(
             client,
             split_notice,
             context_token=context_token,
@@ -243,11 +324,8 @@ async def _process_batch_body(
         await _process_message_body(client, batch_msgs[0])
         return
 
-    session_dir = get_session_dir()
-    extra_roots = [
-        r for d in (load_prefs().get("add_dirs") or [])[:MAX_ADD_DIRS]
-        for ok_d, r in [validate_add_dir(d)] if ok_d and r
-    ]
+    session_dir = _get_session_dir()
+    extra_roots = inbound_media.resolve_authorized_add_dirs()
 
     parts: list[str] = []
     errors: list[str] = []
@@ -272,88 +350,30 @@ async def _process_batch_body(
             "text": text, "image": image_media, "file": file_media,
             "file_name": file_name, "voice": voice_text,
             "has_voice": has_voice, "kind": None, "result": None,
-            "ref": ref_text,
+            "ref": ref_text, "msg": m,
         })
 
-    # ---- Phase B: Semaphore(3) 有界并发下载 + 落盘即释内存 + 取消排空 ---------
-    async def _download_and_save_one(kind, media, file_name):
-        async with sem:
-            plain_bytes = await client.download_and_decrypt_media(media)
-            try:
-                if kind == "image":
-                    ext = _detect_image_ext(plain_bytes)
-                    images_dir = os.path.join(session_dir, "images")
-                    os.makedirs(images_dir, exist_ok=True)
-                    try:
-                        os.chmod(images_dir, 0o700)
-                    except OSError:
-                        pass
-                    save_path = os.path.join(images_dir, f"{uuid.uuid4().hex[:12]}.{ext}")
-                else:
-                    files_dir = os.path.join(session_dir, "files")
-                    os.makedirs(files_dir, exist_ok=True)
-                    try:
-                        os.chmod(files_dir, 0o700)
-                    except OSError:
-                        pass
-                    ext = os.path.splitext(os.path.basename(file_name or ""))[1]
-                    save_name = f"{uuid.uuid4().hex[:12]}{ext}" if ext else uuid.uuid4().hex[:12]
-                    save_path = os.path.join(files_dir, save_name)
-                # 落盘放到工作线程，避免阻塞事件循环；落盘后立即释放解密缓冲引用。
-                await asyncio.to_thread(_write_inbound_bytes, save_path, plain_bytes)
-                return (save_path, len(plain_bytes), ext)
-            finally:
-                plain_bytes = None  # 尽早释放，最多 3 份解密缓冲驻留
-
+    # ---- Phase B: unified media pipeline (Semaphore(3) + cancel drain) -------
+    # download_media_batch owns the bounded concurrency, worker-thread write +
+    # single-pass sha256, and the `except BaseException` cancel/gather drain for
+    # relogin.  We keep results by original index for Phase C's ordered assembly.
     media_indices = [
         i for i, p in enumerate(prepared)
         if (p["image"] and p["image"].get("aes_key"))
         or (not p["image"] and p["file"] and p["file"].get("aes_key"))
     ]
-    sem = asyncio.Semaphore(_BATCH_MEDIA_DOWNLOAD_CONCURRENCY)
-    tasks: dict = {}
-    if len(media_indices) >= 2:
-        # 2+ 媒体才创建并发 Task；单媒体/纯文本批次直接走下方同步单路径，零额外开销。
-        for i in media_indices:
-            p = prepared[i]
-            if p["image"]:
-                p["kind"] = "image"
-                media = p["image"]
-            else:
-                p["kind"] = "file"
-                media = p["file"]
-            tasks[i] = asyncio.create_task(
-                _download_and_save_one(p["kind"], media, p["file_name"])
-            )
-        try:
-            # return_exceptions=True:单个下载失败作为结果保留,交给 Phase C 按原
-            # 分支记 logger.exception 并生成中文错误,不中断整批其余消息。
-            outcomes = await asyncio.gather(*tasks.values(), return_exceptions=True)
-        except BaseException:
-            # /stop、打断合并或 relogin 排空取消时：取消并 await 全部在途 async
-            # HTTP 下载任务后才退出，绝不在 client.close() 后残留悬挂流。
-            # 注：取消排空的是 async HTTP 下载任务；已启动的落盘 to_thread
-            # 线程不持有 HTTP 流、不受 cancel 影响，会自行结束，不阻塞取消。
-            for t in tasks.values():
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
-            raise
-        for i, outcome in zip(tasks.keys(), outcomes):
-            prepared[i]["result"] = outcome
-    elif len(media_indices) == 1:
-        # 单媒体：无并发，直接 await（结果与并发路径同构，供 Phase C 统一消费）。
-        i = media_indices[0]
+    specs = []
+    for i in media_indices:
         p = prepared[i]
         p["kind"] = "image" if p["image"] else "file"
         media = p["image"] if p["image"] else p["file"]
-        try:
-            prepared[i]["result"] = await _download_and_save_one(
-                p["kind"], media, p["file_name"]
-            )
-        except Exception as e:
-            # 存异常对象本身，Phase C 按原逻辑记录 logger.exception 并判 "过大"。
-            prepared[i]["result"] = e
+        specs.append((p["kind"], media, p["file_name"]))
+    outcomes = await inbound_media.download_media_batch(
+        client, session_dir, specs,
+        concurrency=_BATCH_MEDIA_DOWNLOAD_CONCURRENCY,
+    )
+    for i, outcome in zip(media_indices, outcomes):
+        prepared[i]["result"] = outcome
 
     # ---- Phase C: 严格按原始下标 0..N-1 组装 ----------------------------------
     for p in prepared:
@@ -369,7 +389,9 @@ async def _process_batch_body(
         # branch the message takes.
         user_text = text.strip()
         if user_text:
-            user_text = _sanitize_prompt_at_paths(user_text, session_dir, extra_roots=extra_roots)
+            user_text = _main_attr("_sanitize_prompt_at_paths", _sanitize_prompt_at_paths)(
+                user_text, session_dir, extra_roots=extra_roots
+            )
         if ref_text:
             composed = _format_ref_prompt(ref_text, user_text) if user_text else f"[引用消息]\n{ref_text}"
         else:
@@ -389,7 +411,9 @@ async def _process_batch_body(
                 # by the `except Exception` below.
                 if isinstance(res, BaseException):
                     raise res
-                save_path, nbytes, ext = res
+                save_path, nbytes, ext, item = res
+                item = _fill_media_provenance(item, p["msg"])
+                _record_media(rec, item)
                 logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
                 image_count += 1
                 if composed:
@@ -411,13 +435,15 @@ async def _process_batch_body(
                 res = p["result"]
                 if isinstance(res, BaseException):
                     raise res
-                save_path, nbytes, ext = res
+                save_path, nbytes, ext, item = res
+                item = _fill_media_provenance(item, p["msg"])
+                _record_media(rec, item)
                 logger.info("批量文件已保存 %s (%d bytes)", save_path, nbytes)
                 file_count += 1
                 if composed:
                     parts.append(composed)
                     has_text = True
-                safe_orig_name = _sanitize_display_filename(file_name)
+                safe_orig_name = _main_attr("_sanitize_display_filename", lambda s: s)(file_name)
                 if safe_orig_name:
                     parts.append(f"[附件（原文件名：{safe_orig_name}）: @{save_path}]")
                 else:
@@ -439,14 +465,17 @@ async def _process_batch_body(
                 has_text = True
 
     if not parts:
+        _active_run = _main_attr("_active_run", None)
         if _active_run is not None:
             _active_run.in_reply_phase = True
-        await send_to_user(
+        fail_res = await _send_to_user(
             client,
             format_error("消息处理失败", errors[0] if errors else "未能解析出有效内容，请重新发送。"),
             context_token=context_token,
             to_user=from_user,
         )
+        if rec is not None:
+            rec.send_ok = _main_attr("send_succeeded", send_succeeded)(fail_res)
         return
 
     if not has_text and image_count > 0 and file_count == 0:
@@ -465,7 +494,7 @@ async def _process_batch_body(
         "批量合并执行 from=%s msgs=%d images=%d files=%d has_text=%s",
         from_user, len(batch_msgs), image_count, file_count, has_text,
     )
-    result = await gate_and_run(client, from_user, context_token, prompt)
+    result = await _gate_and_run(client, from_user, context_token, prompt)
     if result is None:
         return
     reply, artifacts = result
@@ -475,26 +504,39 @@ async def _process_batch_body(
         else ""
     )
     err_prefix = ("注意：" + "；".join(errors) + "\n\n") if errors else ""
+    _active_run = _main_attr("_active_run", None)
     if _active_run is not None:
         _active_run.in_reply_phase = True
-    send_res = await send_to_user(
+    send_res = await _send_to_user(
         client,
         multi_media_notice + err_prefix + reply,
         context_token=context_token,
         to_user=from_user,
     )
-    if send_succeeded(send_res):
+    _send_ok = _main_attr("send_succeeded", send_succeeded)(send_res)
+    if rec is not None:
+        rec.send_ok = _send_ok
+    if _send_ok:
         logger.info("回复已发送到 %s", from_user)
     else:
         logger.warning("回复发送失败到 %s（已入待发队列）", from_user)
-    await send_artifacts_back(client, from_user, context_token, artifacts)
+    await _main_attr("send_artifacts_back", send_artifacts_back)(client, from_user, context_token, artifacts)
 
 
 
 async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     """Inner implementation of _process_message_impl."""
-    _sync_from_main()
-    global pending_confirm
+    _send_to_user = _main_attr("send_to_user", send_to_user)
+    _gate_and_run = _main_attr("gate_and_run", _main_attr("gate_and_run"))
+    _run_llm_with_guard = _main_attr("_run_llm_with_guard", _main_attr("_run_llm_with_guard"))
+    _get_session_dir = _main_attr("get_session_dir", get_session_dir)
+    _flush = _main_attr("flush_pending_replies", flush_pending_replies)
+    _notify = _main_attr("maybe_notify_admin", maybe_notify_admin)
+    _sanitize = _main_attr("_sanitize_prompt_at_paths", _sanitize_prompt_at_paths)
+    _send_artifacts = _main_attr("send_artifacts_back", send_artifacts_back)
+    _send_ok_fn = _main_attr("send_succeeded", send_succeeded)
+    _cfg = _main_attr("config", config)
+    _prepare_media_validation = _main_attr("prepare_media_validation", inbound_media.prepare_media_validation)
 
     from_user = msg.get("from_user_id", "")
     context_token = msg.get("context_token", "")
@@ -503,7 +545,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
 
     # Seam 3: enrich the current turn record with structured fields.  The
     # prompt (user_text) is filled in later once media/ref composition happens.
-    rec = _current_record()
+    rec = _current_rec()
     if rec is not None:
         rec.raw_user_text = text
         rec.user_text = text
@@ -520,9 +562,9 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # Token tracking + outbox flush: single-user BOT, so this message's
     # context_token is the freshest address we have.
     remember_context_token(context_token, from_user)
-    await flush_pending_replies(client, context_token=context_token)
-    await maybe_notify_admin(
-        lambda text: send_to_user(
+    await _flush(client, context_token=context_token)
+    await _notify(
+        lambda text: _send_to_user(
             client, text, context_token=context_token, to_user=from_user
         ),
         from_user,
@@ -542,31 +584,36 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # 确认匹配用文本或语音转写（语音消息也可以回确认口令）
     reply_text = text.strip() or voice_text.strip()
     cancelled_notice = ""
-    pending = pending_confirm
+    pending = _get_pending_confirm()
     if pending:
         expired = time.time() >= pending.expire_at
-        if not expired and reply_text.lower() == config.confirm_token.lower():
+        if not expired and reply_text.lower() == _cfg.confirm_token.lower():
             # User confirmed → run pending prompt, send reply, return
             logger.info("[AUDIT] user=%s confirmed dangerous prompt", from_user)
-            # 先清再执行：执行异常也不能让陈旧 pending 被后续消息误触发
-            pending_confirm = None
+            # 先清再执行：执行异常也不能让陈旧 pending 被后续消息误触发。
+            # 直接就地写 main 单槽，不做跨帧快照/回写；guard 执行期间若有新
+            # 危险命令写入 pending_confirm，这里不会覆盖它（oracle 反例探针）。
+            _set_pending_confirm(None)
             if image_media or file_media:
                 logger.info("确认回复携带媒体，媒体部分被忽略 from=%s", from_user)
             reply, artifacts = await _run_llm_with_guard(
                 client, from_user, context_token, pending.prompt,
             )
             # Send reply
-            result = await send_to_user(
+            result = await _send_to_user(
                 client, reply, context_token=context_token, to_user=from_user
             )
-            if send_succeeded(result):
+            _send_ok = _send_ok_fn(result)
+            if rec is not None:
+                rec.send_ok = _send_ok
+            if _send_ok:
                 logger.info("回复已发送到 %s", from_user)
             else:
                 logger.warning("回复发送失败到 %s", from_user)
             # Send artifacts
-            await send_artifacts_back(client, from_user, context_token, artifacts)
+            await _send_artifacts(client, from_user, context_token, artifacts)
             return
-        pending_confirm = None
+        _set_pending_confirm(None)
         if expired:
             # Expired: don't reply, continue normal flow
             logger.info("[AUDIT] user=%s pending expired, continue normal flow", from_user)
@@ -577,12 +624,14 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
         else:
             # User explicitly cancelled: reply cancelled, return
             logger.info("[AUDIT] user=%s cancelled dangerous prompt", from_user)
-            await send_to_user(
+            cancel_res = await _send_to_user(
                 client,
                 format_info("已取消"),
                 context_token=context_token,
                 to_user=from_user,
             )
+            if rec is not None:
+                rec.send_ok = _send_ok_fn(cancel_res)
             return
 
     # ---- Case 1: Message contains an image ----
@@ -591,50 +640,38 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     if image_media:
         # F10: use PreparedTurn as the discriminator — an invalid media item
         # yields a PreparedTurn with prompt=None, so gate_and_run is NEVER called.
-        prepared = prepare_media_validation("image", image_media)
+        prepared = _prepare_media_validation("image", image_media)
         if prepared is not None:
             reply = prepared.error_card or ""
             logger.warning("图片缺少 aes_key from=%s", from_user)
         else:
             try:
-                # Download CDN image and AES decrypt → plaintext bytes
-                plain_bytes = await client.download_and_decrypt_media(image_media)
-
-                # Detect extension from magic bytes
-                ext = _detect_image_ext(plain_bytes)
-
-                # Save to per-user session images directory
-                session_dir = get_session_dir()
-                images_dir = os.path.join(session_dir, "images")
-                os.makedirs(images_dir, exist_ok=True)
-                try:
-                    os.chmod(images_dir, 0o700)
-                except OSError:
-                    pass
-                save_path = os.path.join(images_dir, f"{uuid.uuid4().hex[:12]}.{ext}")
-                with open(save_path, "wb") as f:
-                    f.write(plain_bytes)
-
+                # Unified inbound pipeline: worker-thread write + single-pass
+                # sha256, no event-loop blocking, MediaItem for seam 3.
+                session_dir = _get_session_dir()
+                save_path, nbytes, ext, item = await inbound_media.download_and_save_media(
+                    client, session_dir, "image", image_media,
+                )
+                item = _fill_media_provenance(item, msg)
+                _record_media(rec, item)
                 logger.info(
                     "图片已保存 %s (%d bytes, ext=%s)",
-                    save_path, len(plain_bytes), ext,
+                    save_path, nbytes, ext,
                 )
 
                 # Build prompt: user's caption if present, else default
                 raw_caption = text.strip()
-                extra_roots = [
-                    r for d in (load_prefs().get("add_dirs") or [])[:MAX_ADD_DIRS]
-                    for ok_d, r in [validate_add_dir(d)] if ok_d and r
-                ]
+                extra_roots = inbound_media.resolve_authorized_add_dirs()
                 prompt = (
-                    _sanitize_prompt_at_paths(raw_caption, session_dir, extra_roots=extra_roots)
+                    _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
                     if raw_caption
                     else "请描述这张图片的内容"
                 )
                 if ref_text:
                     prompt = _format_ref_prompt(ref_text, prompt)
+                full_prompt = f"{prompt} @{save_path}"
                 logger.info("识图 from=%s: %s @%s", from_user, prompt, save_path)
-                result = await gate_and_run(client, from_user, context_token, f"{prompt} @{save_path}")
+                result = await _gate_and_run(client, from_user, context_token, full_prompt)
                 if result is None:
                     return
                 reply, artifacts = result
@@ -654,46 +691,32 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # ---- Case 1.5: Message contains a file (non-image) ----
     elif file_media:
         # F10: discriminator — missing aes_key => error card, no gate_and_run.
-        prepared = prepare_media_validation("file", file_media)
+        prepared = _prepare_media_validation("file", file_media)
         if prepared is not None:
             reply = prepared.error_card or ""
             logger.warning("文件缺少 aes_key from=%s", from_user)
         else:
             try:
-                plain_bytes = await client.download_and_decrypt_media(file_media)
-
-                # Save to per-user session files directory
-                session_dir = get_session_dir()
-                files_dir = os.path.join(session_dir, "files")
-                os.makedirs(files_dir, exist_ok=True)
-                try:
-                    os.chmod(files_dir, 0o700)
-                except OSError:
-                    pass
-                # Preserve original extension from file_name (basename only)
-                ext = os.path.splitext(os.path.basename(file_name or ""))[1]
-                save_name = f"{uuid.uuid4().hex[:12]}{ext}" if ext else uuid.uuid4().hex[:12]
-                save_path = os.path.join(files_dir, save_name)
-                with open(save_path, "wb") as f:
-                    f.write(plain_bytes)
-
+                session_dir = _get_session_dir()
+                save_path, nbytes, ext, item = await inbound_media.download_and_save_media(
+                    client, session_dir, "file", file_media, file_name,
+                )
+                item = _fill_media_provenance(item, msg)
+                _record_media(rec, item)
                 logger.info(
-                    "文件已保存 %s (%d bytes)", save_path, len(plain_bytes),
+                    "文件已保存 %s (%d bytes)", save_path, nbytes,
                 )
 
                 raw_caption = text.strip()
-                extra_roots = [
-                    r for d in (load_prefs().get("add_dirs") or [])[:MAX_ADD_DIRS]
-                    for ok_d, r in [validate_add_dir(d)] if ok_d and r
-                ]
+                extra_roots = inbound_media.resolve_authorized_add_dirs()
                 prompt = (
-                    _sanitize_prompt_at_paths(raw_caption, session_dir, extra_roots=extra_roots)
+                    _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
                     if raw_caption
                     else "请分析这个文件"
                 )
                 if ref_text:
                     prompt = _format_ref_prompt(ref_text, prompt)
-                safe_orig_name = _sanitize_display_filename(file_name)
+                safe_orig_name = _main_attr("_sanitize_display_filename", lambda s: s)(file_name)
                 if safe_orig_name:
                     if raw_caption:
                         full_prompt = (
@@ -707,7 +730,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 else:
                     full_prompt = f"{prompt} @{save_path}"
                 logger.info("文件分析 from=%s: %s @%s", from_user, prompt, save_path)
-                result = await gate_and_run(client, from_user, context_token, full_prompt)
+                result = await _gate_and_run(client, from_user, context_token, full_prompt)
                 if result is None:
                     return
                 reply, artifacts = result
@@ -729,9 +752,14 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
         if voice_text.strip():
             logger.info("语音转文字 from=%s: %.100s", from_user, voice_text.strip())
             vtext = voice_text.strip()
+            # Voice transcription is a media item too (transcript, no file).
+            _vitem = _fill_media_provenance(
+                inbound_media.MediaItem(kind="voice", transcript=vtext), msg
+            )
+            _record_media(rec, _vitem)
             if ref_text:
                 vtext = _format_ref_prompt(ref_text, vtext)
-            result = await gate_and_run(client, from_user, context_token, vtext)
+            result = await _gate_and_run(client, from_user, context_token, vtext)
             if result is None:
                 return
             reply, artifacts = result
@@ -750,7 +778,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 logger.info(
                     "不支持的消息类型 from=%s types=%s", from_user, unsupported_types
                 )
-                await send_to_user(
+                await _send_to_user(
                     client,
                     (
                         format_notice('暂不支持该消息类型', '目前支持发送文字、图片、语音（需开启微信语音转文字）和文档文件，暂不支持视频、表情包或卡片消息。')
@@ -778,7 +806,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 return
             if handled is None:
                 # D class: passthrough — run CLI normally
-                result = await gate_and_run(client, from_user, context_token, prompt_text)
+                result = await _gate_and_run(client, from_user, context_token, prompt_text)
                 if result is None:
                     return
                 reply, artifacts = result
@@ -788,7 +816,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             else:
                 reply = handled
         else:
-            result = await gate_and_run(client, from_user, context_token, prompt_text)
+            result = await _gate_and_run(client, from_user, context_token, prompt_text)
             if result is None:
                 return
             reply, artifacts = result
@@ -802,44 +830,42 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
         )
         logger.info("多附件消息 from=%s count=%d", from_user, media_count)
 
+    _active_run = _main_attr("_active_run", None)
     if _active_run is not None:
         _active_run.in_reply_phase = True
-    result = await send_to_user(
+    result = await _send_to_user(
         client,
         cancelled_notice + multi_media_notice + reply,
         context_token=context_token,
         to_user=from_user,
     )
 
-    if send_succeeded(result):
+    _send_ok = _send_ok_fn(result)
+    if rec is not None:
+        rec.send_ok = _send_ok
+    if _send_ok:
         logger.info("回复已发送到 %s", from_user)
     else:
         logger.warning("回复发送失败到 %s（已入待发队列）", from_user)
 
     # ---- Send artifacts back to WeChat ----
-    await send_artifacts_back(client, from_user, context_token, artifacts)
-
+    await _send_artifacts(client, from_user, context_token, artifacts)
 
 
 async def _process_message_body(client, msg):
-    """Wrapper: sync pending_confirm from main, run, then write it back."""
-    _sync_from_main()
-    mod = sys.modules.get("wechatbridge.main")
-    if mod is not None:
-        globals()["pending_confirm"] = getattr(mod, "pending_confirm", None)
-        globals()["_pending_target"] = mod
-    try:
-        # call the implementation via a distinct name
-        return await _process_message_body_inner(client, msg)
-    finally:
-        mod = globals().get("_pending_target")
-        if mod is not None:
-            setattr(mod, "pending_confirm", globals().get("pending_confirm"))
+    """Single entry point — no global copy-in / copy-back.
+
+    All patchable dependencies and the ``pending_confirm`` slot are resolved
+    live from ``wechatbridge.main`` inside the inner function.  Nothing is
+    written back on exit, so a confirmation set by ``gate_and_run`` (or by a
+    nested/new dangerous command during execution) always survives.
+    """
+    return await _process_message_body_inner(client, msg)
 
 
 async def login_flow(client: ILinkClient) -> bool:
     """Perform QR code login flow.  Returns True on success."""
-    _sync_from_main()
+    _cfg = _main_attr("config", config)
     qrcode_str, qrcode_url = await client.get_qrcode()
 
     # Save QR code PNG from URL
@@ -851,34 +877,34 @@ async def login_flow(client: ILinkClient) -> bool:
             qr.add_data(qrcode_url)
             qr.make(fit=True)
             im = qr.make_image()
-            parent = os.path.dirname(os.path.abspath(config.qrcode_png_path))
+            parent = os.path.dirname(os.path.abspath(_cfg.qrcode_png_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            im.save(config.qrcode_png_path)
+            im.save(_cfg.qrcode_png_path)
             try:
-                os.chmod(config.qrcode_png_path, 0o600)
+                os.chmod(_cfg.qrcode_png_path, 0o600)
             except OSError:
                 pass
             logger.info(
-                "二维码图片已保存到 %s", config.qrcode_png_path
+                "二维码图片已保存到 %s", _cfg.qrcode_png_path
             )
         except Exception as e:
             logger.warning("保存二维码 PNG 失败: %s", e)
 
         # Write URL to file for external access (restrict permissions)
         try:
-            parent = os.path.dirname(os.path.abspath(config.qrcode_url_path))
+            parent = os.path.dirname(os.path.abspath(_cfg.qrcode_url_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            with open(config.qrcode_url_path, "w") as f:
+            with open(_cfg.qrcode_url_path, "w") as f:
                 f.write(qrcode_url)
-            os.chmod(config.qrcode_url_path, 0o600)
+            os.chmod(_cfg.qrcode_url_path, 0o600)
         except Exception as e:
             logger.warning("写入二维码 URL 文件失败: %s", e)
 
     logger.info(
         "请用手机微信扫描 %s 或下方二维码完成绑定",
-        config.qrcode_png_path,
+        _cfg.qrcode_png_path,
     )
 
     # Render ASCII QR code for terminal scanning
@@ -895,12 +921,12 @@ async def login_flow(client: ILinkClient) -> bool:
     except Exception as e:
         logger.debug("无法渲染 ASCII 二维码: %s", e)
 
-    logger.info("等待扫码...（超时 %d 秒）", config.qrcode_poll_timeout)
+    logger.info("等待扫码...（超时 %d 秒）", _cfg.qrcode_poll_timeout)
 
     try:
         bot_token, baseurl = await client.poll_qrcode_status(
             qrcode_str,
-            timeout=config.qrcode_poll_timeout,
+            timeout=_cfg.qrcode_poll_timeout,
         )
         client.state.bot_token = bot_token
         client.state.baseurl = baseurl
@@ -908,7 +934,7 @@ async def login_flow(client: ILinkClient) -> bool:
         client.state.save()
         logger.info("绑定成功！bot_token 已持久化")
         # 登录成功后清理二维码临时文件，避免遗留可复用的登录 URL / 图片
-        for stale_path in (config.qrcode_png_path, config.qrcode_url_path):
+        for stale_path in (_cfg.qrcode_png_path, _cfg.qrcode_url_path):
             try:
                 os.remove(stale_path)
             except OSError:

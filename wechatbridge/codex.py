@@ -32,7 +32,7 @@ from .runner_common import (
     _is_cli_binary_missing,
 )
 from .runner_common import _snapshot_regular_files as _rc_snapshot_regular_files
-from .result import ErrorCategory, RunResult, RunStatus
+from .result import ErrorCategory, RunResult, RunStatus, status_for_category
 
 logger = logging.getLogger("codex_runner")
 
@@ -963,10 +963,20 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
                     "codex retry done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
                     elapsed, len(r_artifacts), len(r_display), r_failed,
                 )
+                # Structured upstream status: rate-limit/quota/timeout failures
+                # must reach _run_llm_with_guard so throttle backoff and quota
+                # circuit-breaking actually fire (never collapse to ERROR).
+                if r_failed:
+                    retry_status = (
+                        status_for_category(r_cat)
+                        if r_cat is not ErrorCategory.NONE else RunStatus.ERROR
+                    )
+                else:
+                    retry_status = RunStatus.OK
                 return RunResult(
                     text=r_display, artifacts=r_artifacts,
                     status=(RunStatus.EMPTY if (r_empty and not r_cat and not r_failed)
-                            else (RunStatus.ERROR if r_failed else RunStatus.OK)),
+                            else retry_status),
                     error_category=r_cat, backend="codex", model=model_name,
                     elapsed_s=elapsed, continued=True,
                 )
@@ -999,8 +1009,15 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
         # is guarded by `not failed` but parse-empty also skips mark).
         if parsed_empty and not failed:
             status = RunStatus.EMPTY
+        elif failed:
+            # Map the classified category (rate limit / quota / timeout) to the
+            # matching RunStatus; only an unclassified failure stays ERROR.
+            status = (
+                status_for_category(parsed_cat)
+                if parsed_cat is not ErrorCategory.NONE else RunStatus.ERROR
+            )
         else:
-            status = (RunStatus.ERROR if failed else RunStatus.OK)
+            status = RunStatus.OK
         return RunResult(
             text=display, artifacts=artifacts,
             status=status, error_category=parsed_cat, backend="codex",

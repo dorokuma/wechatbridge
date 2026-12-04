@@ -102,9 +102,13 @@ def submit_background(fn: Callable[[], Awaitable[None]]) -> bool:
 
 
 async def _background_loop() -> None:
-    assert _jobs is not None
+    # Capture the queue locally: shutdown_background() may reset the global
+    # _jobs to None, but this worker must keep consuming/acking the queue it
+    # was started with (avoids restart-interleaving AttributeError).
+    queue = _jobs
+    assert queue is not None
     while True:
-        job = await _jobs.get()
+        job = await queue.get()
         try:
             await job()
         except asyncio.CancelledError:
@@ -114,7 +118,7 @@ async def _background_loop() -> None:
         except Exception:
             logger.exception("background job failed (isolated)")
         finally:
-            _jobs.task_done()
+            queue.task_done()
 
 
 async def shutdown_background(timeout: float = 10.0) -> int:
@@ -126,19 +130,30 @@ async def shutdown_background(timeout: float = 10.0) -> int:
     _closing = True
     if _jobs is None:
         return _dropped
+    worker = _worker
+    queue = _jobs
     try:
-        await asyncio.wait_for(_jobs.join(), timeout)
+        await asyncio.wait_for(queue.join(), timeout)
         return _dropped
     except (asyncio.TimeoutError, TimeoutError):
-        remaining = _jobs.qsize()
+        remaining = queue.qsize()
         _dropped += remaining
-        if _worker is not None and not _worker.done():
-            _worker.cancel()
-            try:
-                await _worker
-            except asyncio.CancelledError:
-                pass
         logger.warning(
-            "background shutdown timed out; cancelled worker, dropped=%d", remaining
+            "background shutdown timed out; cancelling worker, dropped=%d", remaining
         )
         return _dropped
+    finally:
+        # Cancel and reap the worker on EVERY path (normal drain or timeout):
+        # it is blocked on queue.get() with no sentinel, so join() completing
+        # never wakes it.  Leaving it pending leaks a task at loop close and
+        # makes a later start_background_worker() a no-op with _closing still
+        # True (all subsequent jobs silently dropped).
+        if worker is not None and not worker.done():
+            worker.cancel()
+        if worker is not None:
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+        _worker = None
+        _jobs = None

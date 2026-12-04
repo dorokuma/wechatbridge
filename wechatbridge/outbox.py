@@ -286,7 +286,14 @@ def _retry_dirty_save() -> None:
     entry = _dirty_get(abs_path)
     if entry is None:
         return
-    state, _ = entry
+    state, cached_sig = entry
+    # S9: an external writer may have rewritten/recreated the disk file after
+    # our save failed.  Never overwrite it with the stale in-memory slot; drop
+    # the slot and let the next _outbox_load_state() read the real disk content.
+    if cached_sig != _disk_sig(config.pending_reply_path):
+        logger.warning("待发队列磁盘已被外部改写，丢弃脏槽不覆盖: %s", config.pending_reply_path)
+        _dirty_pop(abs_path)
+        return
     _outbox_save_state(state)
 
 

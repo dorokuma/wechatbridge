@@ -345,6 +345,7 @@ async def _run_llm_with_guard(
         if rec is not None:
             rec.run_result = res
             rec.backend = res.backend or _get_backend()
+            rec.user_text = prompt  # seam 3: guard is every path's convergence
         return res
 
     for attempt in range(total_attempts):
