@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-05
+
+### Fixed
+
+- **Python 3.10 上 `current_turn` 清理报错（同 1.17.1 根因）**：`test_new_clears_epoch_boundary` 在 async 测试内 `current_turn.set()` 后用 `addCleanup(current_turn.reset, tok)` 还原；Python 3.10 的 `IsolatedAsyncioTestCase` 在不同 Context 中执行 cleanup 回调，reset 抛 `ValueError: ... was created in a different Context`（CI run 47384363762，710 个测试中 1 个 error，3.11/3.12 通过）。改为在测试任务内以 try/finally 同 Context reset。
+
 ## [1.18.0] - 2026-12-04
 
 ### Added
