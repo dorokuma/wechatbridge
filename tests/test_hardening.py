@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -8009,7 +8010,7 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
              mock.patch.object(self.mm, "load_prefs", return_value={}):
             self.mm.pending_confirm = p1
-            await self.mm._process_message_body(self._client(), msg)
+            await self.mm.process_message(self._client(), msg)
             # p1 consumed on confirm; p2 written during guard must survive.
             self.assertIs(self.mm.pending_confirm, p2)
             self.assertEqual(seen, ["rm -rf /tmp/A"])
@@ -8297,6 +8298,1399 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(os.path.isdir(scratch))
             with self.assertRaises(KeyError):
                 cfg_mod.config.ensure_instance_dir("bogus")
+
+
+class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
+    """v1.18.0 Commit 1: config knobs, SQLite WAL store, dHash, snapshot."""
+
+    def setUp(self):
+        from wechatbridge import memory_store as ms
+        self.ms = ms
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.addCleanup(ms.close_all_memory_connections)
+
+    def test_config_memory_defaults_and_bounds(self):
+        from wechatbridge import config as cfg_mod
+        # Instantiating AppConfig under a patched env actually runs the real
+        # parsing/clamping code in config.py (not a copied clamp expression).
+        with mock.patch.dict(os.environ, {}, clear=True):
+            fresh = cfg_mod.AppConfig()
+        self.assertIs(fresh.memory_enabled, False)
+        self.assertEqual(fresh.recall_max_items, 3)
+        self.assertEqual(fresh.recall_budget_bytes, 2400)
+        self.assertEqual(fresh.recall_half_life_days, 90.0)
+        self.assertEqual(fresh.recall_image_hamming, 6)
+        self.assertEqual(fresh.memory_media_max_mb, 2048)
+        self.assertEqual(fresh.memory_reply_max_bytes, 16384)
+        env = {
+            "WECHATBRIDGE_MEMORY": "on",
+            "WECHATBRIDGE_RECALL_MAX_ITEMS": "99",
+            "WECHATBRIDGE_RECALL_BUDGET_BYTES": "99999",
+            "WECHATBRIDGE_RECALL_HALF_LIFE_DAYS": "-3",
+            "WECHATBRIDGE_RECALL_IMAGE_HAMMING": "200",
+            "WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES": "10",
+        }
+        # These knobs are class-level statics computed at IMPORT time. To test
+        # config.py's REAL clamping (not a clamp expression copied into this
+        # test), import it fresh with the patched env in an isolated process.
+        probe = (
+            "import json,sys;sys.path.insert(0,"
+            + repr(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            + ");from wechatbridge.config import AppConfig as C;"
+            "print(json.dumps({"
+            "'enabled':C.memory_enabled,'max_items':C.recall_max_items,"
+            "'budget':C.recall_budget_bytes,'half':C.recall_half_life_days,"
+            "'hamming':C.recall_image_hamming,'reply':C.memory_reply_max_bytes}))"
+        )
+        proc = subprocess.run(["python3", "-c", probe], env=env,
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        vals = json.loads(proc.stdout)
+        self.assertIs(vals["enabled"], True)
+        self.assertEqual(vals["max_items"], 20)       # clamp 0..20
+        self.assertEqual(vals["budget"], 8192)        # clamp 0..8192
+        self.assertEqual(vals["half"], 90.0)          # <=0 -> 90
+        self.assertEqual(vals["hamming"], 6)          # out of 0..64 -> 6
+        self.assertEqual(vals["reply"], 256)          # floor 256
+
+    def test_instance_path_memory_two_instance_isolation(self):
+        from wechatbridge import config as cfg_mod
+        with mock.patch.object(cfg_mod, "_instance_data_dir_for",
+                               lambda inst: os.path.join(self.td.name, inst)):
+            with mock.patch.object(cfg_mod.config, "instance", "instA"):
+                a = cfg_mod.config.instance_path("memory")
+            with mock.patch.object(cfg_mod.config, "instance", "instB"):
+                b = cfg_mod.config.instance_path("memory")
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.endswith(os.path.join("instA", "memory")))
+        self.assertTrue(b.endswith(os.path.join("instB", "memory")))
+
+    def test_wal_migration_fts_and_like_fallback(self):
+        db = os.path.join(self.td.name, "memory.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        import sqlite3
+        self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        for tbl in ("turns", "media", "turn_media", "embeddings", "meta"):
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            self.assertIsNotNone(row, tbl)
+        epoch = self.ms.get_epoch(conn)
+        self.assertEqual(epoch, self.ms.bump_epoch(conn) - 1)
+        # FTS trigram external content table + triggers present when available.
+        if self.ms.probe_fts5_trigram():
+            conn.execute(
+                "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                (time.time(), 1, "你好世界abc", "回复"),
+            )
+            hit = conn.execute(
+                "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH ?",
+                ('"你好世"',),
+            ).fetchone()[0]
+            self.assertEqual(hit, 1)
+            conn.execute("DELETE FROM turns WHERE user_text='你好世界abc'")
+            hit2 = conn.execute(
+                "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH ?",
+                ('"你好世"',),
+            ).fetchone()[0]
+            self.assertEqual(hit2, 0)  # AFTER DELETE trigger keeps index in sync
+        # Like fallback query shape still finds rows when FTS is unavailable.
+        conn.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time(), 1, "fallback-marker-text", "r"),
+        )
+        like_hit = conn.execute(
+            "SELECT count(*) FROM turns WHERE user_text LIKE ? ESCAPE '\\'",
+            ("%fallback-marker%",),
+        ).fetchone()[0]
+        self.assertEqual(like_hit, 1)
+
+    def test_forward_migration_does_not_downgrade(self):
+        db = os.path.join(self.td.name, "future.db")
+        conn = self.ms.get_connection(db)
+        conn.execute("PRAGMA user_version = 99")
+        conn.close()
+        self.ms.close_all_memory_connections()
+        self.ms.init_db(db)
+        conn2 = self.ms.get_connection(db)
+        self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], 99)
+
+    def test_dhash_same_image_scaled_and_unrelated(self):
+        from PIL import Image, ImageDraw
+        im_a = Image.new("RGB", (120, 90), (30, 60, 200))
+        im_b = im_a.resize((40, 30), Image.BILINEAR)
+        im_c = Image.new("RGB", (120, 90), (240, 10, 20))
+        # Add structure so a pure colour-swap produces a genuinely different
+        # gradient (solid colours all hash to the same flat dHash).
+        d = ImageDraw.Draw(im_a)
+        d.rectangle([10, 10, 100, 70], outline=(255, 255, 0), width=4)
+        im_b = im_a.resize((40, 30), Image.BILINEAR)
+        d2 = ImageDraw.Draw(im_c)
+        d2.ellipse([5, 5, 110, 80], fill=(0, 0, 0))
+        imgs = {"a": im_a, "b": im_b, "c": im_c}
+        paths = {}
+        for k, im in imgs.items():
+            p = os.path.join(self.td.name, f"{k}.png")
+            im.save(p)
+            paths[k] = p
+        ha, hb, hc = (self.ms.compute_image_dhash(paths[k]) for k in ("a", "b", "c"))
+        self.assertTrue(all(len(h) == 16 for h in (ha, hb, hc)))
+        self.assertLessEqual(self.ms.hamming_hex(ha, hb), 6)
+        self.assertGreater(self.ms.hamming_hex(ha, hc), 6)
+        self.assertEqual(self.ms.compute_image_dhash(os.path.join(self.td.name, "missing")), "")
+
+    def test_dhash_exif_rotation(self):
+        from PIL import Image, ImageOps, ImageDraw
+        p1 = os.path.join(self.td.name, "plain.png")
+        p2 = os.path.join(self.td.name, "exif.jpg")
+        # Asymmetric pattern: a raw 90-degree rotation must produce a different
+        # hash; a solid colour would hash identically either way (vacuous).
+        im = Image.new("RGB", (120, 80), (10, 200, 100))
+        d = ImageDraw.Draw(im)
+        d.rectangle([5, 5, 55, 70], fill=(240, 20, 30))
+        d.ellipse([70, 10, 110, 50], fill=(0, 0, 0))
+        im.save(p1)
+        exif = Image.Exif()
+        exif[274] = 6  # rotate 90 degrees CW on display
+        im.save(p2, "JPEG", exif=exif)
+        # Orientation 6 means "rotate 90 CW for display" = ROTATE_270 of the
+        # stored pixels. compute_image_dhash applies exif_transpose, so its
+        # hash must match the explicitly-rotated image exactly. A flat image
+        # would make this vacuous, hence the asymmetric pattern + assertions.
+        rotated_path = os.path.join(self.td.name, "rotated_270.png")
+        im.transpose(Image.Transpose.ROTATE_270).save(rotated_path)
+        h_rot = self.ms.compute_image_dhash(rotated_path)
+        h_exif = self.ms.compute_image_dhash(p2)
+        self.assertNotEqual(h_rot, "0000000000000000")  # non-trivial pattern
+        self.assertEqual(h_exif, h_rot)  # exif_transpose applied
+        # The upright (0-degree) hash is clearly different -> asymmetric.
+        self.assertGreater(
+            self.ms.hamming_hex(self.ms.compute_image_dhash(p1), h_exif), 12)
+
+    def test_archive_media_atomic_copy_no_hardlink(self):
+        from PIL import Image
+        src = os.path.join(self.td.name, "src.png")
+        Image.new("RGB", (10, 10), (1, 2, 3)).save(src)
+        media_root = os.path.join(self.td.name, "media")
+        rel = self.ms.archive_media(src, media_root)
+        self.assertIsNotNone(rel)
+        dst = os.path.join(media_root, rel)
+        self.assertTrue(dst.endswith(os.path.join(rel.split("/")[0], rel.split("/")[1])))
+        self.assertEqual(os.stat(dst).st_nlink, 1)  # NEVER os.link
+        self.assertEqual(os.stat(dst).st_mode & 0o777, 0o600)
+        self.assertEqual(self.ms.sha256_file(src), rel.split("/")[1])
+
+    def test_media_lru_eviction_keeps_metadata_and_dhash(self):
+        db = os.path.join(self.td.name, "memory.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        media_root = os.path.join(self.td.name, "media")
+        for i in range(2):
+            src = os.path.join(self.td.name, f"lru{i}.bin")
+            with open(src, "wb") as f:
+                f.write(bytes([65 + i]) * 1024)  # distinct bytes => distinct sha256
+            rel = self.ms.archive_media(src, media_root)
+            sha = rel.split("/")[1]
+            now = time.time() + i
+            conn.execute(
+                "INSERT INTO media(sha256,kind,size,rel_path,dhash,first_seen,last_used) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (sha, "image", 1024, rel, "abcdef0123456789", now, now),
+            )
+        with mock.patch.object(self.ms.config, "memory_media_max_mb", 0):
+            evicted = self.ms.evict_media_lru(media_root, conn)
+        self.assertEqual(evicted, 2)
+        rows = conn.execute("SELECT sha256, rel_path, dhash FROM media").fetchall()
+        self.assertEqual(len(rows), 2)
+        for _sha, rel, dhash in rows:
+            self.assertEqual(rel, "")  # disk copy cleared
+            self.assertEqual(dhash, "abcdef0123456789")  # metadata retained
+
+    def test_like_to_fts_upgrade_rebuild_and_wipe_no_malformed(self):
+        """Oracle M1/S2: LIKE-mode db with history upgraded to FTS must rebuild
+        the shadow index; wipe/forget must not raise 'malformed'."""
+        db = os.path.join(self.td.name, "legacy.db")
+        # Simulate a LIKE-mode creation (no FTS5 trigram) with historical rows.
+        with mock.patch.object(self.ms, "probe_fts5_trigram", return_value=False):
+            c0 = self.ms.get_connection(db)
+            c0.execute(
+                "INSERT INTO turns(ts,epoch,user_text,reply_text) "
+                "VALUES(?,1,'你好世界abc','')", (time.time(),))
+        self.ms.close_all_memory_connections()
+        if not self.ms.probe_fts5_trigram():
+            self.skipTest("FTS5 trigram unavailable in this SQLite build")
+        conn = self.ms.get_connection(db)  # _migrate now adds FTS + rebuilds
+        # Historical row is searchable after upgrade.
+        hits = conn.execute(
+            "SELECT rowid FROM turns_fts WHERE turns_fts MATCH ?",
+            ('"你好世"',),
+        ).fetchall()
+        self.assertEqual(len(hits), 1)
+        # Wipe must NOT raise and must clear all rows.
+        self.ms.wipe_memory(conn)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        # forget_turns on a fresh history must also work.
+        conn.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) "
+            "VALUES(?,1,'新的历史内容','')", (time.time(),))
+        tid = conn.execute("SELECT id FROM turns LIMIT 1").fetchone()[0]
+        self.assertEqual(self.ms.forget_turns([tid], conn), 1)
+
+    def test_half_migrated_fts_shadow_rebuild_and_wipe(self):
+        """Oracle should-fix 1: a db that already has FTS DDL + history but
+        an empty shadow index must self-heal on get_connection so wipe/forget
+        never raise 'database disk image is malformed'."""
+        if not self.ms.probe_fts5_trigram():
+            self.skipTest("FTS5 trigram unavailable in this SQLite build")
+        db = os.path.join(self.td.name, "half_migrated.db")
+        # Build the残留 directly: full base schema + historical turns and an
+        # FTS virtual table, but NO triggers / shadow index yet (a prior
+        # migration that created the DDL and stopped before the rebuild).
+        raw = sqlite3.connect(db)
+        raw.executescript(self.ms._SCHEMA_SQL)
+        raw.execute("PRAGMA user_version=1")
+        raw.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('epoch','1')")
+        raw.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) "
+            "VALUES(?,1,'半迁移历史','回复')", (time.time(),))
+        raw.execute(
+            "CREATE VIRTUAL TABLE turns_fts USING fts5("
+            "user_text, reply_text, content='turns', content_rowid='id', tokenize='trigram')"
+        )
+        raw.commit()
+        raw.close()
+        self.ms.close_all_memory_connections()
+        # Reopen: _migrate sees FTS DDL + history, runs integrity-check, and
+        # rebuilds the shadow index so wipe must succeed without 'malformed'.
+        conn2 = self.ms.get_connection(db)
+        self.ms.wipe_memory(conn2)
+        self.assertEqual(conn2.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        # A subsequent forget on fresh history must also work.
+        conn2.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) "
+            "VALUES(?,1,'新的历史','回复')", (time.time(),))
+        tid = conn2.execute("SELECT id FROM turns LIMIT 1").fetchone()[0]
+        self.assertEqual(self.ms.forget_turns([tid], conn2), 1)
+
+    def test_epoch_floors_keyed_by_db_path_not_instance(self):
+        """Oracle M2: A instance floor must never leak into B's connection."""
+        db_a = os.path.join(self.td.name, "floor_a.db")
+        db_b = os.path.join(self.td.name, "floor_b.db")
+        self.ms.init_db(db_a)
+        self.ms.init_db(db_b)
+        ca = self.ms.get_connection(db_a)
+        cb = self.ms.get_connection(db_b)
+        # Seed B's floor low, then advance A's floor with a different instance.
+        self.ms.reset_epoch_floor()
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: db_a):
+            floor_a = self.ms.bump_epoch_floor("instA")
+        # B connection must see EXACTLY B's persisted epoch (1), not A's floor.
+        self.assertEqual(self.ms.current_epoch(ca), floor_a)
+        self.assertEqual(self.ms.current_epoch(cb), self.ms.get_epoch(cb))
+        self.assertLess(self.ms.current_epoch(cb), floor_a)
+
+    def test_redact_sensitive_text_live_key_and_paths(self):
+        from wechatbridge import security as sec
+        with mock.patch.object(sec.config, "magpie_api_key", "LIVEKEY_abcdef123456"):
+            out = sec.redact_sensitive_text("key=LIVEKEY_abcdef123456 @/etc/passwd end")
+        self.assertNotIn("LIVEKEY_abcdef123456", out)
+        self.assertIn("[REDACTED]", out)
+        self.assertIn("[blocked-path]", out)
+
+    def test_create_snapshot_single_file_no_wal(self):
+        db = os.path.join(self.td.name, "memory.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        conn.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time(), 1, "snap-marker", "r"),
+        )
+        snap = os.path.join(self.td.name, "memory.db.snapshot")
+        self.ms.create_snapshot(snap, db)
+        self.assertTrue(os.path.isfile(snap))
+        self.assertFalse(os.path.exists(snap + "-wal"))
+        self.assertFalse(os.path.exists(snap + "-shm"))
+        self.assertEqual(os.stat(snap).st_mode & 0o777, 0o600)
+        import sqlite3
+        c = sqlite3.connect(snap)
+        self.assertEqual(c.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        self.assertEqual(
+            c.execute("SELECT count(*) FROM turns WHERE user_text='snap-marker'").fetchone()[0], 1
+        )
+        c.close()
+
+    def test_teardown_during_connect_does_not_publish_stale_migration(self):
+        """reviewer-r5: pair generation bump + migrated wipe atomically.
+
+        get_connection() must capture the connection's generation BEFORE
+        _connect(). If close_all_memory_connections() tears down while the
+        fresh connection is being opened, that captured generation is stale
+        and _mark_migrated() must refuse to publish the path as migrated.
+        Under the old code _migrate() read the generation AFTER _connect(),
+        saw the post-teardown value, and wrongly cached the stale path as
+        healthy -- so a later reopen skipped migration entirely.
+        """
+        ms = self.ms
+        db = os.path.join(self.td.name, "teardown_race.db")
+        abs_path = os.path.abspath(db)
+        orig_connect = ms._connect
+        fired = {"n": 0}
+
+        def racing_connect(path):
+            # Land teardown exactly once, between the generation sample in
+            # get_connection() and the real connection creation.
+            if path == abs_path and fired["n"] == 0:
+                fired["n"] += 1
+                ms.close_all_memory_connections()
+            return orig_connect(path)
+
+        with mock.patch.object(ms, "_connect", side_effect=racing_connect):
+            conn = ms.get_connection(db)
+            # The connection opened AFTER teardown is healthy and migrated.
+            self.assertEqual(
+                conn.execute("PRAGMA user_version").fetchone()[0],
+                ms.SCHEMA_VERSION,
+            )
+        # The injection must really have fired for the exact absolute path,
+        # else the stale-generation assertion below would be a vacuous pass.
+        self.assertEqual(fired["n"], 1)
+
+        # The stale captured generation must have made _mark_migrated()
+        # refuse the write: the path is NOT cached as migrated.
+        with ms._migration_locks_guard:
+            self.assertNotIn(abs_path, ms._migrated_paths)
+
+        # Reopen (after the teardown invalidated thread-local slots) must
+        # migrate + publish normally -- no stale "already migrated" cache.
+        ms.close_all_memory_connections()
+        fresh = ms.get_connection(db)
+        self.assertEqual(
+            fresh.execute("PRAGMA user_version").fetchone()[0],
+            ms.SCHEMA_VERSION,
+        )
+        with ms._migration_locks_guard:
+            self.assertIn(abs_path, ms._migrated_paths)
+
+        # reviewer-r6 (cached-path variant): the path is ALREADY published as
+        # migrated, so the normal fast path would skip both _connect and
+        # _migrate. Drop this thread's cached slot to force a reconnect, then
+        # inject a teardown DURING that _connect: it wipes _migrated_paths, so
+        # the POST-connect _is_migrated probe must re-run _migrate even though
+        # the path started cached -- and the generation sampled BEFORE
+        # _connect is stale, so the re-run must NOT re-publish the path.
+        with ms._migration_locks_guard:
+            self.assertIn(abs_path, ms._migrated_paths)  # precondition
+        _slots = ms._thread_conns()
+        _cached = _slots.pop(abs_path, None)
+        if _cached is not None:
+            _cached.close()
+        cached_inject = {"n": 0}
+        real_connect = ms._connect
+
+        def racing_connect_cached(path):
+            if path == abs_path and cached_inject["n"] == 0:
+                cached_inject["n"] += 1
+                ms.close_all_memory_connections()
+            return real_connect(path)
+
+        with mock.patch.object(ms, "_migrate", wraps=ms._migrate) as migrate_spy, \
+                mock.patch.object(ms, "_connect", side_effect=racing_connect_cached):
+            cached_reopen = ms.get_connection(db)
+        self.assertEqual(cached_inject["n"], 1)
+        # Teardown wiped the migrated set mid-connect, so the post-connect
+        # probe had to invoke _migrate again despite the cached precondition.
+        self.assertEqual(migrate_spy.call_count, 1)
+        # ... but the stale start_gen kept it from re-publishing the path.
+        with ms._migration_locks_guard:
+            self.assertNotIn(abs_path, ms._migrated_paths)
+        self.assertEqual(
+            cached_reopen.execute("PRAGMA user_version").fetchone()[0],
+            ms.SCHEMA_VERSION,
+        )
+
+        # Concurrent multi-threaded stress: many threads open the SAME db at
+        # once (first-open migration races on the per-path lock) and each uses
+        # its own thread-local connection. No global teardown runs during the
+        # storm -- teardown is GLOBAL by design and legitimately closes in-use
+        # connections, so a teardown-during-statement is not the invariant
+        # under test. The single teardown-during-connect race is covered
+        # deterministically above; here we assert get_connection is race-free
+        # across threads and every returned connection is usable. Drop cached
+        # state first so all six threads race from a cold, unmigrated state on
+        # the real per-path _migration_lock (not the _migrated_paths fast path).
+        import threading
+        ms.close_all_memory_connections()
+        errors = []
+        start = threading.Event()
+
+        def opener():
+            try:
+                start.wait(5)
+                for _ in range(25):
+                    c = ms.get_connection(db)
+                    self.assertEqual(c.execute("SELECT 1").fetchone()[0], 1)
+            except Exception as exc:  # pragma: no cover - failure evidence
+                errors.append(exc)
+
+        threads = [threading.Thread(target=opener) for _ in range(6)]
+        for t in threads:
+            t.start()
+        start.set()
+        for t in threads:
+            t.join(10)
+        for t in threads:
+            self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [], [repr(e) for e in errors])
+        # The cold first-open race published exactly one migration: the path
+        # is cached and every connection sees the current schema version.
+        with ms._migration_locks_guard:
+            self.assertIn(abs_path, ms._migrated_paths)
+        self.assertEqual(
+            ms.get_connection(db).execute("PRAGMA user_version").fetchone()[0],
+            ms.SCHEMA_VERSION,
+        )
+        # A teardown followed by a fresh open on the main thread is still
+        # fully usable after the concurrent storm.
+        ms.close_all_memory_connections()
+        final = ms.get_connection(db)
+        self.assertEqual(
+            final.execute("PRAGMA user_version").fetchone()[0],
+            ms.SCHEMA_VERSION,
+        )
+
+
+class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
+    """v1.18.0 Commit 2: recall provider + async post-run ingest."""
+
+    def setUp(self):
+        from wechatbridge import memory as mm, memory_recall as rec, memory_store as ms
+        from wechatbridge import config as cfg_mod, postrun
+        self.mm, self.rec, self.ms = mm, rec, ms
+        self.cfg = cfg_mod
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        self.addCleanup(postrun.clear_post_run_hooks)
+        self.addCleanup(lambda: setattr(mm, "_hooks_registered", False))
+        self.db = os.path.join(self.td.name, "memory.db")
+        ms.init_db(self.db)
+        ms.get_connection(self.db)
+        # Patch the module-level helpers the recall/ingest code uses, so they
+        # point at this test's isolated db + memory dir.
+        self.patchers = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: self.td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: self.db),
+            mock.patch.object(rec.config, "memory_enabled", True),
+            mock.patch.object(mm.config, "memory_enabled", True),
+        ]
+        for p in self.patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _insert_turn(self, user_text, reply_text="", epoch=1, ts=None):
+        conn = self.ms.get_connection()
+        cur = conn.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (ts or time.time(), epoch, user_text, reply_text),
+        )
+        return cur.lastrowid
+
+    def test_off_state_no_hooks_no_dir_identity(self):
+        from wechatbridge.prompting import (
+            clear_context_providers, _providers, assemble_prompt,
+        )
+        from wechatbridge import postrun
+        clear_context_providers()
+        postrun.clear_post_run_hooks()
+        memdir = os.path.join(self.td.name, "should-not-exist-memory")
+        with mock.patch.object(self.mm.config, "memory_enabled", False), \
+             mock.patch.object(self.ms, "memory_dir", lambda instance=None: memdir):
+            self.mm._hooks_registered = False
+            self.mm.setup_memory()
+            self.assertFalse(os.path.exists(memdir))
+            self.assertEqual(len(_providers), 0)
+            self.assertEqual(len(postrun._post_run_hooks), 0)
+            prompt = "  原始 prompt  "
+            out = asyncio.run(assemble_prompt(prompt))
+            self.assertIs(out, prompt)  # byte-for-byte identity
+
+    def test_setup_registers_provider_and_hook(self):
+        from wechatbridge.prompting import _providers, clear_context_providers
+        from wechatbridge import postrun
+        clear_context_providers()
+        postrun.clear_post_run_hooks()
+        self.mm._hooks_registered = False
+        self.mm.setup_memory()
+        self.assertEqual(len(_providers), 1)
+        self.assertEqual(len(postrun._post_run_hooks), 1)
+        # Idempotent
+        self.mm.setup_memory()
+        self.assertEqual(len(_providers), 1)
+        self.mm.teardown_memory()
+        self.assertEqual(len(_providers), 0)
+        self.assertEqual(len(postrun._post_run_hooks), 0)
+
+    async def test_ingest_idempotent_and_failed_turn_only_user_text(self):
+        from wechatbridge.result import RunResult, RunStatus
+        from wechatbridge.postrun import TurnRecord, start_background_worker, shutdown_background
+        start_background_worker(maxsize=8)
+        self.mm.setup_memory()
+        rec = TurnRecord(
+            pre_assembly_user_text="上次那个问题",
+            source_msg_ids=["message_id:m1"],
+            backend="agy",
+            run_result=RunResult(text="错误气泡", status=RunStatus.ERROR),
+        )
+        self.mm._post_run_hook(rec)
+        self.mm._post_run_hook(rec)  # double delivery -> must be idempotent
+        for _ in range(50):
+            if self.ms.get_connection().execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        await shutdown_background(timeout=0.5)
+        conn = self.ms.get_connection()
+        rows = conn.execute("SELECT user_text, reply_text FROM turns").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "上次那个问题")
+        self.assertEqual(rows[0][1], "")  # failed -> no reply stored
+
+    async def test_control_cmd_epoch_boundary_advances(self):
+        from wechatbridge.postrun import TurnRecord, start_background_worker, shutdown_background
+        self.ms.reset_epoch_floor()
+        before = self.ms.current_epoch()
+        start_background_worker(maxsize=8)
+        # A successful /new marks epoch_boundary (slash_meta sets it only on a
+        # success card). The hook must advance the floor in memory, submit a
+        # lightweight persist job, and NEVER insert a turns row.
+        rec = TurnRecord(raw_user_text="/new", is_control_cmd=True,
+                         epoch_boundary=True)
+        self.mm._post_run_hook(rec)
+        self.assertEqual(self.ms.current_epoch(), before + 1)
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        # A bare /help control command (no boundary) does nothing.
+        rec2 = TurnRecord(raw_user_text="/help", is_control_cmd=True)
+        self.mm._post_run_hook(rec2)
+        self.assertEqual(self.ms.current_epoch(), before + 1)
+        # CRITICAL (reviewer #1): a /new card that FAILED must not advance.
+        rec3 = TurnRecord(raw_user_text="/new", is_control_cmd=True,
+                          epoch_boundary=False)
+        self.mm._post_run_hook(rec3)
+        self.assertEqual(self.ms.current_epoch(), before + 1)
+        # Drain the async persist job before inspecting the persisted epoch.
+        await shutdown_background(timeout=0.5)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(conn), before + 1)
+
+    def test_recall_trigram_threshold_and_epoch_exclusion(self):
+        from wechatbridge.prompting import PromptContext
+        # Prior-epoch turn with a 6-char Chinese phrase -> 2 non-overlap trigrams.
+        self._insert_turn("上海天气怎么样今天", "回复说上海天气不错", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        # Query shares both trigrams -> admitted.
+        ctx = PromptContext(user_text="上海天气怎么样", backend="agy")
+        blk = self.rec.memory_context_provider(ctx)
+        self.assertIsNotNone(blk)
+        self.assertIn("上海天气", blk.text)
+        self.assertNotIn("@", blk.text.split("你：")[0])
+        # Single 3-char trigram must NOT inject (S2 hard gate).
+        ctx2 = PromptContext(user_text="上海天", backend="agy")
+        self.assertIsNone(self.rec.memory_context_provider(ctx2))
+        # Current-epoch turn alone must not be recalled.
+        conn = self.ms.get_connection()
+        conn.execute("DELETE FROM turns")
+        self._insert_turn("北京烤鸭很好吃呀", "回复", epoch=self.ms.current_epoch())
+        self.assertIsNone(self.rec.memory_context_provider(PromptContext(user_text="北京烤鸭很好吃")))
+
+    def test_recall_budget_utf8_safe_and_last_snapshot(self):
+        from wechatbridge.prompting import PromptContext
+        self._insert_turn("预算测试关键词短语匹配内容", "简短回复", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        # Low budget (header ~73B + a short candidate line) must still fit the
+        # FULL block within budget and never inject a header-only shell.
+        with mock.patch.object(self.rec.config, "recall_budget_bytes", 240):
+            blk = self.rec.memory_context_provider(PromptContext(user_text="预算测试关键词"))
+        self.assertIsNotNone(blk)
+        self.assertLessEqual(len(blk.text.encode("utf-8")), 240)
+        self.assertIn("预算测试", blk.text)
+        snap = self.rec.get_last_recall()
+        self.assertTrue(snap["injected"])
+        self.assertIn("candidates", snap)
+        # budget == 0 => zero injection, reason empty_budget (oracle S4).
+        with mock.patch.object(self.rec.config, "recall_budget_bytes", 0):
+            self.assertIsNone(self.rec.memory_context_provider(
+                PromptContext(user_text="预算测试关键词")))
+        self.assertEqual(self.rec.get_last_recall()["reason"], "empty_budget")
+
+    def test_five_char_chinese_query_boundary_trigram(self):
+        """Oracle S1: a 5-char Chinese query must produce 2 boundary trigrams
+        and recall a matching history, while a 3-char query stays blocked."""
+        from wechatbridge.prompting import PromptContext
+        terms = self.rec.build_query_terms("天气怎么样")
+        self.assertEqual(len(terms), 2)  # left trigram + right trigram
+        self._insert_turn("上海天气怎么样今天", "回复说天气不错", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        blk = self.rec.memory_context_provider(PromptContext(user_text="天气怎么样"))
+        self.assertIsNotNone(blk)
+        self.assertIn("天气", blk.text)
+        # A single 3-char trigram must still not inject (S2 preserved).
+        self.assertEqual(len(self.rec.build_query_terms("天气怎")), 1)
+        self.assertIsNone(self.rec.memory_context_provider(PromptContext(user_text="天气怎")))
+
+    def test_image_candidates_sha_and_dhash(self):
+        """Image recall: same-sha or near-dHash image surfaces a turn with a
+        controlled relative media path."""
+        from wechatbridge.prompting import PromptContext
+        from wechatbridge.media import MediaItem
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (32, 32), (200, 30, 40))
+        d = ImageDraw.Draw(img)
+        d.rectangle([2, 2, 16, 20], fill=(0, 0, 0))
+        src = os.path.join(self.td.name, "recall_img.png")
+        img.save(src)
+        sha = self.ms.sha256_file(src)
+        dhash = self.ms.compute_image_dhash(src)
+        media_root = os.path.join(self.td.name, "media")
+        rel = self.ms.archive_media(src, media_root, sha)
+        conn = self.ms.get_connection()
+        tid = self._insert_turn("看这张图片", "图片回复", epoch=1)
+        conn.execute(
+            "INSERT INTO media(sha256,kind,dhash,rel_path,size,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (sha, "image", dhash, rel, os.path.getsize(src), time.time(), time.time()),
+        )
+        conn.execute("INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid, sha))
+        self.ms.set_meta("epoch", "2")
+        # Inbound image with the same sha -> image candidate admitted.
+        inbound = MediaItem(kind="image", local_path=src, sha256=sha)
+        blk = self.rec.memory_context_provider(
+            PromptContext(user_text="", backend="agy", media_items=[inbound]))
+        self.assertIsNotNone(blk)
+        self.assertIn("memory/media/", blk.text)
+        self.assertNotIn("@", blk.text.split("你：")[0])
+        self.assertNotIn(self.td.name, blk.text)  # no host absolute path
+
+    def test_info_logs_never_contain_user_content(self):
+        """Persistent-memory INFO logs contain only counters, never user text."""
+        from wechatbridge.prompting import PromptContext
+        marker = "绝密用户内容MARKER_XYZ"
+        self._insert_turn("上海天气怎么样今天" + marker, "回复", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        with self.assertLogs("wechatbridge.memory.recall", level="INFO") as cap:
+            blk = self.rec.memory_context_provider(PromptContext(user_text="上海天气怎么样"))
+        self.assertIsNotNone(blk)
+        joined = "\n".join(cap.output)
+        self.assertNotIn(marker, joined)
+        self.assertNotIn("上海天气", joined)
+
+    def test_recall_deadline_and_provider_exception_isolated(self):
+        from wechatbridge.prompting import PromptContext
+        # Ensure the no-history short-circuit does not mask the exception.
+        self._insert_turn("北京天气真不错呀", "回复", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        with mock.patch.object(self.rec, "_build_segments", side_effect=RuntimeError("boom")):
+            self.assertIsNone(self.rec.memory_context_provider(PromptContext(user_text="上海天气怎么样")))
+        snap = self.rec.get_last_recall()
+        self.assertFalse(snap["injected"])
+        self.assertIn("error", snap["reason"])
+
+    def test_recall_hard_deadline_zero_injection(self):
+        from wechatbridge.prompting import PromptContext
+        self._insert_turn("上海天气怎么样今天", "回复", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        # A zero-second deadline is already expired at entry -> zero injection.
+        with mock.patch.object(self.rec, "_DEADLINE_S", 0):
+            blk = self.rec.memory_context_provider(
+                PromptContext(user_text="上海天气怎么样")
+            )
+        self.assertIsNone(blk)
+        self.assertFalse(self.rec.get_last_recall()["injected"])
+
+    async def test_background_queue_full_does_not_block(self):
+        from wechatbridge import postrun as pr
+        from wechatbridge.postrun import TurnRecord
+        pr.start_background_worker(maxsize=1)
+        async def _block():
+            await asyncio.sleep(10)
+        # Fill the single slot.
+        pr.submit_background(_block)
+        self.mm.setup_memory()
+        rec = TurnRecord(pre_assembly_user_text="用户问题", source_msg_ids=["message_id:q1"])
+        t0 = time.monotonic()
+        self.mm._post_run_hook(rec)  # queue full -> WARNING, never blocks
+        self.assertLess(time.monotonic() - t0, 0.5)
+        await pr.shutdown_background(timeout=0.2)
+
+    async def test_stale_payload_does_not_roll_back_epoch(self):
+        """Oracle M2: a delayed/reordered persist job with an older target
+        must not roll the persisted epoch backwards (max(db, target)). Also
+        cover cold-start /new -> ingest -> restart keeping epoch >= 2."""
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        self.ms.reset_epoch_floor()
+        start_background_worker(maxsize=8)
+        conn = self.ms.get_connection()
+        self.ms.set_meta("epoch", "7", conn)
+        # Directly exercise the worker-side floor persister: a stale target 2
+        # must leave the persisted 7 untouched.
+        self.mm._persist_epoch_floor(2)
+        self.assertEqual(self.ms.get_epoch(conn), 7)
+        # Cold-start /new -> ingest -> restart: with NO persisted epoch yet,
+        # a /new advances the in-process floor to 2; the following turn must
+        # persist that floor into the db. After a restart (reset floor +
+        # seed from the db) the epoch must stay >= 2, never roll back to 1.
+        cold_root = os.path.join(self.td.name, "cold_root")
+        cold_db = os.path.join(cold_root, "memory.db")
+        self.ms.init_db(cold_db)
+        cold_conn = self.ms.get_connection(cold_db)
+        self.assertEqual(self.ms.get_epoch(cold_conn), 1)  # fresh db
+        self.ms.reset_epoch_floor()
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: cold_db), \
+             mock.patch.object(self.ms, "memory_dir", lambda instance=None: cold_root):
+            cold_floor = self.ms.bump_epoch_floor("default")  # /new -> 2
+            self.assertEqual(cold_floor, 2)
+            payload = {
+                "epoch": None, "user_text": "冷启动对话", "reply_text": "答复",
+                "media": (), "instance": "default", "dedup_key": None,
+                "backend": "agy", "model": "", "status": "ok",
+                "continued": False, "send_ok": True, "artifacts": "[]",
+            }
+            self.mm._ingest_turn_sync(payload)
+        # Ingest persisted the floor >= 2 and stamped the turn with it.
+        self.assertGreaterEqual(self.ms.get_epoch(cold_conn), 2)
+        self.assertGreaterEqual(cold_conn.execute(
+            "SELECT epoch FROM turns LIMIT 1").fetchone()[0], 2)
+        # Restart: drop the in-process floor and re-seed from the db only.
+        self.ms.close_all_memory_connections()
+        # Clear the leaked test path from the GLOBAL floor map under the same
+        # db_path_for_instance patch the bump used; reset_epoch_floor() with no
+        # arg would key by self.db instead and leave cold_db's floor behind.
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: cold_db):
+            self.ms.reset_epoch_floor("default")
+        self.assertNotIn(os.path.abspath(cold_db), self.ms._epoch_floors)
+        # Cap SQL fired during the restart's FIRST open of the healthy db.
+        # seed_epoch_floor() is what actually opens it (it calls get_connection),
+        # so attach the trace callback at _connect time, before _migrate runs.
+        # A healthy db must never pay for a full-corpus FTS rebuild: the O(1)
+        # docsize probe + integrity-check path must suffice.
+        restart_sql = []
+        real_connect = self.ms._connect
+
+        def _traced_connect(path):
+            conn = real_connect(path)
+            conn.set_trace_callback(restart_sql.append)
+            return conn
+
+        with mock.patch.object(self.ms, "_connect", side_effect=_traced_connect):
+            self.ms.seed_epoch_floor(cold_db)
+            restarted = self.ms.get_connection(cold_db)
+        rebuilds = [s for s in restart_sql if "VALUES('rebuild')" in s]
+        self.assertEqual(rebuilds, [], restart_sql)
+        # close_all_memory_connections() cleared _migrated_paths; the restarted
+        # connection re-migrates ONCE and marks the db. A second thread opening
+        # the same healthy db must hit the _migrated_paths fast path: get_connection
+        # must not call _migrate at all (verified below via the wraps spy), and
+        # the shadow docsize index must be preserved across that second open.
+        self.assertIn(os.path.abspath(cold_db), self.ms._migrated_paths)
+        self.assertGreaterEqual(self.ms.current_epoch(restarted), 2)
+        self.assertGreaterEqual(self.ms.get_epoch(restarted), 2)
+        self.assertIn(os.path.abspath(cold_db), self.ms._migrated_paths)
+        docsize_after_first = restarted.execute(
+            "SELECT count(*) FROM turns_fts_docsize").fetchone()[0]
+
+        import threading
+        migrate_spy = mock.patch.object(
+            self.ms, "_migrate", wraps=self.ms._migrate)
+        mocked_migrate = migrate_spy.start()
+        self.addCleanup(migrate_spy.stop)
+        box = {}
+
+        def _second_thread_open():
+            # Distinct thread -> no cached per-thread connection, so it goes
+            # through get_connection()'s migration gate for this db, which must
+            # hit the _migrated_paths fast path (zero _migrate calls).
+            self.assertIn(os.path.abspath(cold_db), self.ms._migrated_paths)
+            before = mocked_migrate.call_count
+            other = self.ms.get_connection(cold_db)
+            box["migrate_delta"] = mocked_migrate.call_count - before
+            return other.execute(
+                "SELECT count(*) FROM turns_fts_docsize").fetchone()[0]
+
+        def _run():
+            try:
+                box["docsize"] = _second_thread_open()
+            except BaseException as exc:  # surface thread failure to main
+                box["error"] = exc
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertNotIn("error", box, box.get("error"))
+        self.assertEqual(box["migrate_delta"], 0)
+        self.assertEqual(box["docsize"], docsize_after_first)
+        await shutdown_background(timeout=0.5)
+
+    def test_close_all_connections_invalidates_other_threads(self):
+        """Reviewer #2: a thread whose cached conn was closed by teardown must
+        transparently rebuild it (no cross-thread ProgrammingError)."""
+        db = self.db
+        box = {}
+
+        def _worker():
+            self.ms.get_connection(db)
+            box["ready"].set()
+            box["go"].wait(5)
+            # get_connection(None/this db) must rebuild a usable connection
+            # after another thread advanced the generation via teardown.
+            box["fresh"] = self.ms.get_connection(db).execute("SELECT 2").fetchone()[0]
+
+        import threading
+        box["ready"] = threading.Event()
+        box["go"] = threading.Event()
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        box["ready"].wait(5)
+        self.ms.close_all_memory_connections()
+        box["go"].set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(box.get("fresh"), 2)
+
+    def test_wipe_keeps_epoch_monotonic(self):
+        self._insert_turn("历史内容", "回复", epoch=1)
+        before = self.ms.get_epoch()
+        self.ms.wipe_memory()
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(), before)  # epoch never rolls back
+
+
+class TestV118MemorySlashAndE2ECommit3(unittest.IsolatedAsyncioTestCase):
+    """v1.18.0 Commit 3: /recall + /memory slash wiring, S3, E2E isolation."""
+
+    def setUp(self):
+        from wechatbridge import main as mm, memory as mem, memory_recall as rec
+        from wechatbridge import memory_store as ms, postrun, prompting, slash_meta as sm
+        self.mm, self.mem, self.rec, self.ms = mm, mem, rec, ms
+        self.postrun, self.prompting, self.sm = postrun, prompting, sm
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.db = os.path.join(self.td.name, "memory.db")
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        ms.init_db(self.db)
+        ms.get_connection(self.db)
+        prompting.clear_context_providers()
+        postrun.clear_post_run_hooks()
+        self.addCleanup(prompting.clear_context_providers)
+        self.addCleanup(postrun.clear_post_run_hooks)
+        self.addCleanup(lambda: setattr(self.mem, "_hooks_registered", False))
+        self.addCleanup(lambda: setattr(self.mm, "pending_confirm", None))
+        self.mm.pending_confirm = None
+        self.enabled_patches = []
+        self.patchers = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: self.td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: self.db),
+            mock.patch.object(self.mm.config, "confirm_token", "y"),
+            mock.patch.object(self.mm.config, "pending_confirm_ttl", 300),
+            mock.patch.object(self.mm.config, "session_base_dir", self.td.name),
+            mock.patch.object(self.mm.config, "progress_notice", False),
+        ]
+        for mod in (sm, self.mem, self.rec, self.mm):
+            p = mock.patch.object(mod.config, "memory_enabled", True)
+            self.enabled_patches.append(p)
+        for p in self.patchers + self.enabled_patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _set_enabled(self, value):
+        # Temporarily override the patched memory_enabled on each config object.
+        self._enable_overrides = []
+        for mod in (self.sm, self.mem, self.rec, self.mm):
+            p = mock.patch.object(mod.config, "memory_enabled", value)
+            p.start()
+            self._enable_overrides.append(p)
+
+    def _restore_enabled(self):
+        for p in getattr(self, "_enable_overrides", []):
+            p.stop()
+        self._enable_overrides = []
+
+    async def asyncTearDown(self):
+        from wechatbridge import postrun as pr
+        try:
+            await asyncio.wait_for(pr.shutdown_background(timeout=0.5), 1.0)
+        except Exception:
+            pass
+
+    def _client(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client._reply_to_user = "u"
+        client.send_message = AsyncMock(return_value=True)
+        client.download_and_decrypt_media = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+        return client
+
+    def _insert_turn(self, user_text, reply_text="", epoch=1):
+        return self.ms.get_connection().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time(), epoch, user_text, reply_text),
+        ).lastrowid
+
+    def _base_patches(self):
+        return [
+            mock.patch.object(self.mm, "gate_and_run", new=AsyncMock(return_value=("ok", []))),
+            mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()),
+            mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()),
+            mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)),
+            mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()),
+            mock.patch.object(self.mm, "load_prefs", return_value={}),
+            mock.patch.object(self.mm.config, "confirm_keywords", []),
+        ]
+
+    async def test_recall_on_off_status_last(self):
+        self._insert_turn("上海天气怎么样今天", "回复说上海天气不错", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        from wechatbridge.prompting import PromptContext
+        self.assertIsNotNone(self.rec.memory_context_provider(PromptContext(user_text="上海天气怎么样")))
+        out = await self.sm._handle_slash(self._client(), "/recall last", "c")
+        self.assertIn("最近一次召回", out)
+        self.assertIn("是否注入：是", out)
+        out = await self.sm._handle_slash(self._client(), "/recall status", "c")
+        self.assertIn("自动召回状态", out)
+        out = await self.sm._handle_slash(self._client(), "/recall off", "c")
+        self.assertIn("已关闭", out)
+        self.assertEqual(self.ms.get_meta("recall_enabled", "on"), "off")
+        out = await self.sm._handle_slash(self._client(), "/recall on", "c")
+        self.assertIn("已开启", out)
+        self.assertEqual(self.ms.get_meta("recall_enabled", "on"), "on")
+
+    async def test_memory_stats_and_forget_keyword_and_id(self):
+        tid = self._insert_turn("上海天气怎么样今天", "回复说上海天气不错", epoch=1)
+        self._insert_turn("北京烤鸭很好吃呀", "回复", epoch=1)
+        out = await self.sm._handle_slash(self._client(), "/memory stats", "c")
+        self.assertIn("持久记忆统计", out)
+        out = await self.sm._handle_slash(self._client(), "/memory forget 北京烤鸭", "c")
+        self.assertIn("记忆删除完成", out)
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
+        out = await self.sm._handle_slash(self._client(), f"/memory forget #{tid}", "c")
+        self.assertIn("记忆删除完成", out)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        out = await self.sm._handle_slash(self._client(), "/memory forget", "c")
+        self.assertIn("用法错误", out)
+
+    async def test_memory_wipe_confirm_no_llm_and_no_ingest(self):
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        from wechatbridge.result import RunResult, RunStatus
+        self._insert_turn("历史内容", "回复", epoch=1)
+        # Mount the REAL memory hook (S3): turns==0 must be enforced by the
+        # production _post_run_hook short-circuit, not by absence of a hook.
+        self.mem._hooks_registered = False
+        self.mem.setup_memory()
+        start_background_worker(maxsize=8)
+        records = []
+        self.postrun.register_post_run_hook(lambda rec: records.append(rec))
+        llm = AsyncMock(return_value=RunResult(text="SHOULD-NOT-RUN", status=RunStatus.OK))
+        patches = self._base_patches()
+        patches.append(mock.patch.object(self.mm, "_run_llm_with_guard", new=llm))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        out = await self.sm._handle_slash(self._client(), "/memory wipe", "c")
+        self.assertIs(out, self.sm._HANDLED)
+        pending = self.mm.pending_confirm
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending.action, "memory_wipe")
+        msg = {"from_user_id": "u", "context_token": "c",
+               "item_list": [{"type": 1, "text_item": {"text": "y"}}]}
+        await self.mm.process_message(self._client(), msg)
+        llm.assert_not_awaited()
+        self.assertIsNone(self.mm.pending_confirm)
+        rec = records[-1]
+        self.assertTrue(rec.is_control_cmd)
+        self.assertTrue(rec.consumed_pending_confirm)
+        await shutdown_background(timeout=0.5)
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(conn), 1)
+
+    async def test_memory_wipe_cancel_word_not_ingested(self):
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        self.mem._hooks_registered = False
+        self.mem.setup_memory()
+        start_background_worker(maxsize=8)
+        records = []
+        self.postrun.register_post_run_hook(lambda rec: records.append(rec))
+        self.mm.pending_confirm = self.mm.PendingConfirm(
+            prompt="/memory wipe", expire_at=time.time() + 60, action="memory_wipe",
+        )
+        for p in self._base_patches():
+            p.start()
+            self.addCleanup(p.stop)
+        msg = {"from_user_id": "u", "context_token": "c",
+               "item_list": [{"type": 1, "text_item": {"text": "n"}}]}
+        await self.mm.process_message(self._client(), msg)
+        rec = records[-1]
+        self.assertTrue(rec.is_control_cmd)
+        self.assertTrue(rec.consumed_pending_confirm)
+        await shutdown_background(timeout=0.5)
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(conn), 1)
+
+    async def test_memory_wipe_cancel_by_media_s3(self):
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        self.mem._hooks_registered = False
+        self.mem.setup_memory()
+        start_background_worker(maxsize=8)
+        records = []
+        self.postrun.register_post_run_hook(lambda rec: records.append(rec))
+        self.mm.pending_confirm = self.mm.PendingConfirm(
+            prompt="/memory wipe", expire_at=time.time() + 60, action="memory_wipe",
+        )
+        for p in self._base_patches():
+            p.start()
+            self.addCleanup(p.stop)
+        msg = {"from_user_id": "u", "context_token": "c", "client_id": 99,
+               "item_list": [
+                   {"type": 2, "image_item": {"media": {"encrypt_query_param": "q", "aes_key": "AAAA"}}},
+                   {"type": 1, "text_item": {"text": "n"}},
+               ]}
+        await self.mm.process_message(self._client(), msg)
+        rec = records[-1]
+        self.assertTrue(rec.is_control_cmd)
+        self.assertTrue(rec.consumed_pending_confirm)
+        await shutdown_background(timeout=0.5)
+        # S3: post-run hook short-circuits on consumed_pending_confirm so the
+        # cancelling media never reaches the store.
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(conn), 1)
+
+    async def test_off_state_slash_cards_and_help_zero_change(self):
+        from wechatbridge.agy import _cmd_help
+        help_text = _cmd_help()
+        self._set_enabled(False)
+        try:
+            for cmd in ("/recall", "/recall on", "/memory", "/memory wipe", "/memory stats"):
+                out = await self.sm._handle_slash(self._client(), cmd, "c")
+                self.assertIn("持久记忆未启用", out)
+            out = await self.sm._handle_slash(self._client(), "/help", "c")
+            self.assertEqual(out, help_text)
+            self.assertNotIn("持久记忆", out)
+        finally:
+            self._restore_enabled()
+
+    async def test_help_injects_memory_block_when_enabled(self):
+        from wechatbridge.agy import _cmd_help
+        help_text = _cmd_help()
+        out = await self.sm._handle_slash(self._client(), "/help", "c")
+        self.assertNotEqual(out, help_text)
+        self.assertIn("**持久记忆**", out)
+        self.assertLess(out.index("**持久记忆**"), out.index("**其他**"))
+
+    async def test_cold_start_stats_and_recall_status_no_crash(self):
+        """Reviewer #3: cold start (no memory.db) must not crash or create an
+        empty db for pure read/status commands."""
+        cold_db = os.path.join(self.td.name, "cold", "memory.db")
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: cold_db), \
+             mock.patch.object(self.ms, "memory_dir",
+                               lambda instance=None: os.path.dirname(cold_db)):
+            self.assertFalse(os.path.exists(cold_db))
+            out = await self.sm._handle_slash(self._client(), "/memory stats", "c")
+            self.assertIn("持久记忆统计", out)
+            out = await self.sm._handle_slash(self._client(), "/recall status", "c")
+            self.assertIn("自动召回状态", out)
+            # /recall on is a write path: it creates the db; reads stay safe.
+            out = await self.sm._handle_slash(self._client(), "/recall on", "c")
+            self.assertIn("已开启", out)
+
+    async def test_memory_forget_id_cleans_orphan_media(self):
+        """Reviewer #7a: /memory forget #id must remove orphan media rows and
+        disk files, sharing the keyword mode's cleanup path."""
+        from wechatbridge.media import MediaItem
+        from PIL import Image
+        img = Image.new("RGB", (12, 12), (10, 20, 30))
+        src = os.path.join(self.td.name, "forget_img.png")
+        img.save(src)
+        sha = self.ms.sha256_file(src)
+        media_root = os.path.join(self.td.name, "media")
+        rel = self.ms.archive_media(src, media_root, sha)
+        conn = self.ms.get_connection()
+        tid = self._insert_turn("带图片的历史", "回复")
+        conn.execute(
+            "INSERT INTO media(sha256,kind,rel_path,size,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?)",
+            (sha, "image", rel, os.path.getsize(src), time.time(), time.time()),
+        )
+        conn.execute("INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid, sha))
+        disk = os.path.join(self.td.name, "media", rel)
+        self.assertTrue(os.path.isfile(disk))
+        out = await self.sm._handle_slash(self._client(), f"/memory forget #{tid}", "c")
+        self.assertIn("记忆删除完成", out)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM media").fetchone()[0], 0)
+        self.assertFalse(os.path.isfile(disk))
+
+    def test_redact_sensitive_text_uses_session_dir(self):
+        """Oracle S5: a session-local credential must be redacted when the
+        session dir is supplied to redact_sensitive_text."""
+        from wechatbridge import security as sec
+        sess = os.path.join(self.td.name, "session")
+        os.makedirs(os.path.join(sess, ".pig", "agent"), exist_ok=True)
+        # Build the marker at runtime so no credential-like literal appears.
+        marker_text = "".join(["session", "-", "marker", "-", "42"]) * 3
+        cred = os.path.join(sess, "prefs.json")
+        with open(cred, "w") as f:
+            f.write(marker_text)
+        text = f"my token is {marker_text} end"
+        self.assertIn(marker_text, text)
+        redacted = sec.redact_sensitive_text(text, session_dir=sess)
+        self.assertNotIn(marker_text, redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+    async def test_new_clears_epoch_boundary(self):
+        from wechatbridge.postrun import TurnRecord, current_turn
+        rec = TurnRecord()
+        tok = current_turn.set(rec)
+        self.addCleanup(current_turn.reset, tok)
+        with mock.patch.object(self.mm, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock()):
+            await self.sm._handle_slash(self._client(), "/new", "c")
+        self.assertTrue(rec.epoch_boundary)
+
+    async def test_dual_instance_isolation(self):
+        from wechatbridge.prompting import PromptContext
+        self.ms.reset_epoch_floor()
+        db_a = os.path.join(self.td.name, "a.db")
+        db_b = os.path.join(self.td.name, "b.db")
+        self.ms.init_db(db_a)
+        self.ms.init_db(db_b)
+        ca = self.ms.get_connection(db_a)
+        cb = self.ms.get_connection(db_b)
+        ca.execute("INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                   (time.time(), 1, "实例甲专属上海天气内容", "回复",))
+        cb.execute("INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                   (time.time(), 1, "实例乙专属北京烤鸭内容", "回复",))
+        for c in (ca, cb):
+            c.execute("UPDATE meta SET v='2' WHERE k='epoch'")
+        # No manual close_all_memory_connections(): removal of _tls.current_db
+        # must make each get_connection(None) resolve the CURRENT patched
+        # instance path live (the old stickiness bug masked by these calls).
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: db_a):
+            blk = self.rec.memory_context_provider(PromptContext(user_text="上海天气内容"))
+        self.assertIsNotNone(blk)
+        self.assertIn("上海天气", blk.text)
+        self.assertNotIn("北京烤鸭", blk.text)
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: db_b):
+            blk = self.rec.memory_context_provider(PromptContext(user_text="北京烤鸭内容"))
+        self.assertIsNotNone(blk)
+        self.assertIn("北京烤鸭", blk.text)
+        self.assertNotIn("上海天气", blk.text)
+
+    async def test_e2e_fake_agy_full_chain(self):
+        """Real process_message: ingest -> /new -> auto recall injected."""
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        from wechatbridge.result import RunResult, RunStatus
+        self.ms.reset_epoch_floor()
+        self.mem._hooks_registered = False
+        self.mem.setup_memory()
+        start_background_worker(maxsize=32)
+        self.addCleanup(self.mem.teardown_memory)
+        prompts = []
+
+        async def _llm(prompt):
+            prompts.append(prompt)
+            return RunResult(text="答复", status=RunStatus.OK, backend="agy")
+
+        def _msg(text):
+            return {"from_user_id": "u", "context_token": "c",
+                    "item_list": [{"type": 1, "text_item": {"text": text}}]}
+
+        peripheral = [
+            mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()),
+            mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()),
+            mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)),
+            mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()),
+            mock.patch.object(self.mm, "load_prefs", return_value={}),
+            mock.patch.object(self.mm.config, "confirm_keywords", []),
+        ]
+        for p in peripheral:
+            p.start()
+            self.addCleanup(p.stop)
+        # gate_and_run and _run_llm_with_guard are REAL so recall is assembled
+        # on the real path; only the CLI backend (_run_llm) is faked.
+        # Bounded polling instead of a fixed sleep: wait until the ingest job
+        # for each turn has actually landed before advancing the sequence.
+        async def _wait_until(predicate, what):
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if predicate():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail(f"timed out waiting for {what}")
+
+        conn = self.ms.get_connection()
+        with mock.patch.object(self.mm, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_llm)):
+            await self.mm.process_message(self._client(), _msg("上海天气怎么样今天"))
+            await _wait_until(
+                lambda: conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 1,
+                "first ingest")
+            await self.mm.process_message(self._client(), _msg("/new"))
+            # /new bumps the floor synchronously; its persist job is async.
+            # Poll until the persisted epoch lands before the next turn.
+            await _wait_until(lambda: self.ms.get_epoch(conn) >= 2,
+                              "epoch persist after /new")
+            await self.mm.process_message(self._client(), _msg("上海天气怎么样"))
+            await _wait_until(
+                lambda: conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 2,
+                "second ingest")
+        self.assertTrue(any("可能相关的历史" in p for p in prompts),
+                        f"no recall injected: {prompts}")
+        await shutdown_background(timeout=0.5)
+
+
+class TestV118DeployBackupScripts(unittest.TestCase):
+    """v1.18.0 backup script hardening (reviewer #5/#9, oracle S3/O1)."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.script = os.path.join(repo, "deploy", "hive-pull-memory-backup.sh")
+        self.snapshot_py = os.path.join(repo, "deploy", "memory-snapshot.py")
+
+    def test_verify_restore_corrupt_db_returns_nonzero(self):
+        """Oracle S3: verify_snapshot must propagate a corrupted db failure
+        (the old `rc=$?` overwrite made it always return 0)."""
+        # Source only the verify_snapshot function from the script.
+        src = read_text(self.script)
+        start = src.index("verify_snapshot() {")
+        end = src.index("\nname_re=", start)
+        fn_src = src[start:end]
+        corrupt = os.path.join(self.td.name, "corrupt.db.snapshot")
+        with open(corrupt, "wb") as f:
+            f.write(b"not a sqlite database" + b"\x00" * 32)
+        probe = (
+            fn_src + "\n"
+            + "verify_snapshot \"$1\"\n"
+        )
+        proc = subprocess.run(["bash", "-c", probe, "bash", corrupt],
+                              capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0,
+                            "corrupted snapshot must fail the restore drill")
+
+    def test_verify_restore_healthy_db_returns_zero(self):
+        src = read_text(self.script)
+        start = src.index("verify_snapshot() {")
+        end = src.index("\nname_re=", start)
+        fn_src = src[start:end]
+        db = os.path.join(self.td.name, "ok.db.snapshot")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE turns(id INTEGER PRIMARY KEY, user_text TEXT)")
+        conn.commit()
+        conn.close()
+        probe = fn_src + "\nverify_snapshot \"$1\"\n"
+        proc = subprocess.run(["bash", "-c", probe, "bash", db],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("restore drill ok", proc.stdout)
+
+    def test_snapshot_script_rejects_bad_instance(self):
+        """Reviewer #2: traversal (..) and leading-dash option injection must
+        both be rejected by the tightened --instance whitelist."""
+        for bad in ("../evil", "..", "-bad"):
+            with self.subTest(instance=bad):
+                proc = subprocess.run(
+                    ["python3", self.snapshot_py, f"--instance={bad}"],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("invalid --instance", proc.stderr)
+
+    def _run_pull_with_stubs(self, hosts, env_extra=None):
+        """Run the real pull script with stub ssh/rsync that log every argv.
+
+        Returns (returncode, combined stub log). WECHATBRIDGE_DATA_ROOT is
+        always removed so the NO-data-root (relative remote path) branch is
+        exercised exactly as it runs on the hive host.
+        """
+        bin_dir = os.path.join(self.td.name, "stubbin")
+        os.makedirs(bin_dir, exist_ok=True)
+        log = os.path.join(self.td.name, "stub_calls.log")
+        # Fresh log per invocation so case B can assert ZERO stub calls.
+        with open(log, "w", encoding="utf-8"):
+            pass
+        for name in ("ssh", "rsync"):
+            stub = os.path.join(bin_dir, name)
+            with open(stub, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '%s\\n' \"$0 $*\" >> {log!r}\n"
+                    "exit 0\n"
+                )
+            os.chmod(stub, 0o700)
+        env = os.environ.copy()
+        env.pop("WECHATBRIDGE_DATA_ROOT", None)
+        # Never let the pull script touch the host /backup/wechatbridge: the
+        # stub rsync always fails, but the script still mkdir -p's the dated
+        # dest before it does. On a non-root GitHub Actions runner that path
+        # is not writable (Permission denied). Point BACKUP_ROOT inside the
+        # temp dir so every write is isolated. Do this BEFORE env_extra so a
+        # caller can still override for a dedicated backup-root test.
+        env["WECHATBRIDGE_BACKUP_ROOT"] = os.path.join(self.td.name, "backup")
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        env.update(env_extra or {})
+        proc = subprocess.run(
+            ["bash", self.script, hosts],
+            capture_output=True, text=True, env=env,
+        )
+        with open(log, encoding="utf-8") as f:
+            calls = f.read()
+        return proc, calls
+
+    def test_default_remote_dir_is_relative_and_no_literal_home(self):
+        """Reviewer #1/#2: with WECHATBRIDGE_DATA_ROOT unset, the real pull
+        script must ssh with the -- host separator and rsync a RELATIVE
+        .local/share/wechatbridge/<inst>/memory path (no literal $HOME), and
+        must reject malformed host:instance targets WITHOUT calling either
+        stub (no accidental remote command / transfer)."""
+        # Case A: valid target -> script exits 0, ssh uses `-- tokyo <cmd>`,
+        # rsync targets the relative memory.db.snapshot with no literal $HOME.
+        proc, calls = self._run_pull_with_stubs("tokyo:default")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ssh_calls = [ln for ln in calls.splitlines() if ln.startswith("/") and "ssh " in ln]
+        self.assertTrue(ssh_calls, calls)
+        self.assertIn("-- tokyo", ssh_calls[0])
+        self.assertIn("memory-snapshot.py --instance default", ssh_calls[0])
+        rsync_calls = [ln for ln in calls.splitlines() if "rsync " in ln]
+        self.assertTrue(rsync_calls, calls)
+        self.assertIn(
+            "tokyo:.local/share/wechatbridge/default/memory/memory.db.snapshot",
+            rsync_calls[0],
+        )
+        self.assertNotIn("$HOME", calls)
+
+        # Case B: every malformed target is rejected before any ssh/rsync.
+        for bad in ("tokyo:..", "-bad:default", "tokyo:-bad", "tokyo:."):
+            with self.subTest(bad=bad):
+                bad_proc, bad_calls = self._run_pull_with_stubs(bad)
+                self.assertNotEqual(bad_proc.returncode, 0)
+                self.assertEqual(bad_calls, "")
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
 
 
 if __name__ == "__main__":

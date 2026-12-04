@@ -9,9 +9,12 @@ dangerous-confirmation gate (S3 contract) stays a single entry point and
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import re
 import sys
+import time
 
 from . import __version__
 from .config import config
@@ -47,6 +50,15 @@ def _facade(name: str, orig):
 def _main_attr(name: str, fallback=None):
     mod = sys.modules.get("wechatbridge.main")
     return getattr(mod, name, fallback) if mod is not None else fallback
+
+
+def _get_main_mod():
+    """Return the live main module (importing it if needed)."""
+    mod = sys.modules.get("wechatbridge.main")
+    if mod is None:
+        import importlib
+        mod = importlib.import_module("wechatbridge.main")
+    return mod
 
 
 async def _handle_slash(
@@ -98,25 +110,211 @@ async def _handle_slash(
             )
         ) + format_update_hint()
 
+    # v1.18.0: persistent-memory commands are handled here (before any backend
+    # dispatch) so all five backends get identical behaviour with zero backend
+    # file changes.  When memory is OFF they still return a local card and are
+    # NEVER forwarded to the backend LLM (A2 / Q3 user decision).
+    if cmd == "/recall":
+        return await _cmd_recall(args)
+    if cmd == "/memory":
+        return await _cmd_memory(client, args, context_token)
+
     backend = _main_attr("_get_backend", lambda: "")()
     try:
         if backend == "grok":
             from .grok import handle_grok_slash_command
-            return await handle_grok_slash_command(text)
+            res = await handle_grok_slash_command(text)
         elif backend == "codex":
             from .codex import handle_codex_slash_command
-            return await handle_codex_slash_command(text)
+            res = await handle_codex_slash_command(text)
         elif backend == "dsh":
             from .dsh import handle_dsh_slash_command
-            return await handle_dsh_slash_command(text)
+            res = await handle_dsh_slash_command(text)
         elif backend == "pig":
             from .pig import handle_pig_slash_command
-            return await handle_pig_slash_command(text)
+            res = await handle_pig_slash_command(text)
         else:
             from .agy import handle_slash_command
-            return await handle_slash_command(text)
+            res = await handle_slash_command(text)
     except (ImportError, ModuleNotFoundError) as e:
         return format_error("缺少依赖", str(e))
+
+    # v1.18.0: /new and /clear mark a session epoch boundary only on a
+    # successful (non-error) backend card.  Error cards (🔴) must not advance it.
+    if cmd in ("/new", "/clear") and _is_success_card(res):
+        rec = _current_rec()
+        if rec is not None:
+            rec.epoch_boundary = True
+    # v1.18.0: enrich /help with the memory command block only when memory is
+    # enabled; OFF state is byte-for-byte unchanged.
+    if cmd == "/help":
+        res = _inject_memory_help(res)
+    return res
+
+
+def _current_rec():
+    """Current turn record (seam 3), if inside process_message."""
+    from .postrun import current_turn
+    return current_turn.get()
+
+
+def _is_success_card(res) -> bool:
+    """True only for a non-error backend card.
+
+    Rejects both 🔴 error cards and 🟡 warning cards (oracle O2): neither may
+    advance the epoch boundary. Also rejects non-str / empty results.
+    """
+    return (
+        isinstance(res, str)
+        and bool(res)
+        and not res.lstrip().startswith("🔴")
+        and not res.lstrip().startswith("🟡")
+    )
+
+
+def _memory_disabled_card() -> str:
+    return format_info(
+        "持久记忆未启用",
+        "请在实例 `.env` 中设置 `WECHATBRIDGE_MEMORY=on` 并重启服务。",
+    )
+
+
+def _inject_memory_help(res):
+    """Insert the persistent-memory help block when memory is enabled."""
+    if not isinstance(res, str):
+        return res
+    cfg = _facade("config", _ORIG_CONFIG)
+    if not getattr(cfg, "memory_enabled", False):
+        return res
+    anchor = "\n**其他**\n"
+    if anchor not in res:
+        return res
+    block = (
+        "**持久记忆**\n"
+        "- `/recall on|off|status|last` — 自动召回开关 / 状态 / 最近一次召回\n"
+        "- `/memory stats` — 查看本实例记忆统计\n"
+        "- `/memory forget <关键词|#id>` — 删除匹配的历史记忆\n"
+        "- `/memory wipe` — 清空本实例全部记忆（需二次确认）\n\n"
+    )
+    return res.replace(anchor, "\n" + block + "**其他**\n", 1)
+
+
+def _fmt_recall_status(s: dict) -> str:
+    detail = (
+        f"实例自动召回：{s.get('enabled', 'on')}\n"
+        f"当前纪元：{s.get('epoch', 1)}\n"
+        f"索引模式：{s.get('fts_mode', 'like')}\n"
+        f"最多注入：{s.get('max_items', 3)} 条 / 预算 {s.get('budget_bytes', 2400)} 字节\n"
+        f"半衰期：{s.get('half_life_days', 90)} 天 / 图片 Hamming ≤ {s.get('image_hamming', 6)}"
+    )
+    return format_info("自动召回状态", detail)
+
+
+def _fmt_last_recall(snap: dict) -> str:
+    ts = snap.get("ts", 0)
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "从未"
+    injected = snap.get("injected", False)
+    reason = snap.get("reason", "")
+    lines = [f"最近一次：{when}", f"是否注入：{'是' if injected else '否'}"]
+    if not injected and reason:
+        lines.append(f"未注入原因：{reason}")
+    for c in snap.get("candidates", [])[:5]:
+        lines.append(f"#{c.get('id')} · {c.get('reason', '')} · 得分 {c.get('score', 0)}")
+    return format_info("最近一次召回", "\n".join(lines))
+
+
+def _fmt_memory_stats(s: dict) -> str:
+    detail = (
+        f"历史轮次：{s.get('turns', 0)}\n"
+        f"当前纪元：{s.get('epoch', 1)}\n"
+        f"归档媒体：{s.get('media', 0)} 个 / {s.get('media_bytes', 0) // 1024} KiB\n"
+        f"数据库大小：{s.get('db_bytes', 0) // 1024} KiB\n"
+        f"自动召回：{s.get('recall_enabled', 'on')}"
+    )
+    return format_info("持久记忆统计", detail)
+
+
+async def _cmd_recall(args: str):
+    """Handle /recall on|off|status|last (A2: always intercepted)."""
+    cfg = _facade("config", _ORIG_CONFIG)
+    if not getattr(cfg, "memory_enabled", False):
+        return _memory_disabled_card()
+    from .memory import last_recall, recall_status, set_recall_enabled
+
+    sub = args.strip().lower()
+    try:
+        if sub == "on":
+            await asyncio.to_thread(set_recall_enabled, True)
+            return format_ok("自动召回已开启")
+        if sub == "off":
+            await asyncio.to_thread(set_recall_enabled, False)
+            return format_ok("自动召回已关闭")
+        if sub == "last":
+            return _fmt_last_recall(await asyncio.to_thread(last_recall))
+        return _fmt_recall_status(await asyncio.to_thread(recall_status))
+    except Exception:
+        logger.warning("/recall failed (isolated)")
+        return format_error("记忆操作失败", "读取召回状态时出错，请稍后重试。")
+
+
+async def _cmd_memory(client, args: str, context_token: str):
+    """Handle /memory stats|forget <kw|#id>|wipe (A2: always intercepted)."""
+    cfg = _facade("config", _ORIG_CONFIG)
+    if not getattr(cfg, "memory_enabled", False):
+        return _memory_disabled_card()
+    try:
+        return await _cmd_memory_inner(client, args, context_token, cfg)
+    except Exception:
+        logger.warning("/memory failed (isolated)")
+        return format_error("记忆操作失败", "执行记忆操作时出错，请稍后重试。")
+
+
+async def _cmd_memory_inner(client, args: str, context_token: str, cfg):
+    from .memory import memory_forget, memory_stats
+
+    parts = args.strip().split(maxsplit=1)
+    sub = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if sub == "wipe":
+        pending_cls = _main_attr("PendingConfirm")
+        if pending_cls is None:
+            return format_error("记忆操作失败", "当前环境不支持二次确认。")
+        pending = pending_cls(
+            prompt="/memory wipe",
+            expire_at=time.time() + int(getattr(cfg, "pending_confirm_ttl", 300)),
+            action="memory_wipe",
+        )
+        setattr(_get_main_mod(), "pending_confirm", pending)
+        display = (
+            f"确认清空本实例持久记忆？\n\n"
+            f"确认口令：`{getattr(cfg, 'confirm_token', 'y')}`。\n"
+            f"发送其它内容取消。\n\n"
+            f"> {format_warn('清空持久记忆确认', '此操作不可撤销，将删除本实例全部历史记忆。')}"
+        )
+        send_to_user = _main_attr("send_to_user")
+        default_reply_to = _main_attr("_default_reply_to")
+        to_user = default_reply_to(client) if callable(default_reply_to) else ""
+        result = await send_to_user(
+            client, display, context_token=context_token, to_user=to_user
+        )
+        rec = _current_rec()
+        if rec is not None:
+            from .ilink import send_succeeded
+            rec.send_ok = send_succeeded(result)
+        logger.info("[AUDIT] /memory wipe pending for user=%s", to_user)
+        return _HANDLED
+
+    if sub == "forget":
+        if not rest:
+            return format_error("用法错误", "`/memory forget <关键词|#id>`")
+        m = re.fullmatch(r"#(\d+)", rest)
+        if m:
+            deleted = await asyncio.to_thread(memory_forget, None, int(m.group(1)))
+        else:
+            deleted = await asyncio.to_thread(memory_forget, rest, None)
+        return format_ok("记忆删除完成", f"已删除 {deleted} 条匹配的历史记忆。")
+    return _fmt_memory_stats(await asyncio.to_thread(memory_stats))
 
 
 def _cmd_backend(args: str) -> str:

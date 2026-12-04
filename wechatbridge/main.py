@@ -100,6 +100,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 class PendingConfirm:
     prompt: str
     expire_at: float
+    # v1.18.0: "llm" (default, existing dangerous prompts) or "memory_wipe".
+    # The confirm branch dispatches on this so /memory wipe never reaches the LLM.
+    action: str = "llm"
 
 
 pending_confirm: PendingConfirm | None = None
@@ -331,6 +334,10 @@ async def _run_llm_with_guard(
     rec = _current_record()
     if rec is not None:
         rec.user_text = prompt
+    # v1.18.0: capture the pre-assembly prompt so the injected
+    # [可能相关的历史 ...] block is never written back into next turn's memory.
+    if rec is not None:
+        rec.pre_assembly_user_text = prompt
     # Seam 1: assemble prompt ONCE at the guard entry, before the retry loop.
     # Runs after is_dangerous (gate_and_run / confirm branch), so injected
     # context never participates in the dangerous-command gate.  Zero providers
@@ -554,6 +561,24 @@ async def periodic_clean_scratch():
             logger.exception("periodic_clean_scratch error: %s", e)
 
 
+def _setup_memory() -> None:
+    """Lazily import + register persistent memory (no-op when disabled)."""
+    try:
+        from .memory import setup_memory
+        setup_memory()
+    except Exception:
+        logger.exception("setup_memory failed (isolated)")
+
+
+def _teardown_memory() -> None:
+    """Lazily import + unregister persistent memory."""
+    try:
+        from .memory import teardown_memory
+        teardown_memory()
+    except Exception:
+        logger.exception("teardown_memory failed (isolated)")
+
+
 async def main_loop() -> None:
     """Main daemon loop: manages state, QR login, and message receiving."""
     ensure_runtime_dirs()
@@ -566,10 +591,14 @@ async def main_loop() -> None:
     # It never enters msg_tasks, never references client, never touches
     # _serialize_lock; bounded shutdown happens in the outer finally below.
     start_background_worker()
+    # v1.18.0: register memory provider + post-run hook (no-op when
+    # WECHATBRIDGE_MEMORY=off: zero registration, no directory created).
+    await asyncio.to_thread(_setup_memory)
     try:
         await _main_loop_inner()
     finally:
         await shutdown_background()
+        await asyncio.to_thread(_teardown_memory)
 
 
 async def _main_loop_inner() -> None:

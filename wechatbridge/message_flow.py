@@ -257,6 +257,23 @@ def _record_media(rec, item) -> None:
         rec.media_items.append(item)
 
 
+def _record_source_msg_ids(rec, msgs) -> None:
+    """Collect de-duplicated, order-preserving source_msg_ids for ingest."""
+    if rec is None:
+        return
+    existing = list(getattr(rec, "source_msg_ids", ()) or ())
+    seen = set(existing)
+    for m in msgs:
+        sid = _source_msg_id(m)
+        if sid and sid not in seen:
+            seen.add(sid)
+            existing.append(sid)
+    try:
+        rec.source_msg_ids = existing
+    except Exception:
+        pass  # frozen/legacy record: best-effort only
+
+
 async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
     """Message body of process_message (runs under the progress watcher).
 
@@ -312,6 +329,8 @@ async def _process_batch_body(
 
     rec = _current_rec()
     if rec is not None:
+        # v1.18.0: provenance set for idempotent ingest (all batch messages).
+        _record_source_msg_ids(rec, batch_msgs)
         # Batch raw text: the user's own text across each message, extracted
         # with the same parts parser used downstream (quote/media excluded).
         raw_texts = []
@@ -574,6 +593,8 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # prompt (user_text) is filled in later once media/ref composition happens.
     rec = _current_rec()
     if rec is not None:
+        # v1.18.0: provenance set for idempotent ingest (single message).
+        _record_source_msg_ids(rec, [msg])
         rec.raw_user_text = text
         rec.user_text = text
         if text.strip().startswith("/"):
@@ -621,8 +642,32 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             # 直接就地写 main 单槽，不做跨帧快照/回写；guard 执行期间若有新
             # 危险命令写入 pending_confirm，这里不会覆盖它（oracle 反例探针）。
             _set_pending_confirm(None)
+            # S3: any message that consumes a pending slot must never be
+            # ingested — especially the confirm token ("y"/"n") and the
+            # wipe action, which must not write back into a just-cleared store.
+            if rec is not None:
+                rec.consumed_pending_confirm = True
+                rec.is_control_cmd = True
             if image_media or file_media:
                 logger.info("确认回复携带媒体，媒体部分被忽略 from=%s", from_user)
+                # S3: never archive media that arrived on a consuming message.
+                if rec is not None:
+                    rec.media_items = []
+            if getattr(pending, "action", "llm") == "memory_wipe":
+                # Local, backend-independent memory wipe: NEVER call the LLM.
+                logger.info("[AUDIT] user=%s confirmed /memory wipe", from_user)
+                from .memory import execute_memory_wipe
+                reply = await asyncio.to_thread(execute_memory_wipe)
+                result = await _send_to_user(
+                    client, reply, context_token=context_token, to_user=from_user
+                )
+                if rec is not None:
+                    rec.send_ok = _send_ok_fn(result)
+                if _send_ok_fn(result):
+                    logger.info("回复已发送到 %s", from_user)
+                else:
+                    logger.warning("回复发送失败到 %s", from_user)
+                return
             reply, artifacts = await _run_llm_with_guard(
                 client, from_user, context_token, pending.prompt,
             )
@@ -641,16 +686,25 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             await _send_artifacts(client, from_user, context_token, artifacts)
             return
         _set_pending_confirm(None)
+        # S3: every consumption branch marks the turn as consumed so the
+        # post-run hook cannot leak the cancel/expiry message into memory.
+        if rec is not None:
+            rec.consumed_pending_confirm = True
         if expired:
             # Expired: don't reply, continue normal flow
             logger.info("[AUDIT] user=%s pending expired, continue normal flow", from_user)
         elif image_media or file_media:
             # 用户发来新媒体内容：取消待确认并继续处理本条消息（不静默丢弃）
             logger.info("[AUDIT] user=%s cancelled pending by sending new media", from_user)
+            if rec is not None:
+                rec.is_control_cmd = True
+                rec.media_items = []
             cancelled_notice = "已取消待确认的危险操作。\n\n"
         else:
             # User explicitly cancelled: reply cancelled, return
             logger.info("[AUDIT] user=%s cancelled dangerous prompt", from_user)
+            if rec is not None:
+                rec.is_control_cmd = True
             cancel_res = await _send_to_user(
                 client,
                 format_info("已取消"),

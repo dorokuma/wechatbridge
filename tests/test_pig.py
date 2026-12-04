@@ -1935,5 +1935,88 @@ class TestPigR3Fixes(_PigTestBase):
             self.assertIn("[REDACTED]", sent_text)
 
 
+class TestV118MemoryPigE2ECommit3(unittest.IsolatedAsyncioTestCase):
+    """v1.18.0 Commit 3: real process_message + real fake-pig binary full chain."""
+
+    async def test_pig_ingest_new_epoch_recall(self):
+        import asyncio
+        import tempfile
+        from unittest import mock
+        from unittest.mock import AsyncMock, MagicMock
+        from wechatbridge import main as mm, memory as mem, memory_store as ms, postrun
+        from wechatbridge.ilink import SendResult
+        from wechatbridge.config import config
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        db = os.path.join(td.name, "memory.db")
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        ms.init_db(db)
+        ms.get_connection(db)
+        ms.reset_epoch_floor()
+        self.addCleanup(lambda: mem.teardown_memory())
+        self.addCleanup(postrun.clear_post_run_hooks)
+        shim = os.path.join(td.name, "pigshim.sh")
+        with open(shim, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexec " + sys.executable + " " + _FAKE_PIG + ' "$@"\n')
+        os.chmod(shim, 0o755)
+        pig_log = os.path.join(td.name, "pig.log")
+        patches = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: db),
+            mock.patch.object(config, "memory_enabled", True),
+            mock.patch.object(config, "session_base_dir", td.name),
+            mock.patch.object(config, "pig_binary_path", shim),
+            mock.patch.object(config, "progress_notice", False),
+            mock.patch.object(config, "confirm_keywords", []),
+            mock.patch.dict(os.environ, {"FAKE_PIG_MODE": "argv_dump", "FAKE_PIG_LOG": pig_log, "MAGPIE_API_KEY": "test-key-0123456789", "WECHATBRIDGE_MAGPIE_API_KEY": "test-key-0123456789"}, clear=False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        mem._hooks_registered = False
+        mem.setup_memory()
+        postrun.start_background_worker(maxsize=32)
+
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client._reply_to_user = "u"
+        client.send_message = AsyncMock(return_value=True)
+
+        def _msg(text):
+            return {"from_user_id": "u", "context_token": "c",
+                    "item_list": [{"type": 1, "text_item": {"text": text}}]}
+
+        peripheral = [
+            mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()),
+            mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()),
+            mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)),
+            mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()),
+            mock.patch.object(mm, "load_prefs", return_value={}),
+        ]
+        for p in peripheral:
+            p.start()
+            self.addCleanup(p.stop)
+        # Force backend=pig but let the REAL _run_llm dispatch to real run_pig
+        # (which invokes the fake-pig shim) -> genuine fake-pig full chain.
+        with mock.patch.object(mm, "_get_backend", return_value="pig"):
+            await mm.process_message(client, _msg("上海天气怎么样今天"))
+            await asyncio.sleep(0.1)
+            await mm.process_message(client, _msg("/new"))
+            await asyncio.sleep(0.1)
+            await mm.process_message(client, _msg("上海天气怎么样"))
+            await asyncio.sleep(0.05)
+        await asyncio.wait_for(postrun.shutdown_background(timeout=0.5), 1.0)
+        # Assert the third pig invocation carried the auto-injected recall block.
+        with open(pig_log, encoding="utf-8") as f:
+            lines = [json.loads(x) for x in f if x.strip()]
+        self.assertGreaterEqual(len(lines), 2)  # /new is local, not sent to pig
+        injected = [ln for ln in lines if "可能相关的历史" in json.dumps(ln, ensure_ascii=False)]
+        self.assertTrue(injected, f"no recall injected into pig prompts: {lines}")
+
+
 if __name__ == "__main__":
     unittest.main()

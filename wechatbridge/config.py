@@ -103,6 +103,20 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_bool_memory(name: str, default: bool = False) -> bool:
+    """Parse a WECHATBRIDGE_MEMORY-style boolean with a one-shot WARNING on garbage."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "on", "yes"):
+        return True
+    if val in ("0", "false", "off", "no", ""):
+        return False
+    logger.warning("Invalid %s=%r, falling back to %s", name, raw, default)
+    return default
+
+
 def _env_int_list(name: str, default: str) -> list:
     """Parse comma-separated positive integers from env (e.g. backoff seconds)."""
     raw = os.getenv(name, default)
@@ -408,6 +422,35 @@ class AppConfig:
     batch_max_images: int = _env_int("WECHATBRIDGE_BATCH_MAX_IMAGES", 9)
     interrupt_window_s: float = _env_float("WECHATBRIDGE_INTERRUPT_WINDOW", 30.0)
 
+    # --- v1.18.0 persistent memory (default OFF: zero side effects) ----------
+    # Master switch. Off => no directory, no provider/hook registration and
+    # byte-for-byte identity in assemble_prompt.
+    memory_enabled: bool = _env_bool_memory("WECHATBRIDGE_MEMORY", False)
+    # Max injected historical items per turn (clamped 0..20).
+    recall_max_items: int = max(0, min(20, _env_int("WECHATBRIDGE_RECALL_MAX_ITEMS", 3)))
+    # UTF-8 byte budget for the whole injected memory block (clamped 0..8192).
+    recall_budget_bytes: int = max(0, min(8192, _env_int("WECHATBRIDGE_RECALL_BUDGET_BYTES", 2400)))
+    # Exponential time-decay half-life in days; <=0 falls back to 90 with WARNING.
+    recall_half_life_days: float = _env_float("WECHATBRIDGE_RECALL_HALF_LIFE_DAYS", 90.0)
+    if recall_half_life_days <= 0:
+        logger.warning(
+            "Invalid WECHATBRIDGE_RECALL_HALF_LIFE_DAYS=%r, falling back to 90.0",
+            os.getenv("WECHATBRIDGE_RECALL_HALF_LIFE_DAYS"),
+        )
+        recall_half_life_days = 90.0
+    # Max Hamming distance for an approximate image match (fallback 6 if out of 0..64).
+    recall_image_hamming: int = _env_int("WECHATBRIDGE_RECALL_IMAGE_HAMMING", 6)
+    if recall_image_hamming < 0 or recall_image_hamming > 64:
+        logger.warning(
+            "Invalid WECHATBRIDGE_RECALL_IMAGE_HAMMING=%r, falling back to 6",
+            os.getenv("WECHATBRIDGE_RECALL_IMAGE_HAMMING"),
+        )
+        recall_image_hamming = 6
+    # Soft cap for on-disk media archives in MB (0 = keep no disk copies).
+    memory_media_max_mb: int = max(0, _env_int("WECHATBRIDGE_MEMORY_MEDIA_MAX_MB", 2048))
+    # UTF-8 byte cap for a stored reply (floor 256 bytes).
+    memory_reply_max_bytes: int = max(256, _env_int("WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES", 16384))
+
 
 config = AppConfig()
 
@@ -418,7 +461,7 @@ config = AppConfig()
 # map to explicitly configurable fields, preserving every env-var override.
 # Directory-valued kinds: the configured path IS a directory and must exist
 # with tight perms.  File-valued kinds: only the parent directory is created.
-_DIR_KINDS = ("data", "sessions", "dsh_state", "scratch")
+_DIR_KINDS = ("data", "sessions", "dsh_state", "scratch", "memory")
 _FILE_KINDS = ("state", "qrcode", "qrcode_url", "pending_replies")
 _INSTANCE_KINDS = _DIR_KINDS + _FILE_KINDS
 
@@ -435,6 +478,8 @@ def instance_path(self, kind: str) -> str:
         return _instance_data_dir_for(self.instance)
     if kind == "scratch":
         return os.path.join(_instance_data_dir_for(self.instance), "scratch")
+    if kind == "memory":
+        return os.path.join(_instance_data_dir_for(self.instance), "memory")
     if kind == "sessions":
         return self.session_base_dir
     if kind == "dsh_state":

@@ -31,6 +31,11 @@ class TurnRecord:
     is_control_cmd: bool = False
     backend: str = ""
     send_ok: bool | None = None
+    # v1.18.0 persistent-memory seams (all defaulted: existing callers stay valid).
+    source_msg_ids: list[str] = field(default_factory=list)
+    pre_assembly_user_text: str = ""
+    epoch_boundary: bool = False
+    consumed_pending_confirm: bool = False
 
 
 current_turn: ContextVar[TurnRecord | None] = ContextVar(
