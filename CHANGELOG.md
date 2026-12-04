@@ -18,6 +18,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 - 一期仅做关键词 trigram + 同图 dHash 识别，换说法的语义关联留待 v1.19（Gemini 多模态向量 + Flash-Lite 复核）。
 
+## [1.17.1] - 2026-12-04
+
+### Fixed
+
+- **Python 3.10 上 `wcb_turn` 清理报错**：`TestV117GateFixRegressions` 两个用例在 async 测试内 `current_turn.set()` 后用 `addCleanup(current_turn.reset, tok)` 还原；Python 3.10 的 `IsolatedAsyncioTestCase` 在不同 Context 中执行 cleanup 回调，reset 抛 `ValueError: ... was created in a different Context`（CI run 47321260128，663 个测试中 2 个 error，3.11/3.12 与 Release 测试均通过）。改为在测试任务内以 try/finally 同 Context reset。产品 `process_message` 的 set/reset 本就在同一协程 finally 内，无变化。
+
 ## [1.17.0] - 2026-12-04
 
 ### Added
