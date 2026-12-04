@@ -6340,11 +6340,18 @@ class TestV113Optimizations(unittest.IsolatedAsyncioTestCase):
         for bad in (b"", b"x" * 15, b"x" * 17):
             with self.assertRaises(ValueError):
                 il._decrypt_aes_ecb_stream(bad, key)
-        # corrupt padding -> ValueError
-        bad_ct = bytearray(ct)
-        bad_ct[-1] ^= 0xFF
-        with self.assertRaises(ValueError):
-            il._decrypt_aes_ecb(bytes(bad_ct), key)
+        # corrupt padding -> ValueError. Build the bad ciphertext
+        # deterministically: encrypt raw blocks whose final bytes cannot be
+        # valid PKCS7 padding (pad length 2 with a mismatched byte, pad
+        # length 0, pad length 17). The old XOR flip on random ciphertext
+        # had ~1/256 chance of accidentally yielding valid padding and
+        # flaked this assertion.
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        for tail in (b"\x00\x02", b"\x00\x00", b"\x00\x11"):
+            enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+            bad_ct = enc.update(b"\x00" * 14 + tail) + enc.finalize()
+            with self.assertRaises(ValueError):
+                il._decrypt_aes_ecb(bad_ct, key)
 
     async def test_p3_batch_concurrent_bounded_and_order_preserved(self):
         """P3: 6 images download with 1 < max_inflight <= 3, out-of-order

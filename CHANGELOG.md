@@ -11,6 +11,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 - **移除 `/fast` 快速模式快捷开关**：删除五个后端（agy / grok / codex / pig / dsh）的 `/fast` 命令与 `/help` 条目，以及 `/status` 状态面板、`format_timeout_error` 超时提示与两份 README 中的「快速模式」文案，避免误导用户。底层 `prefs["effort"]` 字段保留不动，`/model o3:low`、`/model gemini-web/gemini-4-neon:low` 等内联档位与存量 `prefs.json` 继续可用；需低推理开销时改由 `/model` 直接选择模型档位。
 
+## [1.14.1] - 2026-12-04
+
+### Fixed
+
+- **test_s7 坏 padding 偶发误判**：旧写法对随机密文做 XOR 翻转，约 1/256 概率偶然得到合法 PKCS7 padding，使 `assertRaises(ValueError)` 偶发失败（CI run 47266112837）；改为加密尾部确定非法的原始块（padding 长度 2 字节不匹配、0、17 三种），断言结果与随机数无关。产品解密逻辑无变化。
+
 ## [1.14.0] - 2026-12-04
 
 ### Added
