@@ -1215,65 +1215,6 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
 
 
 # ---------------------------------------------------------------------------
-# Access control (fail-closed whitelist)
-# ---------------------------------------------------------------------------
-def _sender_allowed(from_user: str) -> bool:
-    """Whitelist decision.
-
-    - Non-empty ``WECHATBRIDGE_ALLOWED_SENDERS`` → only listed users
-      (single item ``*`` = explicit allow-all).
-    - Empty whitelist → only ``WECHATBRIDGE_ADMINS`` members.
-    - Both empty → deny everyone (fail-closed).
-    """
-    allowed = config.allowed_senders
-    if allowed:
-        if len(allowed) == 1 and allowed[0] == "*":
-            return True
-        return from_user in allowed
-    admins = config.admin_users
-    if admins:
-        return from_user in admins
-    return False
-
-
-def _log_access_control_state() -> None:
-    """One startup log line describing the active access-control mode.
-
-    Never prints raw wxid lists — counts only.
-    """
-    allowed = config.allowed_senders
-    admins = config.admin_users
-    if allowed and len(allowed) == 1 and allowed[0] == "*":
-        logger.warning(
-            "访问控制：WECHATBRIDGE_ALLOWED_SENDERS='*'，已显式放开给所有用户——"
-            "任何能私聊机器人的人都可使用，请确认这是预期配置"
-        )
-    elif allowed:
-        if "*" in allowed:
-            logger.warning(
-                "访问控制：WECHATBRIDGE_ALLOWED_SENDERS 中 '*' 与其它项混用——"
-                "'*' 仅在单独配置时表示放开所有人，混用时被当成一个字面 wxid "
-                "（永远匹配不到真实用户），请检查配置"
-            )
-        logger.info(
-            "访问控制：白名单已启用（%d 个用户），管理员 %d 个",
-            len(allowed), len(admins),
-        )
-    elif admins:
-        logger.info(
-            "访问控制：白名单为空，仅 %d 个管理员可用；"
-            "如需放开请配置 WECHATBRIDGE_ALLOWED_SENDERS 或显式设 '*'",
-            len(admins),
-        )
-    else:
-        logger.warning(
-            "访问控制：WECHATBRIDGE_ALLOWED_SENDERS 与 WECHATBRIDGE_ADMINS 均为空，"
-            "当前拒绝所有用户；请配置白名单/管理员，或显式设 "
-            "WECHATBRIDGE_ALLOWED_SENDERS=* 放开"
-        )
-
-
-# ---------------------------------------------------------------------------
 # Message processing
 # ---------------------------------------------------------------------------
 async def process_message(client: ILinkClient, msg: dict) -> None:
@@ -1321,10 +1262,81 @@ async def process_message(client: ILinkClient, msg: dict) -> None:
                 pass
 
 
+_REF_TEXT_MAX = 1200
+
+
+def _extract_ref_text(msg: dict) -> str:
+    """Extract the quoted message body from a WeChat reference reply.
+
+    Location compat: ``item.ref_msg`` (iLink MessageItem standard), else
+    top-level ``msg.ref_msg`` / ``msg.refer_msg``. Body resolution:
+    ``ref_msg.message_item`` (dict) → text_item.text / voice_item.text /
+    file_item.file_name (image-only → ``[图片]``), else ``ref_msg.title``.
+    Sanitised with ``_sanitize_prompt_at_paths`` (no @path injection) and
+    truncated to ``_REF_TEXT_MAX`` with a trailing ellipsis.
+    """
+    if not isinstance(msg, dict):
+        return ""
+    ref = None
+    item_list = msg.get("item_list")
+    if isinstance(item_list, list):
+        for item in item_list:
+            if isinstance(item, dict) and isinstance(item.get("ref_msg"), dict):
+                ref = item["ref_msg"]
+                break
+    if ref is None and isinstance(msg.get("ref_msg"), dict):
+        ref = msg["ref_msg"]
+    if ref is None and isinstance(msg.get("refer_msg"), dict):
+        ref = msg["refer_msg"]
+    if not ref:
+        return ""
+
+    body = ""
+    nested = ref.get("message_item")
+    mi = nested if isinstance(nested, dict) else {}
+    if mi:
+        raw_ti = mi.get("text_item")
+        ti = raw_ti if isinstance(raw_ti, dict) else {}
+        body = ti.get("text") if isinstance(ti.get("text"), str) else ""
+        if not body:
+            raw_vi = mi.get("voice_item")
+            vi = raw_vi if isinstance(raw_vi, dict) else {}
+            body = vi.get("text") if isinstance(vi.get("text"), str) else ""
+        if not body:
+            raw_fi = mi.get("file_item")
+            fi = raw_fi if isinstance(raw_fi, dict) else {}
+            body = fi.get("file_name") if isinstance(fi.get("file_name"), str) else ""
+        if not body:
+            raw_ii = mi.get("image_item")
+            if isinstance(raw_ii, dict):
+                body = "[图片]"
+    if not body:
+        title = ref.get("title")
+        body = title if isinstance(title, str) else ""
+    body = body.strip()
+    if not body:
+        return ""
+
+    # @path injection defence: sanitise against the session/extra roots.
+    try:
+        body = _sanitize_prompt_at_paths(body, get_session_dir())
+    except Exception:
+        logger.debug("引用消息清洗失败，按原文截断处理", exc_info=True)
+    if len(body) > _REF_TEXT_MAX:
+        body = body[:_REF_TEXT_MAX] + "…"
+    return body
+
+
+def _format_ref_prompt(ref_text: str, user_text: str) -> str:
+    """Prepend the quoted-message block to the user prompt."""
+    return f"[引用消息]\n{ref_text}\n\n{user_text}"
+
+
 def _extract_msg_parts(msg: dict) -> tuple:
-    """Extract (text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count)."""
+    """Extract (text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count, ref_text)."""
     raw_items = msg.get("item_list") if isinstance(msg, dict) else []
     item_list = raw_items if isinstance(raw_items, list) else []
+    ref_text = _extract_ref_text(msg)
     text = ""
     image_media = None
     file_media = None
@@ -1374,7 +1386,7 @@ def _extract_msg_parts(msg: dict) -> tuple:
                     file_name = raw_fn if isinstance(raw_fn, str) else ""
         elif item_type not in (1, 2, 3, 4):
             unsupported_types.append(item_type)
-    return text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count
+    return text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count, ref_text
 
 
 async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
@@ -1412,16 +1424,13 @@ async def _process_batch_body(
     *,
     split_notice: str = "",
 ) -> None:
-    """Process a coalesced batch of normal messages from a single whitelisted user."""
+    """Process a coalesced batch of normal messages (single-user BOT)."""
     if not batch_msgs:
         return
     latest_msg = batch_msgs[-1]
     from_user = latest_msg.get("from_user_id", "")
     context_token = latest_msg.get("context_token", "")
     if not context_token:
-        return
-    if not _sender_allowed(from_user):
-        await _process_message_body(client, latest_msg)
         return
 
     remember_context_token(context_token, from_user)
@@ -1464,7 +1473,7 @@ async def _process_batch_body(
         m_ctx = m.get("context_token", "")
         if m_ctx:
             remember_context_token(m_ctx, from_user)
-        text, image_media, file_media, file_name, voice_text, has_voice, _, media_count, _ic = _extract_msg_parts(m)
+        text, image_media, file_media, file_name, voice_text, has_voice, _, media_count, _ic, ref_text = _extract_msg_parts(m)
         if media_count > 1:
             has_multi_media = True
             logger.info("批量多附件消息 from=%s count=%d", from_user, media_count)
@@ -1472,6 +1481,7 @@ async def _process_batch_body(
             "text": text, "image": image_media, "file": file_media,
             "file_name": file_name, "voice": voice_text,
             "has_voice": has_voice, "kind": None, "result": None,
+            "ref": ref_text,
         })
 
     # ---- Phase B: Semaphore(3) 有界并发下载 + 落盘即释内存 + 取消排空 ---------
@@ -1562,6 +1572,17 @@ async def _process_batch_body(
         file_name = p["file_name"]
         voice_text = p["voice"]
         has_voice = p["has_voice"]
+        ref_text = p["ref"]
+        # Normalise the user's own text with the quoted block prefixed so the
+        # model sees `[引用消息]\n...\n\n<user text>` no matter which media
+        # branch the message takes.
+        user_text = text.strip()
+        if user_text:
+            user_text = _sanitize_prompt_at_paths(user_text, session_dir, extra_roots=extra_roots)
+        if ref_text:
+            composed = _format_ref_prompt(ref_text, user_text) if user_text else f"[引用消息]\n{ref_text}"
+        else:
+            composed = user_text
         if image_media:
             if not image_media.get("aes_key"):
                 logger.warning("批量图片缺少 aes_key from=%s", from_user)
@@ -1580,8 +1601,8 @@ async def _process_batch_body(
                 save_path, nbytes, ext = res
                 logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
                 image_count += 1
-                if text.strip():
-                    parts.append(_sanitize_prompt_at_paths(text.strip(), session_dir, extra_roots=extra_roots))
+                if composed:
+                    parts.append(composed)
                     has_text = True
                 parts.append(f"@{save_path}")
             except Exception as e:
@@ -1602,8 +1623,8 @@ async def _process_batch_body(
                 save_path, nbytes, ext = res
                 logger.info("批量文件已保存 %s (%d bytes)", save_path, nbytes)
                 file_count += 1
-                if text.strip():
-                    parts.append(_sanitize_prompt_at_paths(text.strip(), session_dir, extra_roots=extra_roots))
+                if composed:
+                    parts.append(composed)
                     has_text = True
                 safe_orig_name = _sanitize_display_filename(file_name)
                 if safe_orig_name:
@@ -1618,11 +1639,13 @@ async def _process_batch_body(
                     errors.append("部分文件没处理好，请重新发。")
         elif has_voice:
             if voice_text.strip():
-                parts.append(voice_text.strip())
+                vtext = voice_text.strip()
+                parts.append(_format_ref_prompt(ref_text, vtext) if ref_text else vtext)
                 has_text = True
-        elif text.strip():
-            parts.append(_sanitize_prompt_at_paths(text.strip(), session_dir, extra_roots=extra_roots))
-            has_text = True
+        elif composed or (text.strip() or ref_text):
+            if composed:
+                parts.append(composed)
+                has_text = True
 
     if not parts:
         if _active_run is not None:
@@ -1683,7 +1706,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
     from_user = msg.get("from_user_id", "")
     context_token = msg.get("context_token", "")
 
-    text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, _ic = _extract_msg_parts(msg)
+    text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, _ic, ref_text = _extract_msg_parts(msg)
 
     if not context_token:
         logger.warning(
@@ -1691,24 +1714,9 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
         )
         return
 
-    # ---- Whitelist check (before any processing) ----
-    if not _sender_allowed(from_user):
-        # Rejected senders never update the tracked token, so pin this reply to
-        # their own context_token (no refresh, no outbox).
-        await send_to_user(
-            client,
-            format_error("未授权用户", "当前账号不在允许列表中。"),
-            context_token=context_token,
-            to_user=from_user,
-            queue_on_failure=False,
-            use_latest_token=False,
-        )
-        logger.warning("拒绝非白名单用户: %s", from_user)
-        return
-
     # ---- Admin notification (update available, etc.) ----
-    # Token tracking + outbox flush: this message just passed access control,
-    # so its context_token is the freshest address we have.
+    # Token tracking + outbox flush: single-user BOT, so this message's
+    # context_token is the freshest address we have.
     remember_context_token(context_token, from_user)
     await flush_pending_replies(client, context_token=context_token)
     await maybe_notify_admin(
@@ -1717,6 +1725,16 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
         ),
         from_user,
     )
+
+    # Model-facing text: prefix the quoted-message block when present.
+    # Slash detection / confirm matching still use the raw user text above.
+    prompt_text = text
+    if ref_text:
+        prompt_text = (
+            _format_ref_prompt(ref_text, text.strip())
+            if text.strip()
+            else f"[引用消息]\n{ref_text}"
+        )
 
     # ---- Pending dangerous prompt confirmation ----
     # 确认匹配用文本或语音转写（语音消息也可以回确认口令）
@@ -1808,6 +1826,8 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                     if raw_caption
                     else "请描述这张图片的内容"
                 )
+                if ref_text:
+                    prompt = _format_ref_prompt(ref_text, prompt)
                 logger.info("识图 from=%s: %s @%s", from_user, prompt, save_path)
                 result = await gate_and_run(client, from_user, context_token, f"{prompt} @{save_path}")
                 if result is None:
@@ -1864,6 +1884,8 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                     if raw_caption
                     else "请分析这个文件"
                 )
+                if ref_text:
+                    prompt = _format_ref_prompt(ref_text, prompt)
                 safe_orig_name = _sanitize_display_filename(file_name)
                 if safe_orig_name:
                     if raw_caption:
@@ -1899,7 +1921,10 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
     elif has_voice:
         if voice_text.strip():
             logger.info("语音转文字 from=%s: %.100s", from_user, voice_text.strip())
-            result = await gate_and_run(client, from_user, context_token, voice_text.strip())
+            vtext = voice_text.strip()
+            if ref_text:
+                vtext = _format_ref_prompt(ref_text, vtext)
+            result = await gate_and_run(client, from_user, context_token, vtext)
             if result is None:
                 return
             reply, artifacts = result
@@ -1910,7 +1935,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
 
     # ---- Case 2: Text-only message (original logic) ----
     else:
-        if not text:
+        if not text and not ref_text:
             # 不支持的消息类型（视频 type=5、表情包、卡片等）：item_list 非空
             # 但没有可处理的文字/图片/语音/文件时给用户一条提示；
             # 空 item_list 仍静默 return。
@@ -1946,7 +1971,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                 return
             if handled is None:
                 # D class: passthrough — run CLI normally
-                result = await gate_and_run(client, from_user, context_token, text)
+                result = await gate_and_run(client, from_user, context_token, prompt_text)
                 if result is None:
                     return
                 reply, artifacts = result
@@ -1956,7 +1981,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
             else:
                 reply = handled
         else:
-            result = await gate_and_run(client, from_user, context_token, text)
+            result = await gate_and_run(client, from_user, context_token, prompt_text)
             if result is None:
                 return
             reply, artifacts = result
@@ -2035,7 +2060,6 @@ async def periodic_clean_scratch():
 async def main_loop() -> None:
     """Main daemon loop: manages state, QR login, and message receiving."""
     ensure_runtime_dirs()
-    _log_access_control_state()
     # 同步文件遍历放到线程池，避免阻塞事件循环
     await asyncio.to_thread(clean_scratch)
     if config.update_check_enabled:
@@ -2185,7 +2209,7 @@ _inbox_arrived: asyncio.Event | None = None
 
 @dataclass
 class _InboundMsgInfo:
-    kind: str  # "coalesceable" | "stop" | "control" | "unauthorized" | "passthrough"
+    kind: str  # "coalesceable" | "stop" | "control" | "passthrough"
     from_user: str
     is_media: bool = False
     image_count: int = 0
@@ -2218,10 +2242,8 @@ def _inspect_inbound_msg(msg: dict) -> _InboundMsgInfo:
         context_token = raw_ctx if isinstance(raw_ctx, str) else ""
         if not context_token:
             return _InboundMsgInfo(kind="passthrough", from_user=from_user)
-        if not _sender_allowed(from_user):
-            return _InboundMsgInfo(kind="unauthorized", from_user=from_user)
 
-        text, image_media, file_media, _fn, _vt, has_voice, _unsup, _mc, image_count = _extract_msg_parts(msg)
+        text, image_media, file_media, _fn, _vt, has_voice, _unsup, _mc, image_count, ref_text = _extract_msg_parts(msg)
         stripped = text.strip()
 
         if stripped.startswith("/") and not image_media and not file_media:
@@ -2234,7 +2256,7 @@ def _inspect_inbound_msg(msg: dict) -> _InboundMsgInfo:
         if pending is not None and time.time() < pending.expire_at:
             return _InboundMsgInfo(kind="control", from_user=from_user)
 
-        has_content = bool(stripped or image_media or file_media or has_voice)
+        has_content = bool(stripped or image_media or file_media or has_voice or ref_text)
         if not has_content:
             return _InboundMsgInfo(kind="passthrough", from_user=from_user)
 

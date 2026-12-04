@@ -5,6 +5,22 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-04
+
+### Added
+
+- **微信引用回复解析**：`_extract_msg_parts` 识别 `ref_msg`（兼容 iLink `item.ref_msg` 与顶层 `ref_msg`/`refer_msg`），从 `message_item` 的 `text_item.text`/`voice_item.text`/`file_item.file_name` 提取引用正文（图片标注 `[图片]`，否则回退 `title`），经 `@path` 注入净化与 1200 字截断后，以 `[引用消息]\n{ref}\n\n{user}` 统一前置拼入单条与批量 prompt。
+- **代码块感知智能分片**：`split_message_chunks` 跟踪 Markdown 三反引号围栏，跨片自动以 `\n``` ` 闭合、` ```<lang>\n ` 续开，每片仍 `<= limit`，每片可独立渲染；非代码块文本分片行为与 O(L) 游标复杂度不变。
+- **Claude 第三方配额自动回退**：`run_agy` 中当激活模型为 `claude-*` 且 stderr 判定为 `third_party_quota` 时，去掉 `--model`/`--effort` 以默认模型重跑一次，切回 `prefs["model"]==""`，成功回复顶部附风格 B 轻提示；回退仍失败则正常返回回退轮错误，不循环。
+
+### Fixed
+
+- **版本更新通知 `NameError`**：`update_check.py` 补上 `from .ilink import send_succeeded` 导入，修复管理员通知发送成功判定处的 `NameError`。
+
+### Removed
+
+- **彻底单用户化**：移除 `allowed_senders`/`admin_users` 配置与 `WECHATBRIDGE_ALLOWED_SENDERS`/`WECHATBRIDGE_ADMINS` 解析、`main.py` 白名单拒绝分支与跨用户隔离分类、`update_check.maybe_notify_admin` 的管理员校验（改为单布尔标志每进程最多通知一次主人），以及 env 示例、两份 README、`update.sh` 与相关测试中的多用户白名单/管理员设施；入站消息一律单用户直通，`from_user` 审计日志与 `remember_context_token`/串行入口红线保持不变。
+
 ## [1.15.0] - 2026-12-04
 
 ### Removed

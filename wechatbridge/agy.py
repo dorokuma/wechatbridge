@@ -22,7 +22,7 @@ from .runner_common import (
     clean_output, load_prefs, save_prefs, is_dangerous, is_sensitive_artifact_path, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs, canonical_agy_model,
     format_error, format_cli_error, format_timeout_error, format_model_label, _classify_cli_error, is_bridge_formatted_reply, EMPTY_REPLY,
-    format_ok, format_warn, format_info, format_switch_ok,
+    format_ok, format_warn, format_info, format_notice, format_switch_ok,
     ANSI_RE, HTML_TAG_RE, validate_add_dir, path_is_under,
     _snapshot_regular_files, collect_session_fallback_artifacts, merge_artifact_groups,
     _is_cli_binary_missing, _parse_bare_file_uri, _strip_file_links,
@@ -155,6 +155,77 @@ def _is_transient_stream_error(stderr_text: str) -> str | None:
     if cat == "agent_stream_interrupted":
         return "stream"
     return None
+
+
+async def _run_agy_default_model_fallback(
+    cmd: list,
+    *,
+    env: dict,
+    session_dir: str,
+    timeout, snapshot_before, t0,
+    first: bool,
+    extract_and_filter,
+) -> tuple[str, list] | None:
+    """Re-run ``cmd`` once without ``--model`` / ``--effort`` (agy default).
+
+    Returns ``(display, artifacts)`` when the fallback produces a usable reply,
+    else ``None`` so the caller returns the fallback's own ``format_cli_error``.
+    Used only for the Claude third-party-quota auto-switch.
+    """
+    fb_cmd = []
+    skip_next = False
+    for idx, arg in enumerate(cmd):
+        if skip_next:
+            skip_next = False
+            continue
+        # Everything from ``-p`` on is the user prompt: never filter it, even
+        # when the prompt itself is literally "--model" / "--effort".
+        if arg == "-p":
+            fb_cmd.extend(cmd[idx:])
+            break
+        if arg in ("--model", "--effort"):
+            skip_next = True
+            continue
+        fb_cmd.append(arg)
+    logger.info("Claude quota exhausted; retrying once with default agy model")
+    proc = await asyncio.create_subprocess_exec(
+        *fb_cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=session_dir,
+        env=env,
+        preexec_fn=os.setsid if hasattr(os, "setsid") else None,
+    )
+    try:
+        out_b, err_b = await asyncio.wait_for(
+            proc.communicate(), timeout=float(timeout)
+        )
+    except asyncio.TimeoutError:
+        await terminate_process(proc, graceful=True)
+        return format_timeout_error(timeout, backend="agy"), []
+    except (asyncio.CancelledError, Exception):
+        await terminate_process(proc, graceful=False)
+        raise
+    out = out_b.decode("utf-8", errors="replace").strip()
+    err = err_b.decode("utf-8", errors="replace").strip()
+    if proc.returncode == 0:
+        artifacts = await asyncio.to_thread(extract_and_filter, out)
+        extra = await asyncio.to_thread(
+            collect_session_fallback_artifacts,
+            session_dir, snapshot_before, t0, ARTIFACT_FALLBACK_EXTENSIONS,
+        )
+        if extra:
+            artifacts = merge_artifact_groups(artifacts, extra)
+        display = _strip_file_links(clean_output(out) or EMPTY_REPLY)
+        if (
+            first
+            and display != EMPTY_REPLY
+            and not is_bridge_formatted_reply(display)
+        ):
+            mark_initialized(session_dir, backend="agy")
+        return display, artifacts
+    return format_cli_error(err or out or "process exited abnormally", backend="agy"), []
 
 
 def ensure_gemini_dir() -> str:
@@ -364,6 +435,43 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                 process.returncode,
                 stderr_text,
             )
+            # Claude third-party quota exhausted: auto-fallback to the
+            # default agy model exactly once (only for a Claude model, so we
+            # never loop on an already-default reply).
+            if (
+                model
+                and model.lower().startswith("claude")
+                and _classify_cli_error(stderr_text, backend="agy") == "third_party_quota"
+            ):
+                fb = await _run_agy_default_model_fallback(
+                    cmd,
+                    env=env,
+                    session_dir=session_dir,
+                    timeout=timeout,
+                    snapshot_before=snapshot_before,
+                    t0=t0,
+                    first=first,
+                    extract_and_filter=_extract_and_filter,
+                )
+                if fb is not None:
+                    fb_display, fb_artifacts = fb
+                    if (
+                        fb_display
+                        and not fb_display.startswith("🔴")
+                        and not fb_display.startswith("🟡")
+                        and fb_display != EMPTY_REPLY
+                        and not is_bridge_formatted_reply(fb_display)
+                    ):
+                        # Only commit the default-model switch after the
+                        # fallback really produced a normal reply; a failed or
+                        # cancelled fallback must keep the user's preferences.
+                        update_active_prefs(model="", effort="")
+                        notice = format_notice(
+                            "已自动切换至默认模型",
+                            f"原模型 `{model}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
+                        )
+                        return notice + "\n\n" + fb_display, fb_artifacts
+                    return fb_display, fb_artifacts
             if not stdout_text and stderr_text:
                 err_kind = _is_transient_stream_error(stderr_text)
                 if err_kind:

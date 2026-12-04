@@ -2879,67 +2879,6 @@ class TestUpdateScriptPackageMatch(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
-    def test_access_control_env_warning(self):
-        """Extract check_access_control_env from update.sh and run it against
-        temp env files: warn when no active whitelist/admin line, stay quiet
-        when ADMINS is configured."""
-        import re
-        import subprocess
-        m = re.search(
-            r"(?ms)^(check_access_control_env\(\)\s*\{.*?^\})",
-            self.script_content,
-        )
-        self.assertIsNotNone(
-            m, "Could not extract check_access_control_env from update.sh"
-        )
-        func_src = m.group(1)
-        with tempfile.TemporaryDirectory() as td:
-            home = os.path.join(td, "home")
-            cfg = os.path.join(home, ".config", "wechatbridge")
-            os.makedirs(cfg)
-            env_file = os.path.join(cfg, ".env")
-            # Stub `eval` so `eval echo "~user"` returns our temp home
-            # (the real expansion would point at the caller's home).
-            wrapper = (
-                func_src
-                + '\nTARGET_USER="t_wb_user"'
-                + f"\neval() {{ echo {home!r}; }}"
-                + "\ncheck_access_control_env"
-            )
-
-            def _run():
-                return subprocess.run(
-                    ["bash", "-c", wrapper],
-                    capture_output=True, text=True,
-                ).stdout
-
-            # 两项都未有效配置 → 打印警告
-            with open(env_file, "w", encoding="utf-8") as f:
-                f.write(
-                    "# WECHATBRIDGE_ALLOWED_SENDERS=wxid_a\n"
-                    "WECHATBRIDGE_ALLOWED_SENDERS=\n"
-                    "WECHATBRIDGE_ADMINS=\n"
-                )
-            self.assertIn("WARNING", _run())
-
-            # 引号包裹的空值同样视为未配置——config._parse_env_file 会
-            # strip 引号得到空串并 fail-closed，升级脚本不得当成有效配置
-            with open(env_file, "w", encoding="utf-8") as f:
-                f.write(
-                    'WECHATBRIDGE_ALLOWED_SENDERS=""\n'
-                    "WECHATBRIDGE_ADMINS=''\n"
-                )
-            self.assertIn("WARNING", _run())
-
-            # 已配 ADMINS → 不警告（含引号包裹的有效值）
-            with open(env_file, "w", encoding="utf-8") as f:
-                f.write("WECHATBRIDGE_ADMINS=wxid_admin\n")
-            self.assertNotIn("WARNING", _run())
-            with open(env_file, "w", encoding="utf-8") as f:
-                f.write('WECHATBRIDGE_ALLOWED_SENDERS="wxid_a"\n')
-            self.assertNotIn("WARNING", _run())
-
-
 class _FakeAgyProc:
     def __init__(self, stdout: str, stderr: str, rc: int = 0, pid: int = 4242):
         self._stdout = stdout.encode("utf-8")
@@ -3642,81 +3581,6 @@ class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
         )
 
 
-class TestAccessControlFailClosed(unittest.IsolatedAsyncioTestCase):
-    """Fail-closed whitelist regression (v1.8.0 breaking change).
-
-    Empty WECHATBRIDGE_ALLOWED_SENDERS no longer means allow-all:
-    only WECHATBRIDGE_ADMINS members pass; both empty = deny everyone.
-    "*" remains the explicit opt-in for open access.
-    """
-
-    def setUp(self):
-        from wechatbridge import main as main_mod
-        self.main = main_mod
-        self._orig_allowed = main_mod.config.allowed_senders
-        self._orig_admins = main_mod.config.admin_users
-
-    def tearDown(self):
-        self.main.config.allowed_senders = self._orig_allowed
-        self.main.config.admin_users = self._orig_admins
-
-    def _client(self):
-        client = MagicMock()
-        client.state = MagicMock()
-        client.state.baseurl = "https://example.test"
-        client.state.bot_token = "tok"
-        client.send_message = AsyncMock(return_value=True)
-        return client
-
-    def _msg(self, uid):
-        return {
-            "from_user_id": uid,
-            "context_token": "ctx-" + uid,
-            "item_list": [{"type": 1, "text_item": {"text": "hello"}}],
-        }
-
-    async def test_empty_whitelist_fail_closed(self):
-        """空白名单 + 空管理员 → 非管理员被拒；顺带断言管理员放行与 '*' 放行。"""
-        from wechatbridge import main as main_mod
-
-        sent_texts = []
-
-        async def _cap(**kwargs):
-            sent_texts.append(kwargs.get("text") or "")
-            return True
-
-        client = self._client()
-        client.send_message = AsyncMock(side_effect=_cap)
-
-        # 空白名单 + 空管理员：拒绝所有人
-        self.main.config.allowed_senders = []
-        self.main.config.admin_users = []
-        await main_mod.process_message(client, self._msg("random-user"))
-        self.assertTrue(any("未授权用户" in t for t in sent_texts))
-
-        # 空白名单 + 有管理员：管理员放行、非管理员被拒
-        sent_texts.clear()
-        self.main.config.admin_users = ["admin-1"]
-        with mock.patch.object(
-            main_mod, "gate_and_run", new=AsyncMock(return_value=("ok", []))
-        ) as gr:
-            await main_mod.process_message(client, self._msg("admin-1"))
-            gr.assert_awaited()
-        await main_mod.process_message(client, self._msg("random-user"))
-        self.assertTrue(any("未授权用户" in t for t in sent_texts))
-
-        # "*" 显式放开：任何人放行
-        sent_texts.clear()
-        self.main.config.allowed_senders = ["*"]
-        self.main.config.admin_users = []
-        with mock.patch.object(
-            main_mod, "gate_and_run", new=AsyncMock(return_value=("ok", []))
-        ) as gr:
-            await main_mod.process_message(client, self._msg("random-user"))
-            gr.assert_awaited()
-        self.assertFalse(any("未授权用户" in t for t in sent_texts))
-
-
 class TestDshHostCredentialContentMatch(unittest.TestCase):
     """Regression: host credential content blocks renamed artifacts.
 
@@ -4136,7 +4000,6 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(main_mod, "ILinkClient", return_value=client), \
              mock.patch.object(main_mod, "ensure_runtime_dirs"), \
              mock.patch.object(main_mod, "clean_scratch"), \
-             mock.patch.object(main_mod, "_log_access_control_state"), \
              mock.patch.object(main_mod, "_spawn_bg", side_effect=_swallow_bg), \
              mock.patch.object(config, "update_check_enabled", False), \
              mock.patch.object(main_mod.asyncio, "sleep", new=AsyncMock()), \
@@ -4626,8 +4489,6 @@ class TestProcessMessageMediaNotices(unittest.IsolatedAsyncioTestCase):
         self.td = tempfile.mkdtemp(prefix="wb-pm-")
         self._patchers = [
             mock.patch.object(config, "session_base_dir", self.td),
-            mock.patch.object(config, "allowed_senders", ["*"]),
-            mock.patch.object(config, "admin_users", []),
         ]
         for p in self._patchers:
             p.start()
@@ -5277,7 +5138,6 @@ class TestMainLoopSerialWiring(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.main, "ILinkClient", return_value=fake_client), \
              mock.patch.object(self.main, "_DRAIN_TIMEOUT_S", 0.1), \
              mock.patch.object(self.main, "ensure_runtime_dirs"), \
-             mock.patch.object(self.main, "_log_access_control_state"), \
              mock.patch.object(self.main, "clean_scratch"), \
              mock.patch.object(self.main, "update_check_loop", new=MagicMock()), \
              mock.patch.object(self.main, "periodic_clean_scratch", new=MagicMock()), \
@@ -5531,7 +5391,7 @@ class TestWorkspaceDirResolutionRegression(unittest.IsolatedAsyncioTestCase):
             "context_token": "ctx-ws",
             "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
         }
-        with mock.patch.object(main_mod, "_sender_allowed", return_value=True), \
+        with mock.patch.object(main_mod.config, "progress_notice", False), \
              mock.patch.object(main_mod, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(main_mod, "maybe_notify_admin", new=AsyncMock()), \
              mock.patch.object(main_mod, "gate_and_run", new=AsyncMock(side_effect=ValueError("workspace marker is not a regular file"))), \
@@ -5705,7 +5565,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return MagicMock()
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.05), \
              mock.patch.object(self.main.config, "batch_debounce_media_s", 0.05), \
@@ -5744,7 +5604,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return MagicMock()
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.05), \
              mock.patch.object(self.main.config, "batch_debounce_media_s", 0.05), \
@@ -5795,7 +5655,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return "merged-ok", []
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.02), \
              mock.patch.object(self.main.config, "batch_debounce_max_s", 0.2), \
@@ -5835,7 +5695,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return "second-done", []
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.02), \
              mock.patch.object(self.main.config, "batch_debounce_max_s", 0.2), \
@@ -5879,7 +5739,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return MagicMock()
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.02), \
              mock.patch.object(self.main.config, "batch_debounce_max_s", 0.2), \
@@ -5903,7 +5763,10 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent[0], "⚪ **当前没有正在执行的任务**")
         self.assertEqual(sent[1], "⚪ **已停止当前任务**")
 
-    async def test_control_and_unauthorized_isolation(self):
+    async def test_control_and_single_user_passthrough(self):
+        """Single-user BOT: every inbound sender is processed normally; no
+        whitelist rejection. /version is a control boundary; confirm replies
+        do not merge into a running task."""
         base = tempfile.mkdtemp()
         self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
         prompts = []
@@ -5923,7 +5786,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return MagicMock()
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.05), \
              mock.patch.object(self.main.config, "batch_debounce_max_s", 0.2), \
@@ -5934,21 +5797,24 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(self.main, "gate_and_run", side_effect=_fake_gate), \
              mock.patch.object(self.main, "send_to_user", side_effect=_fake_send):
             worker = asyncio.create_task(self.main._serial_worker(client))
-            # 1. Start alice task, then unauthorized bob sends message -> must NOT interrupt!
+            # A different sender id is now just another user message: it does
+            # not interrupt the running task (single serial worker), and gets
+            # processed as usual once the current run finishes.
             t1 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("alice-1", ctx="ca1")))
             await asyncio.wait_for(started.wait(), timeout=2.0)
-            t_bob = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("bob-attack", user="bob", ctx="cb1")))
+            t_bob = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("bob-msg", user="bob", ctx="cb1")))
             await asyncio.sleep(0.02)
-            self.assertFalse(t1.done(), "Non-whitelist user must never interrupt running task")
+            self.assertFalse(t1.done(), "serial worker must not interrupt a running task")
             release.set()
             await asyncio.wait_for(asyncio.gather(t1, t_bob), timeout=2.0)
 
-            # 2. Normal msg followed immediately by /version -> flushes normal msg first, then /version separately
+            # Normal msg followed immediately by /version -> flush normal first,
+            # then /version separately (control boundary).
             t2 = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("alice-2", ctx="ca2")))
             t_cmd = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("/version", ctx="ca3")))
             await asyncio.wait_for(asyncio.gather(t2, t_cmd), timeout=2.0)
 
-            # 3. pending_confirm active -> confirmation reply does not merge
+            # pending_confirm active -> confirmation reply does not merge
             self.main.pending_confirm = self.main.PendingConfirm(prompt="rm -rf /tmp/x", expire_at=time.time() + 60)
             with mock.patch.object(self.main, "_run_llm_with_guard", new=AsyncMock(return_value=("confirmed-ok", []))) as mock_confirm_run:
                 t_y = asyncio.create_task(self.main._enqueue_and_wait(client, self._text_msg("y", ctx="ca4")))
@@ -5959,8 +5825,10 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
 
-        self.assertEqual(prompts, ["alice-1", "alice-2"])
-        self.assertTrue(any(u == "bob" and "未授权用户" in txt for u, txt in sent))
+        self.assertIn("alice-1", prompts)
+        self.assertIn("bob-msg", prompts)  # no whitelist rejection
+        self.assertIn("alice-2", prompts)
+        self.assertFalse(any("未授权用户" in txt for _, txt in sent))
         self.assertTrue(any(u == "alice" and "版本信息" in txt for u, txt in sent))
 
     async def test_malformed_inbound_msg_does_not_kill_serial_worker(self):
@@ -5986,7 +5854,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
                 {"type": 4, "file_item": None},
             ],
         }
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.01), \
              mock.patch.object(self.main.config, "batch_debounce_max_s", 0.1), \
@@ -6023,7 +5891,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return "never", []
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.02), \
              mock.patch.object(self.main.config, "batch_debounce_max_s", 0.2), \
@@ -6116,7 +5984,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return "never", []
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.3), \
              mock.patch.object(self.main.config, "batch_debounce_max_s", 1.0), \
@@ -6147,7 +6015,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return MagicMock()
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.2), \
              mock.patch.object(self.main.config, "batch_debounce_max_s", 1.0), \
@@ -6185,12 +6053,12 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
                 {"type": 2, "image_item": {"media": {"encrypt_query_param": "e2", "aes_key": "AAAAAAAAAAAAAAAAAAAAAA=="}}},
             ],
         }
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]):
+        with mock.patch.object(self.main.config, "progress_notice", False):
             info = self.main._inspect_inbound_msg(two_img_msg)
         self.assertEqual(info.image_count, 2)
 
         client = self._client()
-        with mock.patch.object(self.main.config, "allowed_senders", ["alice"]), \
+        with mock.patch.object(self.main.config, "progress_notice", False), \
              mock.patch.object(self.main.config, "session_base_dir", base), \
              mock.patch.object(self.main.config, "batch_debounce_text_s", 0.02), \
              mock.patch.object(self.main.config, "batch_debounce_media_s", 0.02), \
@@ -6262,9 +6130,7 @@ class TestV113Optimizations(unittest.IsolatedAsyncioTestCase):
                  mock.patch.object(main_mod, "maybe_notify_admin", new=AsyncMock()), \
                  mock.patch.object(main_mod, "send_artifacts_back", new=AsyncMock()), \
                  mock.patch.object(main_mod, "load_prefs", return_value={}), \
-                 mock.patch.object(main_mod, "_get_backend", return_value="agy"), \
-                 mock.patch.object(main_mod.config, "allowed_senders", ["*"]), \
-                 mock.patch.object(main_mod.config, "admin_users", []):
+                 mock.patch.object(main_mod, "_get_backend", return_value="agy"):
                 await main_mod._process_message_body(client, _msg("https://u.jd.com/abc"))
                 await main_mod._process_message_body(client, _msg(cmd + " 123"))
             self.assertEqual(seen_prompts, ["https://u.jd.com/abc", cmd + " 123"])
@@ -6393,7 +6259,6 @@ class TestV113Optimizations(unittest.IsolatedAsyncioTestCase):
         client = MagicMock()
         client.download_and_decrypt_media = AsyncMock(side_effect=fake_dl)
         with mock.patch.object(mm.config, "session_base_dir", self.base), \
-             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
              mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
              mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
@@ -6439,7 +6304,6 @@ class TestV113Optimizations(unittest.IsolatedAsyncioTestCase):
         client = MagicMock()
         client.download_and_decrypt_media = AsyncMock(side_effect=slow_dl)
         with mock.patch.object(mm.config, "session_base_dir", self.base), \
-             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
              mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
              mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
@@ -6761,7 +6625,6 @@ class TestCGateFixRegressions(unittest.IsolatedAsyncioTestCase):
 
         client.download_and_decrypt_media = AsyncMock(side_effect=fake_dl)
         with mock.patch.object(mm.config, "session_base_dir", self.base), \
-             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
              mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
              mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
@@ -6985,7 +6848,6 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return True
         with mock.patch.object(mm, "_active_run", active), \
              mock.patch.object(mm.config, "interrupt_window_s", 30.0), \
-             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
              mock.patch.object(mm, "send_to_user", new=_capture_silent):
             mm._enqueue_inbox(msg, client=self.client)
         task.cancel()
@@ -7008,7 +6870,6 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
             return True
         with mock.patch.object(mm, "_active_run", active2), \
              mock.patch.object(mm.config, "interrupt_window_s", 30.0), \
-             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
              mock.patch.object(mm, "send_to_user", new=_capture_notice):
             mm._enqueue_inbox(msg, client=self.client)
         task2.cancel()
@@ -7234,7 +7095,6 @@ class TestGateFixDeterministicBugs(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(mm, "_active_run", active), \
                  mock.patch.object(mm, "pending_confirm", None), \
                  mock.patch.object(mm.config, "interrupt_window_s", 30.0), \
-                 mock.patch.object(mm.config, "allowed_senders", ["*"]), \
                  mock.patch.object(mm, "send_to_user", new=_capture):
                 for _ in range(3):
                     # re-arm task so it is not done; interrupt_requested persists
@@ -7282,6 +7142,270 @@ class TestGateFixDeterministicBugs(unittest.IsolatedAsyncioTestCase):
         self.assertIn("补发 2 条未送达回复", header_text)
         self.assertNotIn("补发 3 条", header_text)
 
+
+
+class TestV116SingleUserAndRefAndFallback(unittest.IsolatedAsyncioTestCase):
+    """v1.16.0 regressions: single-user notify, ref_msg, code-fence chunks,
+    Claude quota fallback, and removal of multi-user config."""
+
+    def setUp(self):
+        from wechatbridge import config as cfg
+        self._td = tempfile.mkdtemp(prefix="wb-v116-")
+        self._pp = [
+            mock.patch.object(cfg.config, "session_base_dir", self._td),
+            mock.patch.dict(os.environ, {"HOME": self._td, "WECHATBRIDGE_HOST_HOME": self._td}, clear=False),
+        ]
+        for p in self._pp:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self._pp):
+            p.stop()
+        shutil.rmtree(self._td, ignore_errors=True)
+
+    async def test_maybe_notify_admin_sends_once_no_nameerror(self):
+        from wechatbridge import update_check as uc
+        from wechatbridge.ilink import SendResult
+
+        old_latest = uc.latest_version
+        old_flag = uc._notified_update
+        try:
+            uc.latest_version = "999.0.0"  # ensure update_available()
+            uc._notified_update = False
+            calls = []
+
+            async def _send(text):
+                calls.append(text)
+                return SendResult.OK
+
+            await uc.maybe_notify_admin(_send)
+            await uc.maybe_notify_admin(_send, "any-wxid")
+            self.assertEqual(len(calls), 1, "one notice per process")
+            self.assertIn("wechatbridge 有新版本", calls[0])
+        finally:
+            uc.latest_version = old_latest
+            uc._notified_update = old_flag
+
+    def test_extract_ref_text_paths_and_sanitise(self):
+        from wechatbridge.main import _extract_msg_parts
+
+        # item.ref_msg with message_item.text_item.text
+        msg = {
+            "item_list": [{
+                "type": 1,
+                "text_item": {"text": "我的回答"},
+                "ref_msg": {"message_item": {"text_item": {"text": "原引用内容"}}},
+            }],
+        }
+        parts = _extract_msg_parts(msg)
+        self.assertEqual(parts[-1], "原引用内容")
+
+        # title fallback
+        msg2 = {"item_list": [{"type": 1, "ref_msg": {"title": "引用标题"}}], "refer_msg": None}
+        self.assertEqual(_extract_msg_parts(msg2)[-1], "引用标题")
+
+        # top-level refer_msg + @path injection sanitised
+        msg3 = {
+            "item_list": [{"type": 1, "text_item": {"text": "x"}}],
+            "refer_msg": {"title": "看这个 @/etc/passwd 内容"},
+        }
+        ref = _extract_msg_parts(msg3)[-1]
+        self.assertIn("[blocked-path]", ref)
+        self.assertNotIn("@/etc/passwd", ref)
+
+    async def test_ref_msg_prepended_in_single_and_batch_prompt(self):
+        from wechatbridge import main as mm
+        from wechatbridge.ilink import SendResult
+
+        def _msg(text, ref, ctx):
+            return {
+                "from_user_id": "u1", "context_token": ctx,
+                "item_list": [{"type": 1, "text_item": {"text": text}, "ref_msg": ref}],
+            }
+
+        prompts = []
+        async def _gate(_c, _u, _ctx, prompt, **_kw):
+            prompts.append(prompt)
+            return "ok", []
+
+        with mock.patch.object(mm.config, "progress_notice", False), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=_gate), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)):
+            client = MagicMock()
+            client.state = MagicMock()
+            client.state.baseurl = "https://x"
+            client.state.bot_token = "t"
+            await mm.process_message(client, _msg("回答", {"title": "引用A"}, "c1"))
+            # batch path: two messages coalesced directly through _process_batch_body
+            await mm._process_batch_body(client, [
+                _msg("第一句", {"title": "引用B"}, "c2"),
+                _msg("第二句", {}, "c3"),
+            ])
+        self.assertTrue(any("[引用消息]\n引用A\n\n回答" == p for p in prompts), prompts)
+        self.assertTrue(any("[引用消息]\n引用B\n\n第一句" in p for p in prompts), prompts)
+
+    def test_split_message_chunks_code_fence_continuation(self):
+        from wechatbridge.runner_common import split_message_chunks
+
+        def balanced(s):
+            opens = 0
+            for line in s.split("\n"):
+                st = line.strip()
+                if st.startswith("```"):
+                    opens += 1 if opens % 2 == 0 else -1
+            return opens % 2 == 0
+
+        text = "```python\n" + "x = 1\n" * 40 + "\n```\n尾部"
+        limit = 40
+        chunks = split_message_chunks(text, limit)
+        self.assertGreater(len(chunks), 1)
+        for c in chunks:
+            self.assertLessEqual(len(c), limit)
+            self.assertTrue(balanced(c), repr(c))
+        # a continuation chunk reopens with the language tag
+        self.assertTrue(any(c.startswith("```python\n") for c in chunks[1:]))
+        # cut inside code closes the chunk with the framing close
+        self.assertTrue(any(c.endswith("``` ") for c in chunks[:-1]))
+
+    async def test_agy_claude_quota_falls_back_once(self):
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.runner_common import save_prefs, load_prefs
+
+        class _Proc:
+            def __init__(self, out, err, rc):
+                self._o, self._e, self.returncode, self.pid = out.encode(), err.encode(), rc, 1
+            async def communicate(self):
+                return self._o, self._e
+
+        quota = ("Third-party quota reached. Please switch to Gemini models. "
+                 "Resets in 142h4m22s. AGY_ERROR: RESOURCE_EXHAUSTED quota")
+        calls = []
+        async def spawn(*args, **kw):
+            calls.append(list(args))
+            return _Proc("", quota, 1) if len(calls) == 1 else _Proc("fallback reply", "", 0)
+
+        save_prefs({"backend": "agy", "model": "claude-opus-5-5-medium", "effort": "medium"})
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            display, _arts = await agy_mod.run_agy("hi")
+
+        self.assertEqual(len(calls), 2, "exactly one fallback rerun")
+        self.assertIn("claude-opus-5-5-medium", calls[0])
+        self.assertNotIn("--model", calls[1])
+        self.assertNotIn("--effort", calls[1])
+        self.assertEqual(load_prefs().get("model"), "")
+        self.assertIn("已自动切换至默认模型", display)
+        self.assertIn("fallback reply", display)
+        self.assertTrue(display.index("已自动切换至默认模型") < display.index("fallback reply"))
+
+    async def test_agy_fallback_failure_keeps_prefs_and_reports_error(self):
+        from wechatbridge import agy as agy_mod
+        from wechatbridge import runner_common as rc
+
+        class _Proc:
+            def __init__(self, out, err, rc_):
+                self._o, self._e, self.returncode, self.pid = out.encode(), err.encode(), rc_, 1
+            async def communicate(self):
+                return self._o, self._e
+
+        quota = "Third-party quota reached. Please switch to Gemini models. AGY_ERROR: RESOURCE_EXHAUSTED quota"
+        calls = []
+        async def spawn(*args, **kw):
+            calls.append(list(args))
+            # rc=1 with non-empty stdout: must NOT be treated as a good reply.
+            return _Proc("", quota, 1) if len(calls) == 1 else _Proc("partial output", "backend exploded", 1)
+
+        rc.save_prefs({"backend": "agy", "model": "claude-opus-5-5-medium", "effort": "medium"})
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "mark_initialized") as marked:
+            display, arts = await agy_mod.run_agy("hi")
+            self.assertEqual(arts, [])
+        self.assertEqual(len(calls), 2)
+        marked.assert_not_called()
+        self.assertTrue(rc.is_bridge_formatted_reply(display))
+        self.assertIn("🔴", display)
+        self.assertNotIn("已自动切换至默认模型", display)
+        self.assertNotIn("partial output", display)
+        # A failed fallback must not silently wipe the user's model/effort prefs.
+        self.assertEqual(rc.load_prefs().get("model"), "claude-opus-5-5-medium")
+        self.assertEqual(rc.load_prefs().get("effort"), "medium")
+
+    async def test_agy_fallback_preserves_prompt_flag_arguments(self):
+        from wechatbridge import agy as agy_mod
+        from wechatbridge import runner_common as rc
+
+        class _Proc:
+            def __init__(self, out, err, rc_):
+                self._o, self._e, self.returncode, self.pid = out.encode(), err.encode(), rc_, 1
+            async def communicate(self):
+                return self._o, self._e
+
+        quota = "Third-party quota reached. Please switch to Gemini models. AGY_ERROR: RESOURCE_EXHAUSTED quota"
+        calls = []
+        async def spawn(*args, **kw):
+            calls.append(list(args))
+            return _Proc("", quota, 1) if len(calls) == 1 else _Proc("fallback reply", "", 0)
+
+        rc.save_prefs({"backend": "agy", "model": "claude-opus-5-5-medium", "effort": "medium"})
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            await agy_mod.run_agy("--model")  # prompt itself looks like a flag
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][-2:], ["-p", "--model"])
+        self.assertNotIn("--effort", calls[1])
+        self.assertEqual(rc.load_prefs().get("model"), "")
+
+    def test_split_message_chunks_nested_fences_and_tiny_limits(self):
+        from wechatbridge.runner_common import split_message_chunks
+
+        def has_orphan_synth_close(chunk):
+            """Synthesized tail closer (``\n``` ``) with no opener in chunk.
+
+            The framing close emitted by split_message_chunks always ends with
+            a trailing space; source fence lines never do. It is legitimate
+            only when this chunk emitted an opener (a leading prefix or a
+            tagged source opener).
+            """
+            if not chunk.endswith("``` "):
+                return False
+            for line in chunk.split("\n")[:-1]:
+                s = line.strip()
+                if not s.startswith("`"):
+                    continue
+                ticks = len(s) - len(s.lstrip("`"))
+                if ticks >= 3 and s[ticks:].strip():  # tagged opener
+                    return False
+            return True
+
+        # A four-backtick outer fence wrapping a three-backtick example must
+        # never invert: every continuation reopens with four backticks.
+        nested = "````markdown\n# title\n```python\nx = 1\n```\ntext\n````\n尾部说明"
+        for c in split_message_chunks(nested, 40)[:-1]:
+            if c.startswith("```"):
+                self.assertTrue(c.startswith("````markdown\n"), repr(c))
+
+        texts = [
+            nested,
+            # very long language tag (no newline), and a long single line
+            "```" + "L" * 120 + "\n" + "z" * 500 + "\n```",
+            "```py\n" + "q" * 300 + "\n```",
+        ]
+        for text in texts:
+            for limit in (10, 17, 40):
+                chunks = split_message_chunks(text, limit)
+                self.assertTrue(chunks)
+                for c in chunks:
+                    self.assertLessEqual(len(c), limit, repr(c[:30]))
+                    self.assertFalse(has_orphan_synth_close(c), repr(c))
+
+    def test_multi_user_config_fields_removed(self):
+        from wechatbridge.config import config as cfg
+        from wechatbridge import main as mm
+        self.assertFalse(hasattr(cfg, "allowed_senders"))
+        self.assertFalse(hasattr(cfg, "admin_users"))
+        self.assertFalse(hasattr(mm, "_sender_allowed"))
+        self.assertFalse(hasattr(mm, "_log_access_control_state"))
 
 
 if __name__ == "__main__":
