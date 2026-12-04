@@ -49,6 +49,12 @@ _registry_lock = threading.Lock()
 _registry: dict[int, sqlite3.Connection] = {}
 _migration_locks: dict[str, threading.Lock] = {}
 _migration_locks_guard = threading.Lock()
+# Paths whose schema/FTS migration has completed in this process, guarded by
+# the per-path _migration_lock. Cleared by close_all_memory_connections() so a
+# db rebuilt/replaced out-of-band is re-migrated. This keeps the many
+# asyncio.to_thread threads that first open a healthy db from each repeating
+# migration (and contending on the FTS write lock).
+_migrated_paths: set[str] = set()
 
 # Monotonic connection generation: close_all_memory_connections() bumps it so
 # every other thread's cached per-thread slots are deemed stale and rebuilt on
@@ -164,7 +170,11 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
             pass
         with _registry_lock:
             _registry.pop(id(old_conn), None)
-    _migrate(conn, abs_path)
+    # Fast path: once this process has migrated this db there is nothing to
+    # check; _migrate() also double-checks under the per-path lock so racing
+    # first-open threads migrate it exactly once.
+    if abs_path not in _migrated_paths:
+        _migrate(conn, abs_path)
     return conn
 
 
@@ -178,6 +188,8 @@ def close_all_memory_connections() -> None:
     with _registry_lock:
         conns = list(_registry.values())
         _registry.clear()
+    with _migration_locks_guard:
+        _migrated_paths.clear()
     with _conn_generation_lock:
         _conn_generation += 1
     for conn in conns:
@@ -340,29 +352,42 @@ def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
                     except sqlite3.Error:
                         pass
                 elif had_fts and has_fts:
-                    # Half-migrated db: FTS DDL already exists (possibly with
-                    # historical turns) but the shadow index is empty or was
-                    # deleted out-of-band. Run an integrity-check (oracle
-                    # should-fix 1) and rebuild whenever it mismatches/raises.
-                    # FTS5 external-content integrity-check cannot detect an
-                    # EMPTY index over existing content in every SQLite build,
-                    # yet the next DELETE trigger still raises "database disk
-                    # image is malformed"; a rebuild is idempotent and safe,
-                    # so apply it whenever this db has turns to index. This
-                    # keeps wipe_memory / forget_turns permanently safe.
+                    # FTS already present: self-heal ONLY when a cheap check
+                    # says the shadow index is actually broken. A healthy db
+                    # must never pay for a full-corpus rebuild on open.
+                    #   (a) turns has rows but the shadow index is empty
+                    #       (O(1) docsize probe; catches a half-migrated db
+                    #       whose content-bearing triggers never fired), or
+                    #   (b) FTS5 'integrity-check' raises DatabaseError.
                     try:
-                        if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone():
+                        turns_nonempty = (
+                            conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone()
+                            is not None
+                        )
+                        shadow_empty = (
+                            conn.execute(
+                                "SELECT 1 FROM turns_fts_docsize LIMIT 1"
+                            ).fetchone()
+                            is None
+                        )
+                        needs_rebuild = turns_nonempty and shadow_empty
+                        if not needs_rebuild:
                             try:
                                 conn.execute(
                                     "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')"
                                 )
                             except sqlite3.DatabaseError:
-                                pass
+                                needs_rebuild = True
+                        if needs_rebuild:
                             conn.execute(
                                 "INSERT INTO turns_fts(turns_fts) VALUES('rebuild')"
                             )
                     except sqlite3.Error:
                         pass
+            # Mark this db migrated so later openers (including the many
+            # asyncio.to_thread threads) skip migration entirely.
+            with _migration_locks_guard:
+                _migrated_paths.add(abs_path)
             return
         # ver == 0: create schema. executescript() issues an implicit COMMIT,
         # so group the DDL into single script strings rather than nesting an
@@ -373,6 +398,11 @@ def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
             conn.executescript(_FTS_DDL)
         conn.execute("INSERT OR IGNORE INTO meta(k, v) VALUES ('epoch', '1')")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        # Mark this db migrated (covers both the ver==SCHEMA_VERSION and the
+        # freshly-created ver==0 paths) so later openers — including the many
+        # asyncio.to_thread threads — skip migration entirely.
+        with _migration_locks_guard:
+            _migrated_paths.add(abs_path)
 
 
 def init_db(db_path: str | None = None) -> str:

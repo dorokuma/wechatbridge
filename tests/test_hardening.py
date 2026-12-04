@@ -8916,11 +8916,48 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
             "SELECT epoch FROM turns LIMIT 1").fetchone()[0], 2)
         # Restart: drop the in-process floor and re-seed from the db only.
         self.ms.close_all_memory_connections()
-        self.ms.reset_epoch_floor()
+        # Clear the leaked test path from the GLOBAL floor map under the same
+        # db_path_for_instance patch the bump used; reset_epoch_floor() with no
+        # arg would key by self.db instead and leave cold_db's floor behind.
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: cold_db):
+            self.ms.reset_epoch_floor("default")
+        self.assertNotIn(os.path.abspath(cold_db), self.ms._epoch_floors)
         self.ms.seed_epoch_floor(cold_db)
+        # close_all_memory_connections() cleared _migrated_paths; the restarted
+        # connection re-migrates ONCE and marks the db. A second thread opening
+        # the same healthy db must hit the _migrated_paths fast path: no second
+        # migration and no full-corpus FTS rebuild (assert the shadow docsize
+        # index is preserved across that second open).
         restarted = self.ms.get_connection(cold_db)
         self.assertGreaterEqual(self.ms.current_epoch(restarted), 2)
         self.assertGreaterEqual(self.ms.get_epoch(restarted), 2)
+        self.assertIn(os.path.abspath(cold_db), self.ms._migrated_paths)
+        docsize_after_first = restarted.execute(
+            "SELECT count(*) FROM turns_fts_docsize").fetchone()[0]
+
+        def _second_thread_open():
+            # Distinct thread -> no cached per-thread connection, so it goes
+            # through get_connection()'s migration gate for this db.
+            self.assertIn(os.path.abspath(cold_db), self.ms._migrated_paths)
+            other = self.ms.get_connection(cold_db)
+            return other.execute(
+                "SELECT count(*) FROM turns_fts_docsize").fetchone()[0]
+
+        import threading
+        box = {}
+
+        def _run():
+            try:
+                box["docsize"] = _second_thread_open()
+            except BaseException as exc:  # surface thread failure to main
+                box["error"] = exc
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertNotIn("error", box, box.get("error"))
+        self.assertEqual(box["docsize"], docsize_after_first)
         await shutdown_background(timeout=0.5)
 
     def test_close_all_connections_invalidates_other_threads(self):
@@ -9404,29 +9441,68 @@ class TestV118DeployBackupScripts(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("invalid --instance", proc.stderr)
 
-    def test_default_remote_dir_is_relative_and_no_literal_home(self):
-        """Reviewer #1/#2: with WECHATBRIDGE_DATA_ROOT unset, the rsync remote
-        path must be a relative .local/share/wechatbridge/<inst>/memory (so any
-        rsync version resolves it under the remote SSH user's HOME) with no
-        literal $HOME, and ssh must use the -- host separator."""
-        src = read_text(self.script)
-        self.assertIn('remote_dir=".local/share/wechatbridge/$inst/memory"', src)
-        self.assertNotIn("remote_dir='\"$HOME\"", src)
-        self.assertIn('ssh -- "$host" "$remote_cmd"', src)
-        # Execute the default-branch path assignment in a real bash shell and
-        # confirm the value fed to rsync has no literal $HOME and the expected
-        # relative form.
-        inst = "default"
-        probe = (
-            f"inst={inst}\n"
-            "remote_dir=\".local/share/wechatbridge/$inst/memory\"\n"
-            "printf '%s' \"$remote_dir\"\n"
+    def _run_pull_with_stubs(self, hosts, env_extra=None):
+        """Run the real pull script with stub ssh/rsync that log every argv.
+
+        Returns (returncode, combined stub log). WECHATBRIDGE_DATA_ROOT is
+        always removed so the NO-data-root (relative remote path) branch is
+        exercised exactly as it runs on the hive host.
+        """
+        bin_dir = os.path.join(self.td.name, "stubbin")
+        os.makedirs(bin_dir, exist_ok=True)
+        log = os.path.join(self.td.name, "stub_calls.log")
+        # Fresh log per invocation so case B can assert ZERO stub calls.
+        with open(log, "w", encoding="utf-8"):
+            pass
+        for name in ("ssh", "rsync"):
+            stub = os.path.join(bin_dir, name)
+            with open(stub, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '%s\\n' \"$0 $*\" >> {log!r}\n"
+                    "exit 0\n"
+                )
+            os.chmod(stub, 0o700)
+        env = os.environ.copy()
+        env.pop("WECHATBRIDGE_DATA_ROOT", None)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        env.update(env_extra or {})
+        proc = subprocess.run(
+            ["bash", self.script, hosts],
+            capture_output=True, text=True, env=env,
         )
-        proc = subprocess.run(["bash", "-c", probe],
-                              capture_output=True, text=True)
+        with open(log, encoding="utf-8") as f:
+            calls = f.read()
+        return proc, calls
+
+    def test_default_remote_dir_is_relative_and_no_literal_home(self):
+        """Reviewer #1/#2: with WECHATBRIDGE_DATA_ROOT unset, the real pull
+        script must ssh with the -- host separator and rsync a RELATIVE
+        .local/share/wechatbridge/<inst>/memory path (no literal $HOME), and
+        must reject malformed host:instance targets WITHOUT calling either
+        stub (no accidental remote command / transfer)."""
+        # Case A: valid target -> script exits 0, ssh uses `-- tokyo <cmd>`,
+        # rsync targets the relative memory.db.snapshot with no literal $HOME.
+        proc, calls = self._run_pull_with_stubs("tokyo:default")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, ".local/share/wechatbridge/default/memory")
-        self.assertNotIn("$HOME", proc.stdout)
+        ssh_calls = [ln for ln in calls.splitlines() if ln.startswith("/") and "ssh " in ln]
+        self.assertTrue(ssh_calls, calls)
+        self.assertIn("-- tokyo", ssh_calls[0])
+        self.assertIn("memory-snapshot.py --instance default", ssh_calls[0])
+        rsync_calls = [ln for ln in calls.splitlines() if "rsync " in ln]
+        self.assertTrue(rsync_calls, calls)
+        self.assertIn(
+            "tokyo:.local/share/wechatbridge/default/memory/memory.db.snapshot",
+            rsync_calls[0],
+        )
+        self.assertNotIn("$HOME", calls)
+
+        # Case B: every malformed target is rejected before any ssh/rsync.
+        for bad in ("tokyo:..", "-bad:default", "tokyo:-bad", "tokyo:."):
+            with self.subTest(bad=bad):
+                bad_proc, bad_calls = self._run_pull_with_stubs(bad)
+                self.assertNotEqual(bad_proc.returncode, 0)
+                self.assertEqual(bad_calls, "")
 
 
 def read_text(path):
