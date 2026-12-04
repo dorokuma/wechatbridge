@@ -24,7 +24,7 @@ from .ilink import ILinkClient, SendResult, send_succeeded
 from .formatting import format_error, format_info, format_notice
 from . import inbound_media
 from .config import config
-from .runner_common import get_session_dir, load_prefs, validate_add_dir, MAX_ADD_DIRS
+from .runner_common import get_session_dir, load_prefs
 from .security import _sanitize_prompt_at_paths
 from .update_check import maybe_notify_admin
 from .outbox import flush_pending_replies, remember_context_token, send_media_to_user, send_to_user
@@ -78,13 +78,32 @@ def _current_rec():
 
 
 def _source_msg_id(msg: dict) -> str:
-    """Best-effort upstream message id for MediaItem provenance."""
+    """Upstream message key for MediaItem provenance.
+
+    Same口径 as main._msg_dedup_key: message_id > client_id >
+    item_list[0].msg_id > seq, each rendered as ``field:value``.  Returns
+    ``""`` when no usable key is present.  Kept in lockstep with the dedup
+    helper so provenance and dedup never disagree on message identity.
+    """
     if not isinstance(msg, dict):
         return ""
-    for key in ("msg_id", "message_id", "msgId", "msgID"):
-        val = msg.get(key)
-        if isinstance(val, (str, int)) and str(val):
-            return str(val)
+    dedup_key = _main_attr("_msg_dedup_key", None)
+    if callable(dedup_key):
+        key = dedup_key(msg)
+        return str(key) if key else ""
+    # Fallback: main not yet imported — mirror the exact same priority.
+    for field in ("message_id", "client_id"):
+        val = msg.get(field)
+        if val:
+            return f"{field}:{val}"
+    items = msg.get("item_list")
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        val = items[0].get("msg_id")
+        if val:
+            return f"item_msg_id:{val}"
+    val = msg.get("seq")
+    if val:
+        return f"seq:{val}"
     return ""
 
 
@@ -258,13 +277,16 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
         context_token = msg.get("context_token", "")
         logger.exception("工作区异常 from=%s: %s", from_user, e)
         if from_user and context_token:
-            await _main_attr("send_to_user", send_to_user)(
+            err_res = await _main_attr("send_to_user", send_to_user)(
                 client,
                 format_error("工作区异常", "工作区标记异常，请检查工作区 `.workspace` 标记后重试。"),
                 context_token=context_token,
                 to_user=from_user,
                 queue_on_failure=False,
             )
+            rec = _current_rec()
+            if rec is not None:
+                rec.send_ok = _main_attr("send_succeeded", send_succeeded)(err_res)
 
 
 
@@ -278,7 +300,6 @@ async def _process_batch_body(
     _send_to_user = _main_attr("send_to_user", send_to_user)
     _gate_and_run = _main_attr("gate_and_run", _main_attr("gate_and_run"))
     _get_session_dir = _main_attr("get_session_dir", get_session_dir)
-    _load_prefs = _main_attr("load_prefs", load_prefs)
     _flush = _main_attr("flush_pending_replies", flush_pending_replies)
     _notify = _main_attr("maybe_notify_admin", maybe_notify_admin)
     if not batch_msgs:
@@ -457,6 +478,12 @@ async def _process_batch_body(
         elif has_voice:
             if voice_text.strip():
                 vtext = voice_text.strip()
+                # Voice is a media item too (transcript, no file): record it
+                # with provenance so batch turns match the single-message path.
+                _vitem = _fill_media_provenance(
+                    inbound_media.MediaItem(kind="voice", transcript=vtext), p["msg"]
+                )
+                _record_media(rec, _vitem)
                 parts.append(_format_ref_prompt(ref_text, vtext) if ref_text else vtext)
                 has_text = True
         elif composed or (text.strip() or ref_text):
@@ -778,7 +805,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 logger.info(
                     "不支持的消息类型 from=%s types=%s", from_user, unsupported_types
                 )
-                await _send_to_user(
+                _unsupported_res = await _send_to_user(
                     client,
                     (
                         format_notice('暂不支持该消息类型', '目前支持发送文字、图片、语音（需开启微信语音转文字）和文档文件，暂不支持视频、表情包或卡片消息。')
@@ -786,6 +813,8 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     context_token=context_token,
                     to_user=from_user,
                 )
+                if rec is not None:
+                    rec.send_ok = _send_ok_fn(_unsupported_res)
             else:
                 logger.debug("Skipping non-text message from %s", from_user)
             return

@@ -6,10 +6,10 @@ AES decrypt, worker-thread disk write with a single-pass sha256/length
 calculation (seam 2), ``@path`` sanitisation, quote-block composition and
 prompt assembly.
 
-F10: :class:`PreparedTurn` is the discriminator returned by ``prepare_single``
-/``prepare_batch``: ``_process_message_body`` only calls ``gate_and_run`` when
-``prepared.prompt is not None``; an error card is carried in ``error_card``
-and never handed to the model as a prompt.
+F10: :class:`PreparedTurn` is the discriminator that carries the validated
+prompt or an error card: ``_process_message_body`` only calls ``gate_and_run``
+when ``prepared.prompt is not None``; an error card is carried in
+``error_card`` and never handed to the model as a prompt.
 
 ``download_media_batch`` keeps ``Semaphore(3)`` + ``except BaseException:``
 cancel/gather draining (cancellation safety for relogin).  ``_active_run.in_reply_phase``
@@ -25,14 +25,13 @@ import os
 import uuid
 from dataclasses import dataclass, field
 
-from .config import config
 from .formatting import format_error
 from .ilink import ILinkClient
 from .media import MediaItem
 from .result import resolve_facade_attr
 from .runner_common import load_prefs, validate_add_dir
 from .security import _sanitize_prompt_at_paths
-from .workspace import get_session_dir
+from .workspace import MAX_ADD_DIRS, get_session_dir
 
 logger = logging.getLogger("wechatbridge")
 
@@ -92,9 +91,10 @@ def _write_inbound_bytes(save_path: str, data: bytes) -> None:
 
 def resolve_authorized_add_dirs() -> list[str]:
     """Collect currently-validated ``add_dirs`` roots (single source)."""
-    max_dirs = max(1, int(getattr(config, "max_add_dirs", 10) or 10))
+    # Single source of truth: the add-dir cap is MAX_ADD_DIRS (16) everywhere;
+    # a lower ad-hoc cap here would mark authorized 11th..16th @path as blocked.
     try:
-        stored = (load_prefs().get("add_dirs") or [])[:max_dirs]
+        stored = (load_prefs().get("add_dirs") or [])[:MAX_ADD_DIRS]
     except Exception:
         stored = []
     roots: list[str] = []

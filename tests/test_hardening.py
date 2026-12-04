@@ -7645,45 +7645,68 @@ class TestV117RunResultDecoupling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.error_category.value if hasattr(result.error_category, "value") else result.error_category, "rate_limit")
 
     async def test_run_pig_longterm_quota_strict_quota_zero_retries(self):
-        """run_pig long-period quota => RunStatus.QUOTA, guard does 0 retries."""
+        """Real run_pig long-period quota => QUOTA, guard does 0 retries."""
         import wechatbridge.pig as pig_mod
-        from wechatbridge.result import RunResult, RunStatus
+        from wechatbridge.result import RunStatus
 
-        quota_result = RunResult(
-            text="quota exhausted, resets in 5h", status=RunStatus.QUOTA,
-            error_category=None, backend="pig",
-        )
-        self.assertIs(quota_result.status, RunStatus.QUOTA)
-        self.assertEqual(quota_result.upstream_failure_kind, "quota")
+        class _Proc:
+            returncode = 1
+            pid = 12345
+
+            async def communicate(self):
+                return b"", (b"Third-party quota reached. Resets in 142h4m22s. "
+                             b"AGY_ERROR: RESOURCE_EXHAUSTED quota")
+
+        with mock.patch.object(pig_mod, "_pig_has_credentials", return_value=True), \
+             mock.patch.object(pig_mod, "ensure_session_dir", return_value=self.td.name), \
+             mock.patch.object(pig_mod, "ensure_user_pig", return_value=self.td.name), \
+             mock.patch.object(pig_mod, "_snapshot_regular_files", return_value={}), \
+             mock.patch.object(pig_mod, "_write_runtime_prompt", return_value=[]), \
+             mock.patch.object(pig_mod, "_register_active_pig_session", return_value="k"), \
+             mock.patch.object(pig_mod, "_unregister_active_pig_session"), \
+             mock.patch("asyncio.create_subprocess_exec",
+                        new=AsyncMock(return_value=_Proc())):
+            res = await pig_mod.run_pig("hi", timeout=5)
+        self.assertIs(res.status, RunStatus.QUOTA)
+        self.assertEqual(res.upstream_failure_kind, "quota")
 
         calls = {"n": 0}
 
         async def _run_llm(prompt):
             calls["n"] += 1
-            return quota_result
+            return res
 
         with mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_run_llm)), \
              mock.patch.object(self.mm.asyncio, "sleep", new=AsyncMock()) as sleep, \
              mock.patch.object(self.mm, "_get_backend", return_value="pig"), \
              mock.patch.object(self.mm.config, "upstream_quota_retry_max", 3):
-            reply, _ = await self.mm._run_llm_with_guard(self._client(), "u", "ctx", "hi")
+            await self.mm._run_llm_with_guard(self._client(), "u", "ctx", "hi")
         self.assertEqual(calls["n"], 1)  # quota never retried, even if misconfigured
         sleep.assert_not_awaited()
-        self.assertIs(quota_result.status, RunStatus.QUOTA)
 
     async def test_run_agy_fallback_card_text_is_ok_preference_committed(self):
-        """run_agy fallback body beginning with a card header is a valid OK reply."""
+        """A throttle-titled card with status=OK must NOT trigger guard retry."""
         from wechatbridge.result import RunResult, RunStatus
-        from wechatbridge.formatting import format_notice
-        import wechatbridge.agy as agy_mod
+        from wechatbridge.formatting import format_error
 
-        fb_text = format_notice("提示", "已自动切换") + "\n正文"
-        # The guard's `_run_llm` must accept a card-headed body as a normal OK
-        # reply (not treat it as an error card).  Feed that exact RunResult via
-        # the backend dispatch seam.
-        ok = RunResult(text=fb_text, status=RunStatus.OK, backend="agy")
-        with mock.patch.object(self.mm, "_run_llm", new=AsyncMock(return_value=ok)):
+        # A fallback card may still carry a limit-ish title in its body. When
+        # the backend already committed status=OK, the guard must trust the
+        # structured status and not re-run just because the text looks throttled.
+        ok = RunResult(
+            text=format_error("上游限流", "已自动切换至默认模型\n正文"),
+            status=RunStatus.OK, backend="agy",
+        )
+        calls = {"n": 0}
+
+        async def _run_llm(prompt):
+            calls["n"] += 1
+            return ok
+
+        with mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_run_llm)), \
+             mock.patch.object(self.mm.asyncio, "sleep", new=AsyncMock()) as sleep:
             reply, _ = await self.mm._run_llm_with_guard(self._client(), "u", "ctx", "hi")
+        self.assertEqual(calls["n"], 1)
+        sleep.assert_not_awaited()
         self.assertIn("正文", reply)
         self.assertIn("已自动切换", reply)
 
@@ -7900,6 +7923,10 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
         self.mm = mm
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
+        # Isolate the module-level confirm slot: reset now, restore after each
+        # test so pending_confirm can never leak across cases.
+        setattr(self.mm, "pending_confirm", None)
+        self.addCleanup(setattr, self.mm, "pending_confirm", None)
         self._patchers = [
             mock.patch.object(mm.config, "session_base_dir", self.td.name),
             mock.patch.object(mm.config, "progress_notice", False),
@@ -7949,32 +7976,34 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen, ["rm -rf /tmp/A"])
 
     async def test_dangerous_command_sets_pending_and_confirm_executes(self):
-        """gate_and_run sets main.pending_confirm; body must NOT clear it."""
-        from wechatbridge import message_flow as mf
+        """Real gate_and_run sets pending_confirm -> reply 'y' executes target."""
+        msg_danger = {"from_user_id": "u", "context_token": "c",
+                      "item_list": [{"type": 1, "text_item": {"text": "rm -rf /tmp/x"}}]}
+        msg_yes = {"from_user_id": "u", "context_token": "c",
+                   "item_list": [{"type": 1, "text_item": {"text": "y"}}]}
 
-        msg = {"from_user_id": "u", "context_token": "c",
-               "item_list": [{"type": 1, "text_item": {"text": "rm -rf /tmp/x"}}]}
+        executed = []
 
-        async def _gate(client, u, ctx, prompt):
-            from wechatbridge.main import PendingConfirm
-            import time as _t
-            self.mm.pending_confirm = PendingConfirm(
-                prompt=prompt, expire_at=_t.time() + 60
-            )
-            return None
+        async def _guard(client, u, ctx, prompt):
+            executed.append(prompt)
+            return "done", []
 
         with mock.patch.object(self.mm.config, "confirm_keywords", ["rm -rf /tmp/x"]), \
-             mock.patch.object(self.mm, "is_dangerous", return_value=True), \
-             mock.patch.object(self.mm, "gate_and_run", new=AsyncMock(side_effect=_gate)), \
+             mock.patch.object(self.mm.config, "confirm_token", "y"), \
+             mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_guard)), \
              mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
              mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
              mock.patch.object(self.mm, "load_prefs", return_value={}):
-            self.mm.pending_confirm = None
-            await self.mm._process_message_body(self._client(), msg)
-            # pending_confirm must remain set after the body returns (bug cleared it).
+            # First turn: real gate_and_run must set pending_confirm via is_dangerous.
+            await self.mm._process_message_body(self._client(), msg_danger)
             self.assertIsNotNone(self.mm.pending_confirm)
             self.assertEqual(self.mm.pending_confirm.prompt, "rm -rf /tmp/x")
+            self.assertEqual(executed, [])  # not executed until confirmed
+            # Second turn: reply 'y' consumes pending and runs the target prompt.
+            await self.mm._process_message_body(self._client(), msg_yes)
+            self.assertEqual(executed, ["rm -rf /tmp/x"])
+            self.assertIsNone(self.mm.pending_confirm)
 
     async def test_single_image_uses_inbound_media_and_fills_turnrecord(self):
         """Single image -> real download_and_save_media + TurnRecord fields."""
@@ -7983,7 +8012,7 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.result import RunResult, RunStatus
 
         data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
-        msg = {"from_user_id": "u", "context_token": "c", "msg_id": "m-img",
+        msg = {"from_user_id": "u", "context_token": "c", "client_id": 42,
                "ref_msg": {"title": "引用A"},
                "item_list": [
                    {"type": 1, "text_item": {"text": "看图"}},
@@ -8015,10 +8044,12 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
         rec = seen[0]
         self.assertEqual(len(rec.media_items), 1)
         self.assertEqual(rec.media_items[0].sha256, hashlib.sha256(data).hexdigest())
-        self.assertEqual(rec.media_items[0].source_msg_id, "m-img")
+        self.assertEqual(rec.media_items[0].source_msg_id, "client_id:42")
         self.assertIn("引用A", rec_holder[0][0])
         self.assertIn("@", rec_holder[0][0])
         self.assertIs(rec.send_ok, True)
+        # user_text must be fully populated on the record before gate executes.
+        self.assertIn("看图", rec.user_text)
 
     async def test_batch_media_fills_turnrecord_fields(self):
         """Batch path -> download_media_batch used + TurnRecord fields filled."""
@@ -8027,24 +8058,31 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.result import RunResult, RunStatus
 
         data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+        def _img(ctx, key):
+            return {"from_user_id": "u", "context_token": ctx, key[0]: key[1],
+                    "item_list": [{"type": 2, "image_item": {"media": {
+                        "encrypt_query_param": "q", "aes_key": "AAAA"}}}]}
         batch = [
-            {"from_user_id": "u", "context_token": f"c-{i}", "msg_id": f"m-{i}",
-             "item_list": [{"type": 2, "image_item": {"media": {
-                 "encrypt_query_param": f"q{i}", "aes_key": "AAAA"}}}]}
-            for i in range(2)
+            _img("c-0", ("client_id", 10)),
+            _img("c-1", ("seq", 123)),
+            # Voice: no download; item_list[0].msg_id becomes the provenance key.
+            {"from_user_id": "u", "context_token": "c-2",
+             "item_list": [{"type": 3, "msg_id": 7,
+                             "voice_item": {"text": "语音内容"}}]},
         ]
         from wechatbridge.postrun import current_turn, TurnRecord
         rec_holder = []
 
-        async def _gate(client, u, ctx, prompt):
+        async def _run_llm(client, u, ctx, prompt):
+            # Real gate_and_run has already run: user_text must be populated.
             rec_holder.append((prompt, current_turn.get()))
             return "ok", []
 
-        # Direct _process_batch_body call: set up the same ContextVar that
-        # process_message would install, so seam-3 fields land on a real record.
+        # Real gate_and_run (writes user_text); only the backend is stubbed.
         tok = current_turn.set(TurnRecord())
         self.addCleanup(current_turn.reset, tok)
-        with mock.patch.object(self.mm, "gate_and_run", new=AsyncMock(side_effect=_gate)), \
+        with mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_run_llm)), \
+             mock.patch.object(self.mm.config, "confirm_keywords", []), \
              mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
              mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
@@ -8057,17 +8095,55 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
         dl.assert_awaited()
         self.assertEqual(len(seen), 1)
         rec = seen[0]
-        self.assertEqual(len(rec.media_items), 2)
-        for item in rec.media_items:
+        self.assertEqual(len(rec.media_items), 3)  # 2 images + 1 voice
+        self.assertEqual([i.source_msg_id for i in rec.media_items],
+                         ["client_id:10", "seq:123", "item_msg_id:7"])
+        voice = rec.media_items[2]
+        self.assertEqual(voice.kind, "voice")
+        self.assertEqual(voice.transcript, "语音内容")
+        for item in rec.media_items[:2]:
             self.assertEqual(item.sha256, hashlib.sha256(data).hexdigest())
         self.assertIn("按时间顺序", rec_holder[0][0])
+        self.assertIn("语音内容", rec.user_text)
         self.assertIs(rec.send_ok, True)
+
+    async def test_source_msg_id_matches_dedup_priority_and_add_dirs_cap(self):
+        """source_msg_id shares _msg_dedup_key priority; add_dirs cap is 16."""
+        from wechatbridge import message_flow as mf
+        from wechatbridge import inbound_media as im
+        from wechatbridge.runner_common import MAX_ADD_DIRS
+
+        self.assertEqual(MAX_ADD_DIRS, 16)
+        cases = [
+            ({"message_id": 9, "client_id": 42}, "message_id:9"),
+            ({"client_id": 42, "seq": 1}, "client_id:42"),
+            ({"item_list": [{"msg_id": 7}], "seq": 1}, "item_msg_id:7"),
+            ({"seq": 123}, "seq:123"),
+            ({}, ""),
+        ]
+        for msg, expected in cases:
+            self.assertEqual(mf._source_msg_id(msg), expected)
+            self.assertEqual(self.mm._msg_dedup_key(msg),
+                             expected if expected else None)
+
+        # Oracle S1: 16 authorized add_dirs must not be truncated at 10.
+        dirs = []
+        for i in range(MAX_ADD_DIRS):
+            d = os.path.join(self.td.name, f"d{i}")
+            os.makedirs(d, exist_ok=True)
+            dirs.append(d)
+        with mock.patch.object(im, "load_prefs", return_value={"add_dirs": dirs}), \
+             mock.patch.object(im, "validate_add_dir", side_effect=lambda d: (True, d)):
+            resolved = im.resolve_authorized_add_dirs()
+        self.assertEqual(resolved, dirs)
+        self.assertEqual(len(resolved), 16)
 
     async def test_outbox_s9_external_disk_change_keeps_disk_drops_dirty(self):
         """S9: dirty slot + external disk rewrite -> flush keeps disk, drops slot."""
         import wechatbridge.outbox as ob
         from wechatbridge.result import RunStatus  # noqa: F401
 
+        self.addCleanup(ob._reset_outbox_state_for_tests)
         path = os.path.join(self.td.name, "pending.json")
         external = [{"kind": "text", "text": "external-write"}]
         with open(path, "w", encoding="utf-8") as f:

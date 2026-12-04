@@ -326,6 +326,11 @@ async def _run_llm_with_guard(
 
     Pure local slash commands must not call this helper.
     """
+    # Seam 3: set user_text BEFORE assembling so PromptContext sees the full
+    # value on batch/voice/confirm turns too.
+    rec = _current_record()
+    if rec is not None:
+        rec.user_text = prompt
     # Seam 1: assemble prompt ONCE at the guard entry, before the retry loop.
     # Runs after is_dangerous (gate_and_run / confirm branch), so injected
     # context never participates in the dangerous-command gate.  Zero providers
@@ -409,6 +414,9 @@ async def gate_and_run(
     ``display_prompt`` (optional) is what the user sees in the confirm bubble;
     the stored/executed prompt remains ``prompt`` (execution path unchanged).
     """
+    rec = _current_record()
+    if rec is not None:
+        rec.user_text = prompt
     if is_dangerous(prompt):
         global pending_confirm
         pending_confirm = PendingConfirm(
@@ -416,7 +424,7 @@ async def gate_and_run(
             expire_at=time.time() + config.pending_confirm_ttl,
         )
         shown = display_prompt if display_prompt is not None else prompt
-        await send_to_user(
+        confirm_res = await send_to_user(
             client,
             (
                 format_warn('危险操作确认', f'```\n{shown}\n```\n\n- 回复 **{config.confirm_token}** → 执行\n- 回复其他 → 取消')
@@ -424,6 +432,8 @@ async def gate_and_run(
             context_token=context_token,
             to_user=from_user,
         )
+        if rec is not None:
+            rec.send_ok = send_succeeded(confirm_res)
         logger.warning("[AUDIT] dangerous prompt pending confirmation: user=%s prompt=%.200s", from_user, prompt)
         return None
     return await _run_llm_with_guard(client, from_user, context_token, prompt)
