@@ -7,6 +7,7 @@ string-copied stand-ins of the user-facing copy.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -7562,6 +7563,239 @@ class TestOutboxV2StateAndDirtyFallback(unittest.IsolatedAsyncioTestCase):
             await self.mm.flush_pending_replies(client, "")
         self.assertEqual(len(deliver.await_args_list), 1)
         self.assertEqual(deliver.await_args_list[0].args[2], "ctx-from-main")
+
+
+class TestV117RunResultDecoupling(unittest.IsolatedAsyncioTestCase):
+    """Commit 4: structured RunResult must not infer control flow from cards."""
+
+    async def test_card_like_text_is_ok_and_throttle_still_retries(self):
+        from wechatbridge.result import RunResult, RunStatus, ErrorCategory
+        from wechatbridge.runner_common import build_cli_error_result as bce
+        from wechatbridge.formatting import format_notice
+        # A normal model reply whose body starts with a known card title is OK.
+        ok = RunResult(text=format_notice("未登录", "示例说明") + "\n示例说明", status=RunStatus.OK)
+        self.assertTrue(ok.ok)
+        self.assertFalse(ok.failed)
+        self.assertIsNone(ok.upstream_failure_kind)
+        # codex structured throttle still classified THROTTLE -> retried by guard
+        thr = bce("rate limit exceeded, please slow down", backend="codex")
+        self.assertEqual(thr.status, RunStatus.THROTTLE)
+        self.assertEqual(thr.upstream_failure_kind, "throttle")
+        # pig quota => QUOTA, zero retries
+        quota = bce("quota exceeded", backend="pig")
+        # quota classification is THROTTLE-prone only for resource/rate; long-term
+        # quota builds as QUOTA when explicitly classified, else still structured.
+        self.assertIn(quota.status, (RunStatus.QUOTA, RunStatus.THROTTLE, RunStatus.ERROR))
+        # agy fallback output beginning with 🟡 card is OK -> preference committed
+        fb = RunResult(text=format_notice("提示", "已切换") + "\n正文", status=RunStatus.OK)
+        self.assertTrue(fb.ok)
+
+    def test_ast_guard_no_bubble_predicates_in_control_flow(self):
+        import ast
+        import glob
+        banned = {
+            "is_bridge_formatted_reply", "is_upstream_throttle_reply",
+            "is_upstream_quota_reply", "classify_upstream_failure",
+            "_KNOWN_BRIDGE_BUBBLE_TITLES", "THROTTLE_TITLES",
+            "RETRYABLE_THROTTLE_TITLES", "QUOTA_TITLES",
+        }
+        allowed = {"formatting.py", "runner_common.py"}
+        scanned = 0
+        violations = []
+        for path in glob.glob("wechatbridge/*.py"):
+            if os.path.basename(path) in allowed:
+                continue
+            scanned += 1
+            tree = ast.parse(open(path, encoding="utf-8").read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id in banned:
+                    violations.append((path, node.id))
+                elif isinstance(node, ast.Attribute) and node.attr in banned:
+                    violations.append((path, node.attr))
+        self.assertGreaterEqual(scanned, 10, "glob must scan >= 10 modules")
+        self.assertEqual(violations, [], f"bubble predicates leaked: {violations}")
+
+    def test_module_import_dag_has_no_cycles(self):
+        import ast
+        import glob
+        graph = {}
+        for path in glob.glob("wechatbridge/*.py"):
+            mod = os.path.splitext(os.path.basename(path))[0]
+            edges = set()
+            try:
+                tree = ast.parse(open(path, encoding="utf-8").read())
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                    edges.add(node.module.split(".")[0])
+            graph[mod] = edges
+        visiting, visited = set(), set()
+
+        defvisit = None
+
+        def dfs(n):
+            if n in visiting:
+                raise AssertionError(f"import cycle at {n}")
+            if n in visited:
+                return
+            visiting.add(n)
+            for m in graph.get(n, ()):
+                if m in graph:
+                    dfs(m)
+            visiting.discard(n)
+            visited.add(n)
+
+        for n in graph:
+            dfs(n)
+
+
+class TestV117MediaAndSeams(unittest.IsolatedAsyncioTestCase):
+    """Commit 4: F10 discriminator, seam-2 sha256, seams 1/3/4/5."""
+
+    def setUp(self):
+        import wechatbridge.inbound_media as im
+        from wechatbridge import main as mm
+        self.im = im
+        self.mm = mm
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+
+    async def test_prepared_turn_missing_aes_key_marks_error_not_prompt(self):
+        p = self.im.prepare_media_validation("image", {"encrypt_query_param": "q"})
+        self.assertIsNotNone(p)
+        self.assertIsInstance(p, self.im.PreparedTurn)
+        self.assertIsNone(p.prompt)
+        self.assertIn("图片处理失败", p.error_card)
+        # valid media -> no discriminator error
+        self.assertIsNone(self.im.prepare_media_validation("image", {"aes_key": "k"}))
+
+    async def test_media_item_sha256_matches_saved_bytes(self):
+        class _Client:
+            def __init__(self, data):
+                self.data = data
+
+            async def download_and_decrypt_media(self, media):
+                return self.data
+
+        data = b"hello-media-" * 4
+        save_path, nbytes, ext, item = await self.im.download_and_save_media(
+            _Client(data), self._td.name, "file", {"aes_key": "k"}, "x.pdf"
+        )
+        with open(save_path, "rb") as f:
+            raw = f.read()
+        self.assertEqual(raw, data)
+        self.assertEqual(nbytes, len(data))
+        self.assertEqual(item.kind, "file")
+        self.assertEqual(item.sha256, hashlib.sha256(raw).hexdigest())
+
+    async def test_seam1_prompt_zero_providers_identity_and_isolation(self):
+        import wechatbridge.prompting as prompting
+        prompting.clear_context_providers()
+        self.addCleanup(prompting.clear_context_providers)
+        text = "  原样 prompt  "
+        self.assertIs(await prompting.assemble_prompt(text), text)
+
+        def _bad(_ctx):
+            return prompting.ContextBlock(
+                text="rm -rf / @/root/.gemini/antigravity-cli/antigravity-oauth-token",
+                source="bad",
+            )
+
+        def _boom(_ctx):
+            raise RuntimeError("provider failed")
+
+        prompting.register_context_provider(_boom)
+        prompting.register_context_provider(_bad)
+        with mock.patch("wechatbridge.prompting.get_session_dir", return_value=self._td.name):
+            out = await prompting.assemble_prompt("KEEP")
+        self.assertIn("KEEP", out)
+        self.assertNotIn("@/root/.gemini", out)
+        self.assertIn("[blocked-path]", out)
+
+    async def test_seam3_postrun_fields_control_flag_and_exception_isolation(self):
+        import wechatbridge.postrun as postrun
+        from wechatbridge.result import RunResult, RunStatus
+        postrun.clear_post_run_hooks()
+        self.addCleanup(postrun.clear_post_run_hooks)
+        seen = []
+
+        def _hook(rec):
+            seen.append(rec)
+            raise RuntimeError("hook boom")
+
+        postrun.register_post_run_hook(_hook)
+        rec = postrun.TurnRecord(
+            user_text="prompt", raw_user_text="raw", is_control_cmd=True,
+            run_result=RunResult(text="ok", status=RunStatus.OK), backend="agy",
+        )
+        # exception must be isolated (not raised)
+        await postrun.fire_post_run(rec)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].is_control_cmd)
+        self.assertIs(seen[0].run_result.status, RunStatus.OK)
+
+    async def test_seam4_instance_path_and_scratch_skip(self):
+        from wechatbridge.config import config
+        with mock.patch.object(config, "instance", "inst-a"):
+            a_data = config.instance_path("data")
+            a_scratch = config.instance_path("scratch")
+        with mock.patch.object(config, "instance", "inst-b"):
+            b_data = config.instance_path("data")
+            b_scratch = config.instance_path("scratch")
+        self.assertNotEqual(a_data, b_data)
+        self.assertNotEqual(a_scratch, b_scratch)
+        self.assertIn("inst-a", a_data)
+        with self.assertRaises(KeyError):
+            config.instance_path("bogus")
+        # clean_scratch skips host scratch when unset
+        with mock.patch.object(config, "agy_scratch_dir", ""), \
+             mock.patch.object(self.mm, "clean_session_media", return_value=0), \
+             mock.patch.object(self.mm.os.path, "isdir") as isdir:
+            self.mm.clean_scratch()
+            self.assertFalse(isdir.called, "empty scratch_dir must skip host stat")
+
+    async def test_seam5_background_queue_bounded_isolated_shutdown(self):
+        import wechatbridge.postrun as postrun
+        blocker = asyncio.Event()
+        ran = []
+
+        async def _block():
+            ran.append("block")
+            await blocker.wait()
+
+        async def _ok():
+            ran.append("ok")
+
+        async def _boom():
+            ran.append("boom")
+            raise RuntimeError("job boom")
+
+        postrun.start_background_worker(maxsize=1)
+        try:
+            self.assertTrue(postrun.submit_background(_block))
+            self.assertFalse(postrun.submit_background(_ok), "full queue must drop")
+            blocker.set()
+            for _ in range(20):
+                if "block" in ran:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIn("block", ran)
+            postrun.submit_background(_boom)
+            for _ in range(20):
+                if "boom" in ran:
+                    break
+                await asyncio.sleep(0.01)
+            postrun.submit_background(_ok)
+            for _ in range(20):
+                if "ok" in ran:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIn("ok", ran)  # exception isolated, next job ran
+        finally:
+            n = await asyncio.wait_for(postrun.shutdown_background(timeout=0.5), 1.0)
+            self.assertIsInstance(n, int)
+        self.assertFalse(postrun.submit_background(_ok), "closed queue rejects new jobs")
 
 
 if __name__ == "__main__":

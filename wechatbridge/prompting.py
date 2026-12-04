@@ -134,3 +134,23 @@ async def assemble_prompt(user_text: str, ctx: PromptContext | None = None) -> s
     if not parts:
         return user_text
     return _SEPARATOR.join(parts) + _SEPARATOR + user_text
+
+
+def current_record():
+    """Return the current turn's record (seam 3), if inside process_message."""
+    from .postrun import current_turn  # lazy to avoid import cycle
+    return current_turn.get()
+
+
+def turn_prompt_ctx(from_user: str) -> PromptContext:
+    """Build the seam-1 PromptContext from the current turn's mutable record."""
+    from .postrun import current_turn
+    rec = current_turn.get()
+    if rec is None:
+        return PromptContext(user_text="", from_user=from_user)
+    return PromptContext(
+        user_text=rec.user_text,
+        media_items=tuple(rec.media_items),
+        backend=rec.backend,
+        from_user=from_user,
+    )

@@ -5,6 +5,22 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-04
+
+### Added
+
+- **架构重构（4 原子提交）**：新增结构化 `RunResult` 协议（`result.py`，控制流只读 `RunStatus`/`ErrorCategory`，不再反推渲染文案/emoji），将 3,949 行 `runner_common.py` 按严格无环 DAG 拆为 `workspace`/`proc`/`security`/`prefs`/`cleanup`/`formatting`/`artifacts`/`prompting` 等职责单一模块并保留薄门面；抽出 `outbox.py`（v2 哨兵状态机 + 写盘失败内存兜底）、`inbound_media.py`（单条/批处理统一媒体管线）、`outbound_artifacts.py`、`slash_meta.py`、`message_flow.py`；`main.py` 精简至 1100 行内，单一串行入口与 relogin 排空原位不动。
+- **五个记忆接缝**：(1) prompt 组装管道 `assemble_prompt`（入口在 `_run_llm_with_guard`，零 provider 逐字节恒等、provider 异常隔离、`@path` 清洗）；(2) 统一 `MediaItem` + 落盘一次算 sha256（零二次读盘）；(3) `post-run` 钩子（`process_message` 的 `finally` 单点触发，ContextVar 承载 `TurnRecord`）；(4) `config.instance_path(kind)` + `ensure_instance_dir(kind)` 实例隔离；(5) 有界后台任务池 `start_background_worker`/`submit_background`/`shutdown_background`（不进 `msg_tasks`、不碰 `client`）。
+
+### Fixed
+
+- **卡片头误判限流/失败**：模型正文恰好以 `🔴/🟡 **已知卡片标题**` 开头时不再被 `classify_upstream_failure`/`is_bridge_formatted_reply` 误判为上游限流或失败（五个后端与 guard 统一改用结构化 `RunStatus`）；codex 结构化限流仍重试、pig 长周期配额零重试、agy 回退输出以 `🟡` 卡片头开头仍正常提交偏好。
+
+### Changed
+
+- **`agy_scratch_dir` 默认改为 `""`**：不再指向宿主共享 `~/.gemini/antigravity-cli/scratch`，因此 `clean_scratch` 不再 TTL 清理宿主共享目录（显式 `AGY_SCRATCH_DIR` 行为不变；真实 agy scratch 位于 `<session_dir>/.gemini/antigravity-cli/scratch`，本就按实例隔离）。
+- **codex 空输出不再写 `.initialized.codex`**：与 agy/grok/dsh/pig 的 EMPTY 语义统一，零退出但无可见正文时不再标记首条已初始化。
+
 ## [1.16.0] - 2026-12-04
 
 ### Added

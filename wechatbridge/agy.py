@@ -420,7 +420,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
         # A: Extract artifacts from raw stdout (before clean_output!).
         # Allowed roots: per-user session_dir + shared agy scratch +
         # validated --add-dir roots. Never scan the shared scratch dir.
-        _art_roots = [config.agy_scratch_dir] + valid_add_dirs
+        _art_roots = ([config.agy_scratch_dir] if config.agy_scratch_dir else []) + valid_add_dirs
         def _extract_and_filter(text):
             return [
                 (n, p)
