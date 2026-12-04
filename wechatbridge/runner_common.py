@@ -3576,11 +3576,42 @@ def clean_session_media(retention_days: int | None = None) -> int:
     return clean_session_data(retention_days=retention_days)
 
 
-def split_message_chunks(text: str, limit: int | None = None) -> list[str]:
-    """Split a long reply into chunks under limit characters (prefer newlines).
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,})([^`]*)$")
+_FENCE_MAX_TAG = 48
 
-    Cuts by position only — no rstrip/lstrip at boundaries — so
-    ''.join(chunks) always equals the original text.
+
+def _is_fence_line(line: str) -> bool:
+    stripped = line.lstrip()
+    return (
+        len(stripped) <= _FENCE_MAX_TAG + 3
+        and bool(_FENCE_LINE_RE.match(stripped))
+        and stripped.startswith("```")
+    )
+
+
+def _logical_fence_lines(text: str) -> list[int]:
+    """Character offsets where a fence delimiter line starts in *text*."""
+    offsets: list[int] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        nl = text.find("\n", i)
+        if nl < 0:
+            nl = n
+        line = text[i:nl]
+        if _is_fence_line(line):
+            offsets.append(i)
+        i = nl + 1
+    return offsets
+
+
+def split_message_chunks(text: str, limit: int | None = None) -> list[str]:
+    """Split a long reply into chunks under *limit* characters (prefer newlines).
+
+    When a cut lands inside a Markdown fenced code block, the chunk is closed
+    with ``\n``` `` and the next chunk reopens the fence with `` ```<lang>\n ``
+    so every piece renders independently in WeChat. All chunks stay <= limit.
+    Non-code text keeps the baseline cut-at-newline/space behaviour exactly.
     """
     if limit is None:
         limit = config.message_chunk_chars
@@ -3590,24 +3621,98 @@ def split_message_chunks(text: str, limit: int | None = None) -> list[str]:
     if len(text) <= limit:
         return [text]
 
+    n = len(text)
+    fence_lines = _logical_fence_lines(text)
+    # Source fence state at each delimiter line index.
+    fence_lang: dict[int, str] = {}
+    in_src = False
+    for off in fence_lines:
+        line = text[off:text.find("\n", off) if text.find("\n", off) >= 0 else n]
+        if not in_src:
+            in_src = True
+            fence_lang[off] = line.lstrip()[3:].strip()
+        else:
+            in_src = False
+
+    CLOSE = "\n``` "
+    CLOSE_LEN = len(CLOSE)
     chunks: list[str] = []
     pos = 0
-    n = len(text)
+    # Logical fence state after repairs: whether the rendered stream is inside
+    # a code block at the current source position, and its language tag.
+    logical_open = False
+    logical_lang = ""
+    # Index into fence_lines already consumed.
+    fi = 0
+    while fi < len(fence_lines) and fence_lines[fi] < pos:
+        fi += 1
+
     while pos < n:
+        prefix = ""
+        if logical_open:
+            cand = "```" + logical_lang + "\n"
+            if len(cand) + CLOSE_LEN < limit:
+                prefix = cand
+        budget = limit - len(prefix)
+        # Reserve close room when already inside a fence or when a fence line
+        # falls inside the upcoming window (it may open a block in this chunk).
+        probe_end = min(n, pos + max(1, budget))
+        fence_soon = any(fence_lines[k] < probe_end for k in range(fi, len(fence_lines)) if fence_lines[k] < probe_end)
+        reserve_close = logical_open or fence_soon
+        cut_budget = budget - (CLOSE_LEN if reserve_close else 0)
+        if cut_budget < 1:
+            cut_budget = 1
+
         remaining = n - pos
-        if remaining <= limit:
-            chunks.append(text[pos:])
+        if remaining <= cut_budget:
+            piece = text[pos:]
+            if prefix and piece.startswith("\n"):
+                piece = piece[1:]
+            chunk = prefix + piece
+            # Consume any source fence lines inside the final piece.
+            while fi < len(fence_lines) and fence_lines[fi] < n:
+                if not logical_open:
+                    logical_open = True
+                    logical_lang = fence_lang[fence_lines[fi]]
+                else:
+                    logical_open = False
+                    logical_lang = ""
+                fi += 1
+            if logical_open and len(chunk) + CLOSE_LEN <= limit:
+                chunk += CLOSE
+            chunks.append(chunk)
             break
-        # window = text[pos:pos+limit]; find cut relative to window via
-        # rfind with absolute bounds -> no O(L) rest-slicing each iteration.
-        window_end = pos + limit
+
+        window_end = pos + cut_budget
         cut_rel = text.rfind("\n", pos, window_end) - pos
-        if cut_rel <= 0 or cut_rel < limit // 3:
+        if cut_rel <= 0 or cut_rel < cut_budget // 3:
             cut_rel = text.rfind(" ", pos, window_end) - pos
-        if cut_rel <= 0 or cut_rel < limit // 3:
-            cut_rel = limit
-        chunks.append(text[pos:pos + cut_rel])
-        pos += cut_rel
+        if cut_rel <= 0 or cut_rel < cut_budget // 3:
+            cut_rel = cut_budget
+        piece = text[pos:pos + cut_rel]
+        if prefix and piece.startswith("\n"):
+            piece = piece[1:]
+        chunk = prefix + piece
+
+        # Consume every source fence line whose offset falls in [pos, cut_end)
+        # to update the logical open state.
+        cut_end = pos + cut_rel
+        while fi < len(fence_lines) and fence_lines[fi] < cut_end:
+            off = fence_lines[fi]
+            if not logical_open:
+                logical_open = True
+                logical_lang = fence_lang[off]
+            else:
+                logical_open = False
+                logical_lang = ""
+            fi += 1
+
+        if logical_open and len(chunk) + CLOSE_LEN <= limit:
+            chunks.append(chunk + CLOSE)
+        else:
+            chunks.append(chunk)
+        pos = cut_end
+
     return [c for c in chunks if c != ""] or [""]
 
 

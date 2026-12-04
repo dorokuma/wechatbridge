@@ -13,6 +13,7 @@ import httpx
 
 from . import __version__
 from .config import config
+from .ilink import send_succeeded
 from .runner_common import format_info, format_notice
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,9 @@ def is_newer(latest: str, current: str = __version__) -> bool:
 # ---------------------------------------------------------------------------
 
 latest_version: str | None = None
-_notified_admins: set = set()
+# Single-user private BOT: at most one update notice per process lifetime,
+# regardless of which wxid is currently sending (there is only one owner).
+_notified_update: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -137,28 +140,28 @@ def format_update_hint() -> str:
 # Admin notification
 # ---------------------------------------------------------------------------
 
-async def maybe_notify_admin(send, from_user: str) -> None:
-    """If an update is available and ``from_user`` is an admin, notify them.
+async def maybe_notify_admin(send, from_user: str = "") -> None:
+    """If an update is available, notify the (single) owner once per process.
 
     ``send`` is the caller's text-send coroutine (``main.send_to_user`` in
     production): update_check stays free of iLink addressing so every user-facing
     send goes through the single reply helper (latest context_token + outbox).
 
-    Each admin is only notified once per process lifetime (tracked in
-    ``_notified_admins``). On send failure, the admin is removed from the set
-    so the next message from them will retry.
+    ``from_user`` is kept for call-site / audit compatibility only — the BOT is
+    absolutely single-user, so the sole sender is the owner and no whitelist /
+    admin check applies. ``_notified_update`` gates one notice per process.
+    On send failure it is reset so the next message retries.
 
     All network/send exceptions are caught and logged.
     """
+    global _notified_update
     if not update_available():
         return
-    if from_user not in config.admin_users:
-        return
-    if from_user in _notified_admins:
+    if _notified_update:
         return
 
     # Mark as notified immediately to prevent concurrent duplicates
-    _notified_admins.add(from_user)
+    _notified_update = True
 
     text = format_info(
         "wechatbridge 有新版本",
@@ -171,10 +174,10 @@ async def maybe_notify_admin(send, from_user: str) -> None:
     try:
         result = await send(text)
         if send_succeeded(result):
-            logger.info("已向管理员 %s 发送版本更新通知", from_user)
+            logger.info("已向主人发送版本更新通知")
         else:
-            logger.warning("向管理员 %s 发送版本更新通知失败", from_user)
-            _notified_admins.discard(from_user)
+            logger.warning("向主人发送版本更新通知失败")
+            _notified_update = False
     except Exception as e:
-        logger.warning("向管理员 %s 发送版本更新通知异常: %s", from_user, e)
-        _notified_admins.discard(from_user)
+        logger.warning("向主人发送版本更新通知异常: %s", e)
+        _notified_update = False

@@ -64,7 +64,7 @@ echo 'WECHATBRIDGE_BACKEND=grok' >> ~/.config/wechatbridge/.env   # 或 codex / 
 ```
 
 > [!TIP]
-> 白名单默认是开着的：`WECHATBRIDGE_ALLOWED_SENDERS` 和 `WECHATBRIDGE_ADMINS` 都为空时会拒绝所有人。第一次跑先设 `WECHATBRIDGE_ALLOWED_SENDERS=*`，给 bot 发条消息，从日志里找到自己的发送者 ID（`from=<id>`），再把 `*` 换成你的 wxid 并重启。
+> 这是私用的单用户 BOT：任何入站微信消息都会被处理，只给你信任的人用。
 
 **3. 启动扫码** —— 二维码直接打在终端里，微信扫完就能聊。码过期了桥会自动拿新的继续等，不用重启：
 
@@ -149,7 +149,6 @@ wechatbridge
 | `WECHATBRIDGE_DSH_STATE_DIR` | _派生_ | 桥私有 dsh 状态目录（记忆 JSONL 与持久会话 ID；默认 `~/.local/share/wechatbridge/<实例名>/dsh_state`） |
 | `WECHATBRIDGE_BACKEND` | `agy` | 全局默认后端（`agy` / `grok` / `codex` / `dsh` / `pig`，可被 `/backend` 按用户覆盖） |
 | `WECHATBRIDGE_INSTANCE` | `default` | 实例名；state / 会话 / 二维码路径由它派生 |
-| `WECHATBRIDGE_ALLOWED_SENDERS` | _空_ | 允许使用的微信 ID，逗号分隔；`*` = 全开；空 = 仅 `WECHATBRIDGE_ADMINS` 成员（管理员也为空则拒绝所有人） |
 | `AGY_TIMEOUT` | `600` | CLI 执行超时秒数（agy / grok / codex） |
 | `WECHATBRIDGE_MAX_OUTBOUND_BYTES` | `104857600` | 回传微信文件大小上限（100 MB） |
 | `WECHATBRIDGE_MAX_INBOUND_BYTES` | `20971520` | 入站图片/文件下载后上限（20 MB） |
@@ -158,7 +157,6 @@ wechatbridge
 | `WECHATBRIDGE_CONFIRM_TOKEN` | `y` | 危险闸门确认口令 |
 | `WECHATBRIDGE_ENABLE_MCP` | `true` | 是否启用 `/mcp` 说明指令 |
 | `WECHATBRIDGE_ENABLE_SUBAGENT` | `true` | 是否启用 `/agent` 提示改写指令 |
-| `WECHATBRIDGE_ADMINS` | _空_ | 逗号分隔的 wxid 列表；检测到新版本时管理员收到微信通知 |
 | `WECHATBRIDGE_UPDATE_CHECK` | `true` | 启动时及每 24h 检查 PyPI 新版本；失败静默不影响运行 |
 | `WECHATBRIDGE_UPDATE_CHECK_INTERVAL` | `86400` | 版本检查间隔（秒） |
 
@@ -256,13 +254,12 @@ launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist
 
 桥实际管到什么——开放给别人用之前先读这段：
 
-- **白名单优先。** `WECHATBRIDGE_ALLOWED_SENDERS` 和 `WECHATBRIDGE_ADMINS` 都空 = 拒绝所有人。`*` 只用于首次调试。
 - **CLI 自动批准。** agy 带 `--dangerously-skip-permissions`，grok 带 `--always-approve`（planning 模式除外），dsh 的工具无宿主路径约束。只给你信任的人用，这不是多租户沙箱。
 - **危险闸门是关键词匹配**，不识别意图。默认盯 `rm -rf /`、管道进 shell、`mkfs`、`format c:` 和少量重型中文句式——一个单独的「删除」*不会*拦。列表用 `WECHATBRIDGE_CONFIRM_KEYWORDS` 自定义；确认口令 `WECHATBRIDGE_CONFIRM_TOKEN`（默认 `y`），时限 `WECHATBRIDGE_PENDING_TTL`。
 - **入站媒体：** 大小上限（默认 20 MB）、流式下载、CDN 域名白名单、AES-128-ECB 解密；缺 `aes_key` 会明确报错。
 - **出站产物：** 只从用户允许目录发出，经 `realpath` 校验，不超过 `WECHATBRIDGE_MAX_OUTBOUND_BYTES`。凭据扫描还会拦下含宿主 OAuth token 或 `MAGPIE_API_KEY` 内容的文件。
 - **并发：** 严格串行——桥只服务一个用户，消息一条条处理（排队的消息等上一条跑完，不再回「忙」）。
-- **隔离：** 每个用户的子进程 `HOME`（Windows 另设 `USERPROFILE`）指到其会话目录；常见密钥类环境变量在拉起子进程前剥掉。
+- **隔离：** 子进程 `HOME`（Windows 另设 `USERPROFILE`）指到会话目录；常见密钥类环境变量在拉起子进程前剥掉。
 - **清理：** 会话临时文件与对话历史用不同 TTL（`WECHATBRIDGE_SESSION_RETENTION_DAYS`、`WECHATBRIDGE_HISTORY_RETENTION_DAYS`）；偏好和登录态不按此删。运行目录倾向 `0700`，token/二维码倾向 `0600`（Unix；Windows 依赖 NTFS ACL）。
 - **长回复**按字数切块（`WECHATBRIDGE_MESSAGE_CHUNK`，默认 2000 字符）。
 - **dsh 特有：** 私有状态（`dsh_memory.jsonl`、会话 ID）放在子进程会话目录树之外，一级 `../` 摸不到——但两级穿越仍然可达，这是有意接受的。同一信任模型：只给可信用户用。
