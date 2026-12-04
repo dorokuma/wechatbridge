@@ -84,7 +84,7 @@ wechatbridge
 | `/backend agy\|codex\|grok\|dsh\|pig` | 切换引擎（不带参数查看当前）；真切换会起新会话 |
 | `/model <名称>` | 换模型——对照 CLI 实时列表校验（`/models` 看可用项）；pig 固定 `gemini-web/gemini-4-neon`，可加 `:low/:medium/:high` 调思考强度 |
 | `/new` 或 `/clear` | 开新对话 |
-| `/fast`、`/planning` | 低推理开销 / 只读规划模式开关（可带 `on`/`off`，无参再按一次关闭） |
+| `/planning` | 只读规划模式开关（可带 `on`/`off`，无参再按一次关闭） |
 | `/persona <内容>` | 设助手人格（`show` / `clear` / `reset`） |
 | `/add-dir <路径>` | 给 Agent 追加可用目录（agy/codex/pig） |
 | `/agents` | 列出可用助手——agy/grok 调起 CLI 查询；codex/pig 返回说明；dsh 不支持 |
@@ -267,7 +267,7 @@ launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist
 - **长回复**按字数切块（`WECHATBRIDGE_MESSAGE_CHUNK`，默认 2000 字符）。
 - **dsh 特有：** 私有状态（`dsh_memory.jsonl`、会话 ID）放在子进程会话目录树之外，一级 `../` 摸不到——但两级穿越仍然可达，这是有意接受的。同一信任模型：只给可信用户用。
 
-**已知限制：** 不是独立 agent（至少需要一个后端 CLI）；语音只靠微信转写，没有本地 ASR；不收发视频、不回原生语音气泡；一个进程绑一个微信号（多号 = 多实例）；产物回传是允许路径内的尽力而为；`/mcp`/`/agent` 是引导不是桥内 MCP 宿主；dsh 的 `/model`/`/fast`/`/planning`/`/persona`/`/add-dir` 暂未接通。
+**已知限制：** 不是独立 agent（至少需要一个后端 CLI）；语音只靠微信转写，没有本地 ASR；不收发视频、不回原生语音气泡；一个进程绑一个微信号（多号 = 多实例）；产物回传是允许路径内的尽力而为；`/mcp`/`/agent` 是引导不是桥内 MCP 宿主；dsh 的 `/model`/`/planning`/`/persona`/`/add-dir` 暂未接通。
 
 </details>
 

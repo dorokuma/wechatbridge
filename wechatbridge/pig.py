@@ -1400,7 +1400,6 @@ def _cmd_pig_help() -> str:
         "",
         "**对话控制**",
         "- `/clear` 或 `/new` — 重置对话（开始新会话）",
-        "- `/fast` — 开启/关闭**快速模式**（`low` vs `high` 思考档位）",
         "- `/planning` — 开启/关闭**规划模式**（工具集硬切为 read,grep,find,ls）",
         "",
         "**工具**",
@@ -1445,7 +1444,7 @@ async def handle_pig_slash_command(text: str) -> str | None:
     })
     if cmd in C_CMDS:
         return (
-            format_warn('微信端不支持', f'`{cmd}` 需要交互式终端，可用 `/new`、`/fast`、`/model` 替代。')
+            format_warn('微信端不支持', f'`{cmd}` 需要交互式终端，可用 `/new`、`/model` 替代。')
         )
 
     # --- A class: implemented commands ---
@@ -1460,15 +1459,6 @@ async def handle_pig_slash_command(text: str) -> str | None:
         if prefs.get("mode") == "plan":
             update_active_prefs(mode="")
         return format_ok('对话已重置')
-
-    if cmd == "/fast":
-        arg = args.strip().lower()
-        prefs = load_prefs()
-        if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear") or (not arg and prefs.get("effort") == "low"):
-            update_active_prefs(effort="")
-            return format_switch_ok('已关闭快速模式', 'pig', PIG_MODEL_ID)
-        update_active_prefs(effort="low")
-        return format_switch_ok('已开启快速模式', 'pig', PIG_MODEL_ID)
 
     if cmd == "/planning":
         arg = args.strip().lower()

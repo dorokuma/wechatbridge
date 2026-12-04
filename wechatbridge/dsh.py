@@ -1068,7 +1068,6 @@ def _cmd_help() -> str:
         "",
         "**对话控制**",
         "- `/clear` 或 `/new` — **重置对话**（清空记忆并开始全新会话）",
-        "- `/fast` — 开启/关闭**快速模式**（当前 dsh 引擎暂不支持，可带 on/off）",
         "- `/planning` — 开启/关闭**规划模式**（当前 dsh 引擎暂不支持，可带 on/off）",
         "",
         "**其他**",
@@ -1130,7 +1129,7 @@ async def handle_dsh_slash_command(text: str) -> str | None:
     # v1: model / effort / mode / persona are not wired to dsh yet.
     # /agent and /backend are meta-commands handled in main.py.
     if cmd in (
-        "/model", "/models", "/fast", "/planning",
+        "/model", "/models", "/planning",
         "/add-dir", "/agents", "/persona", "/mcp",
     ):
         return format_info('该指令当前不支持 dsh 引擎', '请用 `/backend` 切换到 agy / grok / codex。')

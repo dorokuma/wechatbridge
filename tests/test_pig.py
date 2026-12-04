@@ -630,9 +630,11 @@ class TestSlashCommands(_PigTestBase):
         from wechatbridge.runner_common import load_prefs
 
         uid = _uid("slash")
-        asyncio.run(pigmod.handle_pig_slash_command("/fast"))
-        self.assertEqual(load_prefs().get("effort"), "low")
-        asyncio.run(pigmod.handle_pig_slash_command("/fast off"))
+        # /fast is no longer a bridge-internal switch: it passes through (None)
+        # and must not mutate the preserved effort field.
+        self.assertIsNone(asyncio.run(pigmod.handle_pig_slash_command("/fast")))
+        self.assertEqual(load_prefs().get("effort"), "")
+        self.assertIsNone(asyncio.run(pigmod.handle_pig_slash_command("/fast off")))
         self.assertEqual(load_prefs().get("effort"), "")
 
         asyncio.run(pigmod.handle_pig_slash_command("/planning"))

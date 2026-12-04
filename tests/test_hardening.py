@@ -3319,7 +3319,7 @@ class TestCanonicalAgyModel(unittest.TestCase):
 
 class TestAgyModelFlag(unittest.IsolatedAsyncioTestCase):
     """run_agy argv contract: --model never carries a fabricated id; --effort
-    is only emitted bare (no --model) for the effort-only (/fast) path."""
+    is only emitted bare (no --model) for the effort-only path."""
 
     def setUp(self):
         from wechatbridge.config import config
@@ -3393,7 +3393,7 @@ class TestAgyModelFlag(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(argv[argv.index("--model") + 1], expected_model)
 
     async def test_effort_only_passes_effort_flag(self):
-        """/fast without a model must still reach agy as bare --effort."""
+        """A stored effort without a model must still reach agy as bare --effort."""
         argv = await self._argv_for(
             {"backend": "agy", "model": "", "effort": "low", "mode": ""},
             "u-agy-effortonly",
@@ -3535,11 +3535,10 @@ class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
         await agy_mod.handle_slash_command("/clear")
         self.assertEqual(load_prefs().get("mode"), "")
 
-        # /fast off
-        await agy_mod.handle_slash_command("/fast")
-        self.assertEqual(load_prefs().get("effort"), "low")
-        r_fast_off = await agy_mod.handle_slash_command("/fast off")
-        self.assertIn("已关闭快速模式", r_fast_off)
+        # /fast is no longer a bridge-internal switch; it passes through as
+        # ordinary text (None) and must not mutate the preserved effort field.
+        self.assertIsNone(await agy_mod.handle_slash_command("/fast"))
+        self.assertIsNone(await agy_mod.handle_slash_command("/fast off"))
         self.assertEqual(load_prefs().get("effort"), "")
 
     def test_sanitize_prompt_at_paths_allows_session_and_add_dirs_blocks_external(self):
@@ -3989,7 +3988,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(out.startswith("🔴"), msg=be)
             self.assertIn("处理超时", out)
             self.assertIn("超过 90 秒", out)
-            self.assertIn("/fast", out)
+            self.assertNotIn("/fast", out)
             self.assertIn("/new", out)
         dsh_out = format_timeout_error(90, backend="dsh")
         self.assertIn("处理超时", dsh_out)
@@ -6801,8 +6800,8 @@ class TestStyleBCardsAndQuotaFix(unittest.TestCase):
         i = format_info("面板", "- item\n```\ncode\n```")
         self.assertTrue(i.startswith("⚪ **面板**\n- item"))
         self.assertIn("```", i)  # info keeps code fence unquoted
-        inline = format_ok("已开启快速模式", "当前 `agy` / `gemini-4-neon-low`", inline=True)
-        self.assertEqual(inline, "🟢 **已开启快速模式** · 当前 `agy` / `gemini-4-neon-low`")
+        inline = format_ok("已开启规划模式", "当前 `agy` / `gemini-4-neon-low`", inline=True)
+        self.assertEqual(inline, "🟢 **已开启规划模式** · 当前 `agy` / `gemini-4-neon-low`")
         for card in (e, n, w):
             self.assertTrue(is_bridge_formatted_reply(card), repr(card))
         # inline 🟢 success and ⚪ info panels are outside the LLM-reply protocol
@@ -6934,9 +6933,10 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
         from wechatbridge import main as mm
         out = mm._cmd_status()
         self.assertTrue(out.startswith("⚪ **当前状态**"))
-        for field in ("引擎", "模型", "快速模式", "规划模式", "额外目录",
+        for field in ("引擎", "模型", "规划模式", "额外目录",
                       "工作区", "待发队列", "防抖", "打断窗口", "版本"):
             self.assertIn(field, out, field)
+        self.assertNotIn("快速模式", out)
         # never leak a server absolute path
         self.assertNotIn("/root/", out)
         self.assertNotIn("/tmp/", out)

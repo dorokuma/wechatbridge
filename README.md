@@ -84,7 +84,7 @@ Send these in WeChat; most are answered by the bridge itself — `/model`, `/mod
 | `/backend agy\|codex\|grok\|dsh\|pig` | Switch agent (no arg = show current); a real switch starts a fresh session |
 | `/model <name>` | Change model — validated against the CLI's live list (`/models` to browse); pig: `gemini-web/gemini-4-neon` + `:low/:medium/:high` |
 | `/new` or `/clear` | Start a fresh conversation |
-| `/fast`, `/planning` | Toggle low-effort / planning mode (`on`/`off`, bare repeats flip it) |
+| `/planning` | Toggle planning mode (`on`/`off`, bare repeats flip it) |
 | `/persona <text>` | Set your agent persona (`show` / `clear` / `reset`) |
 | `/add-dir <path>` | Grant the agent extra working directories (agy/codex/pig) |
 | `/agents` | List available agents — agy/grok query the CLI; codex/pig return a note; not supported on dsh |
@@ -267,7 +267,7 @@ What the bridge actually enforces — read this before exposing it to anyone:
 - **Long replies** are chunked (`WECHATBRIDGE_MESSAGE_CHUNK`, default 2000 chars).
 - **dsh-specific:** private state (`dsh_memory.jsonl`, session IDs) lives outside the child session tree so one-level `../` can't reach it — but two-level traversal still can, and that is accepted on purpose. Same trust model: trusted users only.
 
-**Known limitations:** not a standalone agent (you need at least one backend CLI); voice is WeChat-side transcription only; no video, no native voice-bubble replies; one WeChat binding per process (multi-account = multi-instance); artifact send-back is best-effort within allowed paths; `/mcp`/`/agent` are guidance, not an in-bridge MCP host; dsh's `/model`/`/fast`/`/planning`/`/persona`/`/add-dir` are not wired yet.
+**Known limitations:** not a standalone agent (you need at least one backend CLI); voice is WeChat-side transcription only; no video, no native voice-bubble replies; one WeChat binding per process (multi-account = multi-instance); artifact send-back is best-effort within allowed paths; `/mcp`/`/agent` are guidance, not an in-bridge MCP host; dsh's `/model`/`/planning`/`/persona`/`/add-dir` are not wired yet.
 
 </details>
 

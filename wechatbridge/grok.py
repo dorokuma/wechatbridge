@@ -1158,7 +1158,6 @@ def _cmd_help() -> str:
         "",
         "**对话控制**",
         "- `/clear` 或 `/new` — 重置对话（开始新会话）",
-        "- `/fast` — 开启/关闭**快速模式**（回答更快，思考更少，可带 on/off）",
         "- `/planning` — 开启/关闭**规划模式**（先想清楚再动手，可带 on/off）",
         "",
         "**工具**",
@@ -1216,15 +1215,6 @@ async def handle_grok_slash_command(text: str) -> str | None:
         if prefs.get("mode"):
             update_active_prefs(mode="")
         return format_ok('对话已重置')
-
-    if cmd == "/fast":
-        arg = args.strip().lower()
-        prefs = load_prefs()
-        if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear") or (not arg and prefs.get("effort") == "low"):
-            update_active_prefs(effort="")
-            return format_switch_ok('已关闭快速模式', 'grok', format_model_label(prefs.get('model', '')))
-        update_active_prefs(effort="low")
-        return format_switch_ok('已开启快速模式', 'grok', format_model_label(prefs.get('model', '')))
 
     if cmd == "/planning":
         arg = args.strip().lower()
