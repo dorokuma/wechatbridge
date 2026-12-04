@@ -8508,5 +8508,192 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         c.close()
 
 
+class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
+    """v1.18.0 Commit 2: recall provider + async post-run ingest."""
+
+    def setUp(self):
+        from wechatbridge import memory as mm, memory_recall as rec, memory_store as ms
+        from wechatbridge import config as cfg_mod, postrun
+        self.mm, self.rec, self.ms = mm, rec, ms
+        self.cfg = cfg_mod
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        self.addCleanup(postrun.clear_post_run_hooks)
+        self.addCleanup(lambda: setattr(mm, "_hooks_registered", False))
+        self.db = os.path.join(self.td.name, "memory.db")
+        ms.init_db(self.db)
+        ms.get_connection(self.db)
+        # Patch the module-level helpers the recall/ingest code uses, so they
+        # point at this test's isolated db + memory dir.
+        self.patchers = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: self.td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: self.db),
+            mock.patch.object(rec.config, "memory_enabled", True),
+            mock.patch.object(mm.config, "memory_enabled", True),
+        ]
+        for p in self.patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _insert_turn(self, user_text, reply_text="", epoch=1, ts=None):
+        conn = self.ms.get_connection()
+        cur = conn.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (ts or time.time(), epoch, user_text, reply_text),
+        )
+        return cur.lastrowid
+
+    def test_off_state_no_hooks_no_dir_identity(self):
+        from wechatbridge.prompting import (
+            clear_context_providers, _providers, assemble_prompt,
+        )
+        from wechatbridge import postrun
+        clear_context_providers()
+        postrun.clear_post_run_hooks()
+        memdir = os.path.join(self.td.name, "should-not-exist-memory")
+        with mock.patch.object(self.mm.config, "memory_enabled", False), \
+             mock.patch.object(self.ms, "memory_dir", lambda instance=None: memdir):
+            self.mm._hooks_registered = False
+            self.mm.setup_memory()
+            self.assertFalse(os.path.exists(memdir))
+            self.assertEqual(len(_providers), 0)
+            self.assertEqual(len(postrun._post_run_hooks), 0)
+            prompt = "  原始 prompt  "
+            out = asyncio.run(assemble_prompt(prompt))
+            self.assertIs(out, prompt)  # byte-for-byte identity
+
+    def test_setup_registers_provider_and_hook(self):
+        from wechatbridge.prompting import _providers, clear_context_providers
+        from wechatbridge import postrun
+        clear_context_providers()
+        postrun.clear_post_run_hooks()
+        self.mm._hooks_registered = False
+        self.mm.setup_memory()
+        self.assertEqual(len(_providers), 1)
+        self.assertEqual(len(postrun._post_run_hooks), 1)
+        # Idempotent
+        self.mm.setup_memory()
+        self.assertEqual(len(_providers), 1)
+        self.mm.teardown_memory()
+        self.assertEqual(len(_providers), 0)
+        self.assertEqual(len(postrun._post_run_hooks), 0)
+
+    async def test_ingest_idempotent_and_failed_turn_only_user_text(self):
+        from wechatbridge.result import RunResult, RunStatus
+        from wechatbridge.postrun import TurnRecord, start_background_worker, shutdown_background
+        start_background_worker(maxsize=8)
+        self.mm.setup_memory()
+        rec = TurnRecord(
+            pre_assembly_user_text="上次那个问题",
+            source_msg_ids=["message_id:m1"],
+            backend="agy",
+            run_result=RunResult(text="错误气泡", status=RunStatus.ERROR),
+        )
+        self.mm._post_run_hook(rec)
+        self.mm._post_run_hook(rec)  # double delivery -> must be idempotent
+        for _ in range(50):
+            if self.ms.get_connection().execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        await shutdown_background(timeout=0.5)
+        conn = self.ms.get_connection()
+        rows = conn.execute("SELECT user_text, reply_text FROM turns").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "上次那个问题")
+        self.assertEqual(rows[0][1], "")  # failed -> no reply stored
+
+    def test_control_cmd_epoch_boundary_advances(self):
+        from wechatbridge.postrun import TurnRecord
+        self.ms.reset_epoch_floor()
+        before = self.ms.current_epoch()
+        rec = TurnRecord(raw_user_text="/new", is_control_cmd=True)
+        self.mm._post_run_hook(rec)
+        self.assertEqual(self.ms.current_epoch(), before + 1)
+        # Other control commands do not advance the epoch.
+        rec2 = TurnRecord(raw_user_text="/help", is_control_cmd=True)
+        self.mm._post_run_hook(rec2)
+        self.assertEqual(self.ms.current_epoch(), before + 1)
+
+    def test_recall_trigram_threshold_and_epoch_exclusion(self):
+        from wechatbridge.prompting import PromptContext
+        # Prior-epoch turn with a 6-char Chinese phrase -> 2 non-overlap trigrams.
+        self._insert_turn("上海天气怎么样今天", "回复说上海天气不错", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        # Query shares both trigrams -> admitted.
+        ctx = PromptContext(user_text="上海天气怎么样", backend="agy")
+        blk = self.rec.memory_context_provider(ctx)
+        self.assertIsNotNone(blk)
+        self.assertIn("上海天气", blk.text)
+        self.assertNotIn("@", blk.text.split("你：")[0])
+        # Single 3-char trigram must NOT inject (S2 hard gate).
+        ctx2 = PromptContext(user_text="上海天", backend="agy")
+        self.assertIsNone(self.rec.memory_context_provider(ctx2))
+        # Current-epoch turn alone must not be recalled.
+        conn = self.ms.get_connection()
+        conn.execute("DELETE FROM turns")
+        self._insert_turn("北京烤鸭很好吃呀", "回复", epoch=self.ms.current_epoch())
+        self.assertIsNone(self.rec.memory_context_provider(PromptContext(user_text="北京烤鸭很好吃")))
+
+    def test_recall_budget_utf8_safe_and_last_snapshot(self):
+        from wechatbridge.prompting import PromptContext
+        self._insert_turn("预算测试关键词短语匹配内容", "回复" * 100, epoch=1)
+        self.ms.set_meta("epoch", "2")
+        with mock.patch.object(self.rec.config, "recall_budget_bytes", 120):
+            blk = self.rec.memory_context_provider(PromptContext(user_text="预算测试关键词"))
+        self.assertIsNotNone(blk)
+        self.assertLessEqual(len(blk.text.encode("utf-8")), 120 + 4)
+        snap = self.rec.get_last_recall()
+        self.assertTrue(snap["injected"])
+        self.assertIn("candidates", snap)
+
+    def test_recall_deadline_and_provider_exception_isolated(self):
+        from wechatbridge.prompting import PromptContext
+        # Ensure the no-history short-circuit does not mask the exception.
+        self._insert_turn("北京天气真不错呀", "回复", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        with mock.patch.object(self.rec, "_build_segments", side_effect=RuntimeError("boom")):
+            self.assertIsNone(self.rec.memory_context_provider(PromptContext(user_text="上海天气怎么样")))
+        snap = self.rec.get_last_recall()
+        self.assertFalse(snap["injected"])
+        self.assertIn("error", snap["reason"])
+
+    def test_recall_hard_deadline_zero_injection(self):
+        from wechatbridge.prompting import PromptContext
+        self._insert_turn("上海天气怎么样今天", "回复", epoch=1)
+        self.ms.set_meta("epoch", "2")
+        # A zero-second deadline is already expired at entry -> zero injection.
+        with mock.patch.object(self.rec, "_DEADLINE_S", 0):
+            blk = self.rec.memory_context_provider(
+                PromptContext(user_text="上海天气怎么样")
+            )
+        self.assertIsNone(blk)
+        self.assertFalse(self.rec.get_last_recall()["injected"])
+
+    async def test_background_queue_full_does_not_block(self):
+        from wechatbridge import postrun as pr
+        from wechatbridge.postrun import TurnRecord
+        pr.start_background_worker(maxsize=1)
+        async def _block():
+            await asyncio.sleep(10)
+        # Fill the single slot.
+        pr.submit_background(_block)
+        self.mm.setup_memory()
+        rec = TurnRecord(pre_assembly_user_text="用户问题", source_msg_ids=["message_id:q1"])
+        t0 = time.monotonic()
+        self.mm._post_run_hook(rec)  # queue full -> WARNING, never blocks
+        self.assertLess(time.monotonic() - t0, 0.5)
+        await pr.shutdown_background(timeout=0.2)
+
+    def test_wipe_keeps_epoch_monotonic(self):
+        self._insert_turn("历史内容", "回复", epoch=1)
+        before = self.ms.get_epoch()
+        self.ms.wipe_memory()
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(), before)  # epoch never rolls back
+
+
 if __name__ == "__main__":
     unittest.main()

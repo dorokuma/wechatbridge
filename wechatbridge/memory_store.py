@@ -50,6 +50,13 @@ _registry: dict[int, sqlite3.Connection] = {}
 _migration_locks: dict[str, threading.Lock] = {}
 _migration_locks_guard = threading.Lock()
 
+# Process-wide monotonic epoch floor, keyed by instance. Set synchronously by
+# the serial worker on /new|/clear so the very next message (recall + ingest in
+# other threads) already sees the new epoch even if the async db write lagged
+# or was dropped. NEVER persisted; a restart re-derives from meta['epoch'].
+_epoch_floor_lock = threading.Lock()
+_epoch_floors: dict[str, int] = {}
+
 _FTS_TRIGRAM_AVAILABLE = True
 _fts_warned = False
 
@@ -444,6 +451,48 @@ def evict_media_lru(media_dir: str, conn: sqlite3.Connection | None = None) -> i
 # ---------------------------------------------------------------------------
 # Epoch / stats / CRUD
 # ---------------------------------------------------------------------------
+def get_meta(key: str, default: str = "", conn: sqlite3.Connection | None = None) -> str:
+    conn = conn or get_connection()
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
+        return str(row[0]) if row else default
+    except sqlite3.Error:
+        return default
+
+
+def set_meta(key: str, value: str, conn: sqlite3.Connection | None = None) -> None:
+    conn = conn or get_connection()
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", (key, str(value))
+    )
+
+
+def current_epoch(conn: sqlite3.Connection | None = None) -> int:
+    """Monotonic epoch: max(persisted db epoch, in-process floor)."""
+    inst = getattr(config, "instance", "default")
+    with _epoch_floor_lock:
+        floor = _epoch_floors.get(inst, 0)
+    return max(get_epoch(conn), floor)
+
+
+def bump_epoch_floor(instance: str | None = None) -> int:
+    """Advance the in-process epoch floor immediately (no disk I/O)."""
+    inst = instance if instance is not None else getattr(config, "instance", "default")
+    with _epoch_floor_lock:
+        cur = _epoch_floors.get(inst, 0)
+        if cur <= 0:
+            cur = get_epoch()
+        cur += 1
+        _epoch_floors[inst] = cur
+        return cur
+
+
+def reset_epoch_floor(instance: str | None = None) -> None:
+    inst = instance if instance is not None else getattr(config, "instance", "default")
+    with _epoch_floor_lock:
+        _epoch_floors.pop(inst, None)
+
+
 def get_epoch(conn: sqlite3.Connection | None = None) -> int:
     conn = conn or get_connection()
     try:

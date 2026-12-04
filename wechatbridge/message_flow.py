@@ -257,6 +257,23 @@ def _record_media(rec, item) -> None:
         rec.media_items.append(item)
 
 
+def _record_source_msg_ids(rec, msgs) -> None:
+    """Collect de-duplicated, order-preserving source_msg_ids for ingest."""
+    if rec is None:
+        return
+    existing = list(getattr(rec, "source_msg_ids", ()) or ())
+    seen = set(existing)
+    for m in msgs:
+        sid = _source_msg_id(m)
+        if sid and sid not in seen:
+            seen.add(sid)
+            existing.append(sid)
+    try:
+        rec.source_msg_ids = existing
+    except Exception:
+        pass  # frozen/legacy record: best-effort only
+
+
 async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
     """Message body of process_message (runs under the progress watcher).
 
@@ -312,6 +329,8 @@ async def _process_batch_body(
 
     rec = _current_rec()
     if rec is not None:
+        # v1.18.0: provenance set for idempotent ingest (all batch messages).
+        _record_source_msg_ids(rec, batch_msgs)
         # Batch raw text: the user's own text across each message, extracted
         # with the same parts parser used downstream (quote/media excluded).
         raw_texts = []
@@ -574,6 +593,8 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # prompt (user_text) is filled in later once media/ref composition happens.
     rec = _current_rec()
     if rec is not None:
+        # v1.18.0: provenance set for idempotent ingest (single message).
+        _record_source_msg_ids(rec, [msg])
         rec.raw_user_text = text
         rec.user_text = text
         if text.strip().startswith("/"):
