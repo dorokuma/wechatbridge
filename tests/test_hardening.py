@@ -8922,29 +8922,53 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: cold_db):
             self.ms.reset_epoch_floor("default")
         self.assertNotIn(os.path.abspath(cold_db), self.ms._epoch_floors)
-        self.ms.seed_epoch_floor(cold_db)
+        # Cap SQL fired during the restart's FIRST open of the healthy db.
+        # seed_epoch_floor() is what actually opens it (it calls get_connection),
+        # so attach the trace callback at _connect time, before _migrate runs.
+        # A healthy db must never pay for a full-corpus FTS rebuild: the O(1)
+        # docsize probe + integrity-check path must suffice.
+        restart_sql = []
+        real_connect = self.ms._connect
+
+        def _traced_connect(path):
+            conn = real_connect(path)
+            conn.set_trace_callback(restart_sql.append)
+            return conn
+
+        with mock.patch.object(self.ms, "_connect", side_effect=_traced_connect):
+            self.ms.seed_epoch_floor(cold_db)
+            restarted = self.ms.get_connection(cold_db)
+        rebuilds = [s for s in restart_sql if "VALUES('rebuild')" in s]
+        self.assertEqual(rebuilds, [], restart_sql)
         # close_all_memory_connections() cleared _migrated_paths; the restarted
         # connection re-migrates ONCE and marks the db. A second thread opening
-        # the same healthy db must hit the _migrated_paths fast path: no second
-        # migration and no full-corpus FTS rebuild (assert the shadow docsize
-        # index is preserved across that second open).
-        restarted = self.ms.get_connection(cold_db)
+        # the same healthy db must hit the _migrated_paths fast path: get_connection
+        # must not call _migrate at all (verified below via the wraps spy), and
+        # the shadow docsize index must be preserved across that second open.
+        self.assertIn(os.path.abspath(cold_db), self.ms._migrated_paths)
         self.assertGreaterEqual(self.ms.current_epoch(restarted), 2)
         self.assertGreaterEqual(self.ms.get_epoch(restarted), 2)
         self.assertIn(os.path.abspath(cold_db), self.ms._migrated_paths)
         docsize_after_first = restarted.execute(
             "SELECT count(*) FROM turns_fts_docsize").fetchone()[0]
 
+        import threading
+        migrate_spy = mock.patch.object(
+            self.ms, "_migrate", wraps=self.ms._migrate)
+        mocked_migrate = migrate_spy.start()
+        self.addCleanup(migrate_spy.stop)
+        box = {}
+
         def _second_thread_open():
             # Distinct thread -> no cached per-thread connection, so it goes
-            # through get_connection()'s migration gate for this db.
+            # through get_connection()'s migration gate for this db, which must
+            # hit the _migrated_paths fast path (zero _migrate calls).
             self.assertIn(os.path.abspath(cold_db), self.ms._migrated_paths)
+            before = mocked_migrate.call_count
             other = self.ms.get_connection(cold_db)
+            box["migrate_delta"] = mocked_migrate.call_count - before
             return other.execute(
                 "SELECT count(*) FROM turns_fts_docsize").fetchone()[0]
-
-        import threading
-        box = {}
 
         def _run():
             try:
@@ -8957,6 +8981,7 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
         t.join(5)
         self.assertFalse(t.is_alive())
         self.assertNotIn("error", box, box.get("error"))
+        self.assertEqual(box["migrate_delta"], 0)
         self.assertEqual(box["docsize"], docsize_after_first)
         await shutdown_background(timeout=0.5)
 
@@ -9465,6 +9490,13 @@ class TestV118DeployBackupScripts(unittest.TestCase):
             os.chmod(stub, 0o700)
         env = os.environ.copy()
         env.pop("WECHATBRIDGE_DATA_ROOT", None)
+        # Never let the pull script touch the host /backup/wechatbridge: the
+        # stub rsync always fails, but the script still mkdir -p's the dated
+        # dest before it does. On a non-root GitHub Actions runner that path
+        # is not writable (Permission denied). Point BACKUP_ROOT inside the
+        # temp dir so every write is isolated. Do this BEFORE env_extra so a
+        # caller can still override for a dedicated backup-root test.
+        env["WECHATBRIDGE_BACKUP_ROOT"] = os.path.join(self.td.name, "backup")
         env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
         env.update(env_extra or {})
         proc = subprocess.run(

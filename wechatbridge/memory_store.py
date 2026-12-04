@@ -159,6 +159,11 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     conn = slots.get(abs_path)
     if conn is not None:
         return conn
+    # Snapshot the migrated flag under the SAME lock _is_migrated() uses, so
+    # the fast-path probe and _migrate()'s double-check agree. Another thread
+    # may migrate this db between this probe and the connection creation below;
+    # _migrate() then re-checks under the per-path lock before doing any work.
+    already_migrated = _is_migrated(abs_path)
     conn = _connect(abs_path)
     slots[abs_path] = conn
     # Evict the least-recently-used connection if this thread holds too many.
@@ -173,7 +178,7 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     # Fast path: once this process has migrated this db there is nothing to
     # check; _migrate() also double-checks under the per-path lock so racing
     # first-open threads migrate it exactly once.
-    if abs_path not in _migrated_paths:
+    if not already_migrated:
         _migrate(conn, abs_path)
     return conn
 
@@ -318,8 +323,41 @@ def _migration_lock(abs_path: str) -> threading.Lock:
         return lock
 
 
+def _is_migrated(abs_path: str) -> bool:
+    """True iff this process already finished migrating *abs_path*.
+
+    Always read under ``_migration_locks_guard`` so both the get_connection()
+    fast path and _migrate()'s double-check observe a consistent view.
+    """
+    with _migration_locks_guard:
+        return abs_path in _migrated_paths
+
+
+def _mark_migrated(abs_path: str, start_gen: int, fts_ok: bool) -> bool:
+    """Record *abs_path* as migrated iff FTS succeeded and no teardown raced.
+
+    ``start_gen`` is the connection generation captured at _migrate() entry;
+    a mismatch means close_all_memory_connections() ran mid-migration and this
+    connection is already stale, so it must NOT be published as healthy.
+    Guarded by both locks so the generation check and the set insertion are
+    atomic with respect to teardown and the fast-path readers.
+    """
+    with _conn_generation_lock, _migration_locks_guard:
+        if not fts_ok or _conn_generation != start_gen:
+            return False
+        _migrated_paths.add(abs_path)
+        return True
+
+
 def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
+    with _conn_generation_lock:
+        start_gen = _conn_generation
     with _migration_lock(abs_path):
+        # Real double-check: the unlocked get_connection() probe can go stale
+        # while we waited on the per-path lock. Another thread may have
+        # finished the migration (and its FTS DDL) in the meantime.
+        if _is_migrated(abs_path):
+            return
         ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if ver > SCHEMA_VERSION:
             logger.warning(
@@ -328,6 +366,9 @@ def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
             )
             return
         if ver == SCHEMA_VERSION:
+            # Set False if any FTS DDL / self-heal step fails: a db without a
+            # usable shadow index must never be published as migrated.
+            fts_ok = True
             # Still ensure FTS DDL exists if it became available after a prior
             # LIKE-mode creation (harmless IF NOT EXISTS). When we are the ones
             # that just created the virtual table over a db that already has
@@ -341,7 +382,7 @@ def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
                 try:
                     conn.executescript(_FTS_DDL)
                 except sqlite3.OperationalError:
-                    pass
+                    fts_ok = False
                 has_fts = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns_fts'"
                 ).fetchone() is not None
@@ -350,7 +391,7 @@ def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
                         if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone():
                             conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('rebuild')")
                     except sqlite3.Error:
-                        pass
+                        fts_ok = False
                 elif had_fts and has_fts:
                     # FTS already present: self-heal ONLY when a cheap check
                     # says the shadow index is actually broken. A healthy db
@@ -383,26 +424,29 @@ def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
                                 "INSERT INTO turns_fts(turns_fts) VALUES('rebuild')"
                             )
                     except sqlite3.Error:
-                        pass
-            # Mark this db migrated so later openers (including the many
-            # asyncio.to_thread threads) skip migration entirely.
-            with _migration_locks_guard:
-                _migrated_paths.add(abs_path)
+                        fts_ok = False
+            # Publish as migrated ONLY when FTS is usable and no teardown
+            # advanced the generation mid-migration.
+            _mark_migrated(abs_path, start_gen, fts_ok)
             return
         # ver == 0: create schema. executescript() issues an implicit COMMIT,
         # so group the DDL into single script strings rather than nesting an
         # explicit BEGIN around them. Seeding meta + user_version is idempotent
         # (INSERT OR IGNORE), so a concurrent creator cannot double-apply.
         conn.executescript(_SCHEMA_SQL)
+        fts_ok = True
         if probe_fts5_trigram():
-            conn.executescript(_FTS_DDL)
+            try:
+                conn.executescript(_FTS_DDL)
+            except sqlite3.Error:
+                fts_ok = False
         conn.execute("INSERT OR IGNORE INTO meta(k, v) VALUES ('epoch', '1')")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         # Mark this db migrated (covers both the ver==SCHEMA_VERSION and the
         # freshly-created ver==0 paths) so later openers — including the many
-        # asyncio.to_thread threads — skip migration entirely.
-        with _migration_locks_guard:
-            _migrated_paths.add(abs_path)
+        # asyncio.to_thread threads — skip migration entirely. A failed FTS
+        # DDL or a concurrent teardown leaves it un-migrated for a clean retry.
+        _mark_migrated(abs_path, start_gen, fts_ok)
 
 
 def init_db(db_path: str | None = None) -> str:
