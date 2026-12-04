@@ -7300,6 +7300,105 @@ class TestV116SingleUserAndRefAndFallback(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fallback reply", display)
         self.assertTrue(display.index("已自动切换至默认模型") < display.index("fallback reply"))
 
+    async def test_agy_fallback_failure_keeps_prefs_and_reports_error(self):
+        from wechatbridge import agy as agy_mod
+        from wechatbridge import runner_common as rc
+
+        class _Proc:
+            def __init__(self, out, err, rc_):
+                self._o, self._e, self.returncode, self.pid = out.encode(), err.encode(), rc_, 1
+            async def communicate(self):
+                return self._o, self._e
+
+        quota = "Third-party quota reached. Please switch to Gemini models. AGY_ERROR: RESOURCE_EXHAUSTED quota"
+        calls = []
+        async def spawn(*args, **kw):
+            calls.append(list(args))
+            # rc=1 with non-empty stdout: must NOT be treated as a good reply.
+            return _Proc("", quota, 1) if len(calls) == 1 else _Proc("partial output", "backend exploded", 1)
+
+        rc.save_prefs({"backend": "agy", "model": "claude-opus-5-5-medium", "effort": "medium"})
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "mark_initialized") as marked:
+            display, arts = await agy_mod.run_agy("hi")
+            self.assertEqual(arts, [])
+        self.assertEqual(len(calls), 2)
+        marked.assert_not_called()
+        self.assertTrue(rc.is_bridge_formatted_reply(display))
+        self.assertIn("🔴", display)
+        self.assertNotIn("已自动切换至默认模型", display)
+        self.assertNotIn("partial output", display)
+        # A failed fallback must not silently wipe the user's model/effort prefs.
+        self.assertEqual(rc.load_prefs().get("model"), "claude-opus-5-5-medium")
+        self.assertEqual(rc.load_prefs().get("effort"), "medium")
+
+    async def test_agy_fallback_preserves_prompt_flag_arguments(self):
+        from wechatbridge import agy as agy_mod
+        from wechatbridge import runner_common as rc
+
+        class _Proc:
+            def __init__(self, out, err, rc_):
+                self._o, self._e, self.returncode, self.pid = out.encode(), err.encode(), rc_, 1
+            async def communicate(self):
+                return self._o, self._e
+
+        quota = "Third-party quota reached. Please switch to Gemini models. AGY_ERROR: RESOURCE_EXHAUSTED quota"
+        calls = []
+        async def spawn(*args, **kw):
+            calls.append(list(args))
+            return _Proc("", quota, 1) if len(calls) == 1 else _Proc("fallback reply", "", 0)
+
+        rc.save_prefs({"backend": "agy", "model": "claude-opus-5-5-medium", "effort": "medium"})
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            await agy_mod.run_agy("--model")  # prompt itself looks like a flag
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][-2:], ["-p", "--model"])
+        self.assertNotIn("--effort", calls[1])
+        self.assertEqual(rc.load_prefs().get("model"), "")
+
+    def test_split_message_chunks_nested_fences_and_tiny_limits(self):
+        from wechatbridge.runner_common import split_message_chunks
+
+        def has_orphan_synth_close(chunk):
+            """Synthesized tail closer (``\n``` ``) with no opener in chunk.
+
+            The framing close emitted by split_message_chunks always ends with
+            a trailing space; source fence lines never do. It is legitimate
+            only when this chunk emitted an opener (a leading prefix or a
+            tagged source opener).
+            """
+            if not chunk.endswith("``` "):
+                return False
+            for line in chunk.split("\n")[:-1]:
+                s = line.strip()
+                if not s.startswith("`"):
+                    continue
+                ticks = len(s) - len(s.lstrip("`"))
+                if ticks >= 3 and s[ticks:].strip():  # tagged opener
+                    return False
+            return True
+
+        # A four-backtick outer fence wrapping a three-backtick example must
+        # never invert: every continuation reopens with four backticks.
+        nested = "````markdown\n# title\n```python\nx = 1\n```\ntext\n````\n尾部说明"
+        for c in split_message_chunks(nested, 40)[:-1]:
+            if c.startswith("```"):
+                self.assertTrue(c.startswith("````markdown\n"), repr(c))
+
+        texts = [
+            nested,
+            # very long language tag (no newline), and a long single line
+            "```" + "L" * 120 + "\n" + "z" * 500 + "\n```",
+            "```py\n" + "q" * 300 + "\n```",
+        ]
+        for text in texts:
+            for limit in (10, 17, 40):
+                chunks = split_message_chunks(text, limit)
+                self.assertTrue(chunks)
+                for c in chunks:
+                    self.assertLessEqual(len(c), limit, repr(c[:30]))
+                    self.assertFalse(has_orphan_synth_close(c), repr(c))
+
     def test_multi_user_config_fields_removed(self):
         from wechatbridge.config import config as cfg
         from wechatbridge import main as mm

@@ -174,10 +174,15 @@ async def _run_agy_default_model_fallback(
     """
     fb_cmd = []
     skip_next = False
-    for arg in cmd:
+    for idx, arg in enumerate(cmd):
         if skip_next:
             skip_next = False
             continue
+        # Everything from ``-p`` on is the user prompt: never filter it, even
+        # when the prompt itself is literally "--model" / "--effort".
+        if arg == "-p":
+            fb_cmd.extend(cmd[idx:])
+            break
         if arg in ("--model", "--effort"):
             skip_next = True
             continue
@@ -204,7 +209,7 @@ async def _run_agy_default_model_fallback(
         raise
     out = out_b.decode("utf-8", errors="replace").strip()
     err = err_b.decode("utf-8", errors="replace").strip()
-    if proc.returncode == 0 or out:
+    if proc.returncode == 0:
         artifacts = await asyncio.to_thread(extract_and_filter, out)
         extra = await asyncio.to_thread(
             collect_session_fallback_artifacts,
@@ -438,7 +443,6 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                 and model.lower().startswith("claude")
                 and _classify_cli_error(stderr_text, backend="agy") == "third_party_quota"
             ):
-                update_active_prefs(model="", effort="")
                 fb = await _run_agy_default_model_fallback(
                     cmd,
                     env=env,
@@ -455,8 +459,13 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                         fb_display
                         and not fb_display.startswith("🔴")
                         and not fb_display.startswith("🟡")
+                        and fb_display != EMPTY_REPLY
                         and not is_bridge_formatted_reply(fb_display)
                     ):
+                        # Only commit the default-model switch after the
+                        # fallback really produced a normal reply; a failed or
+                        # cancelled fallback must keep the user's preferences.
+                        update_active_prefs(model="", effort="")
                         notice = format_notice(
                             "已自动切换至默认模型",
                             f"原模型 `{model}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
