@@ -8632,7 +8632,7 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         def racing_connect(path):
             # Land teardown exactly once, between the generation sample in
             # get_connection() and the real connection creation.
-            if path == db and fired["n"] == 0:
+            if path == abs_path and fired["n"] == 0:
                 fired["n"] += 1
                 ms.close_all_memory_connections()
             return orig_connect(path)
@@ -8644,6 +8644,9 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
                 conn.execute("PRAGMA user_version").fetchone()[0],
                 ms.SCHEMA_VERSION,
             )
+        # The injection must really have fired for the exact absolute path,
+        # else the stale-generation assertion below would be a vacuous pass.
+        self.assertEqual(fired["n"], 1)
 
         # The stale captured generation must have made _mark_migrated()
         # refuse the write: the path is NOT cached as migrated.
@@ -8661,6 +8664,43 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         with ms._migration_locks_guard:
             self.assertIn(abs_path, ms._migrated_paths)
 
+        # reviewer-r6 (cached-path variant): the path is ALREADY published as
+        # migrated, so the normal fast path would skip both _connect and
+        # _migrate. Drop this thread's cached slot to force a reconnect, then
+        # inject a teardown DURING that _connect: it wipes _migrated_paths, so
+        # the POST-connect _is_migrated probe must re-run _migrate even though
+        # the path started cached -- and the generation sampled BEFORE
+        # _connect is stale, so the re-run must NOT re-publish the path.
+        with ms._migration_locks_guard:
+            self.assertIn(abs_path, ms._migrated_paths)  # precondition
+        _slots = ms._thread_conns()
+        _cached = _slots.pop(abs_path, None)
+        if _cached is not None:
+            _cached.close()
+        cached_inject = {"n": 0}
+        real_connect = ms._connect
+
+        def racing_connect_cached(path):
+            if path == abs_path and cached_inject["n"] == 0:
+                cached_inject["n"] += 1
+                ms.close_all_memory_connections()
+            return real_connect(path)
+
+        with mock.patch.object(ms, "_migrate", wraps=ms._migrate) as migrate_spy, \
+                mock.patch.object(ms, "_connect", side_effect=racing_connect_cached):
+            cached_reopen = ms.get_connection(db)
+        self.assertEqual(cached_inject["n"], 1)
+        # Teardown wiped the migrated set mid-connect, so the post-connect
+        # probe had to invoke _migrate again despite the cached precondition.
+        self.assertEqual(migrate_spy.call_count, 1)
+        # ... but the stale start_gen kept it from re-publishing the path.
+        with ms._migration_locks_guard:
+            self.assertNotIn(abs_path, ms._migrated_paths)
+        self.assertEqual(
+            cached_reopen.execute("PRAGMA user_version").fetchone()[0],
+            ms.SCHEMA_VERSION,
+        )
+
         # Concurrent multi-threaded stress: many threads open the SAME db at
         # once (first-open migration races on the per-path lock) and each uses
         # its own thread-local connection. No global teardown runs during the
@@ -8668,8 +8708,11 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         # connections, so a teardown-during-statement is not the invariant
         # under test. The single teardown-during-connect race is covered
         # deterministically above; here we assert get_connection is race-free
-        # across threads and every returned connection is usable.
+        # across threads and every returned connection is usable. Drop cached
+        # state first so all six threads race from a cold, unmigrated state on
+        # the real per-path _migration_lock (not the _migrated_paths fast path).
         import threading
+        ms.close_all_memory_connections()
         errors = []
         start = threading.Event()
 
@@ -8691,6 +8734,14 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         for t in threads:
             self.assertFalse(t.is_alive())
         self.assertEqual(errors, [], [repr(e) for e in errors])
+        # The cold first-open race published exactly one migration: the path
+        # is cached and every connection sees the current schema version.
+        with ms._migration_locks_guard:
+            self.assertIn(abs_path, ms._migrated_paths)
+        self.assertEqual(
+            ms.get_connection(db).execute("PRAGMA user_version").fetchone()[0],
+            ms.SCHEMA_VERSION,
+        )
         # A teardown followed by a fresh open on the main thread is still
         # fully usable after the concurrent storm.
         ms.close_all_memory_connections()
