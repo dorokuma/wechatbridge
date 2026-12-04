@@ -747,7 +747,7 @@ def _cmd_add_dir(args: str) -> str:
     dirs = prefs.get("add_dirs", [])
     if resolved not in dirs:
         if len(dirs) >= MAX_ADD_DIRS:
-            return f"format_error('工作目录数量已达上限 ({MAX_ADD_DIRS})')"
+            return format_error(f"工作目录数量已达上限 ({MAX_ADD_DIRS})")
         dirs.append(resolved)
         prefs["add_dirs"] = dirs
         save_prefs(prefs)

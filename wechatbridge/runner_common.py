@@ -65,7 +65,6 @@ _HTTP_5XX_NET_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*(?:502|503|522)\b
 _HTTP_5XX_TIMEOUT_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*(?:504|524)\b")
 # Quota reset hints: "third-party quota reached … Resets in 142h4m22s."
 _THIRD_PARTY_QUOTA_RE = re.compile(r"third[-\s]?party\s+quota", re.IGNORECASE)
-_QUOTA_REACHED_RE = re.compile(r"quota\s+reached", re.IGNORECASE)
 _RESETS_IN_RE = re.compile(r"\bresets\s+in\s+(\d+[dhms](?:\d+[dhms])*)", re.IGNORECASE)
 _RESET_PART_RE = re.compile(r"(\d+)([dhms])")
 # Shared by agy.py / dsh.py and grok.py / codex.py respectively.
@@ -1398,19 +1397,82 @@ THROTTLE_TITLES = RETRYABLE_THROTTLE_TITLES + QUOTA_TITLES
 # by format_ok(inline=True). Deliberately strict: a free-text model reply such
 # as "❌ something looks off..." or "🔴 普通文字" must NOT match.
 _BRIDGE_BUBBLE_HEADER_RE = re.compile(
-    r"^(?P<mark>[🔴🟡])\s+\*\*[^*]+?\*\*(?:\s+·\s+.*)?$"
+    r"^(?P<mark>[🔴🟡])\s+\*\*(?P<title>[^*]+?)\*\*(?:\s+·\s+.*)?$"
 )
+
+# Known bridge-generated card titles (🔴 error / 🟡 warn-notice). A plain AI
+# reply may legitimately start with e.g. `🔴 **重点**` — that must NOT be
+# mistaken for a bridge bubble (which would skip mark_initialized and suppress
+# re-formatting). The header alone is not sufficient: the captured title must
+# also be a title the bridge actually emits.
+# Keep in sync with format_cli_error / format_timeout_error /
+# format_upstream_retry_notice / EMPTY_REPLY / format_* notices / main.py and
+# the five backends' format_error/format_notice/format_warn call sites.
+_KNOWN_BRIDGE_BUBBLE_TITLES: frozenset[str] = frozenset({
+    # format_cli_error categories
+    "未登录", "账号需要验证", "请求内容过大", "会话内容过长",
+    "请求参数无效", "当前模型额度已用尽", "当前账号额度已用尽",
+    "额度已用尽", "额度相关", "助手通道繁忙",
+    "请求较多", "网络错误", "助手连接中断", "模型响应超时",
+    "权限不足", "超时", "会话不存在", "模型无效", "助手不可用",
+    "未找到", "执行失败", "模型不可用",
+    # format_timeout_error / format_upstream_retry_notice
+    "处理超时", "上游繁忙，正在重试",
+    # EMPTY_REPLY
+    "未收到助手回复",
+    # format_oversized_artifact_notice / format_artifact_send_failure_notice
+    "文件过大", "文件未能发送",
+    # main.py / 5 backends: format_error / format_notice / format_warn titles
+    "危险操作确认", "危险", "提醒", "上游冷却中",  # incl. test titles
+    "缺少依赖", "缺少参数", "工作区异常", "消息处理失败",
+    "未授权用户", "图片处理失败", "文件处理失败", "没听清语音",
+    "暂不支持该消息类型", "上下文安全提示", "当前助手引擎",
+    "当前状态", "当前模型", "当前工作目录", "目录不允许",
+    "微信端不支持", "该功能已禁用", "该指令在微信端禁用",
+    "该指令当前不支持 dsh 引擎", "查询超时",
+    "工作目录数量已达上限 (16)", "附加目录数量已达上限 (16)",
+    "写入人格文档失败", "读取人格文档失败", "清除人格文档失败",
+    "重置人格文档失败", "人格已重置", "人格已重置为全局默认",
+    "人格文档不存在", "人格文档已更新", "人格文档已清除",
+    "全局默认人格文档不存在", "本就无人格文档",
+    "无法获取模型列表", "模型不存在",
+    "已停止当前任务", "已取消", "对话已重置",
+    "失败", "面板",  # generic titles used in format_* smoke tests
+    "会话初始化失败", "发现新版本", "执行出错", "文件太大了",
+    "未知引擎", "消息过长", "空的消息",
+    "已添加工作目录", "已记录工作目录", "已清空工作目录",
+    "当前没有可清空的对话", "当前没有正在执行的任务",
+    "助手说明", "扩展工具说明", "版本信息",
+    "wechatbridge 支持指令 (agy)", "wechatbridge 支持指令 (codex)",
+    "wechatbridge 支持指令 (dsh)", "wechatbridge 支持指令 (grok)",
+    "wechatbridge 支持指令 (pig)",
+    "codex 可用模型", "codex 可用模型（参考）", "codex 的 agents",
+    "可用模型 (pig)", "/add-dir 用法", "/persona 用法",
+})
 
 
 def _quote_detail(detail: str) -> str:
     """Render *detail* as a Markdown quote block (one `> ` prefix per line).
 
-    Blank lines become a bare `>` so quoting survives round-trips. Only the
-    trailing newline is stripped; interior line structure (and code fences)
-    is preserved verbatim.
+    Blank lines become a bare `>` so quoting survives round-trips. Fence lines
+    and their interior code are emitted verbatim (no `> ` prefix) so triple-
+    backtick code blocks are not broken by quoting. Only the trailing newline
+    is stripped; interior line structure is preserved.
     """
     lines = (detail or "").rstrip("\n").split("\n")
-    return "\n".join(("> " + ln) if ln else ">" for ln in lines)
+    out: list[str] = []
+    in_fence = False
+    for ln in lines:
+        stripped = ln.lstrip()
+        if stripped.startswith("```"):
+            # Fence markers (open and close) and nothing else inside a quote.
+            in_fence = not in_fence
+            out.append(ln)
+        elif in_fence:
+            out.append(ln)
+        else:
+            out.append(("> " + ln) if ln else ">")
+    return "\n".join(out)
 
 
 def format_error(
@@ -1498,7 +1560,10 @@ def is_bridge_formatted_reply(text: str) -> bool:
     if not text or not isinstance(text, str):
         return False
     header = text.lstrip().split("\n", 1)[0].strip()
-    return bool(_BRIDGE_BUBBLE_HEADER_RE.match(header))
+    match = _BRIDGE_BUBBLE_HEADER_RE.match(header)
+    if not match:
+        return False
+    return match.group("title").strip() in _KNOWN_BRIDGE_BUBBLE_TITLES
 
 
 def format_oversized_artifact_notice(art_name: str, size_mb: float) -> str:
@@ -1537,25 +1602,44 @@ def format_artifact_send_failure_notice(art_name: str, reason: str) -> str:
     return format_warn("文件未能发送", f"`{name}`\n{detail}")
 
 
+# Guard against Python's 4300-digit int() conversion limit on hostile input.
+_RESET_PART_MAX_DIGITS = 6
+_RESET_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def _extract_reset_seconds(raw: str) -> int:
+    """Total seconds of the first ``Resets in ...`` hint in *raw*, or 0.
+
+    Parses the matched duration case-insensitively. Each numeric segment is
+    clamped to at most 6 significant digits so a pathological 4300-digit
+    number cannot raise ``ValueError`` in ``int()``. Returns 0 when no hint
+    is present or the computed total is non-positive.
+    """
+    match = _RESETS_IN_RE.search(raw or "")
+    if not match:
+        return 0
+    total = 0
+    for num, unit in _RESET_PART_RE.findall(match.group(1).lower()):
+        digits = num.lstrip("0")[:_RESET_PART_MAX_DIGITS] or "0"
+        total += int(digits) * _RESET_UNIT_SECONDS.get(unit, 0)
+    return total if total > 0 else 0
+
+
 def _extract_reset_hint_cn(raw: str) -> str:
     """Parse an upstream ``Resets in 142h4m22s`` hint into safe Chinese.
 
     Accepts ``d``/``h``/``m``/``s`` components in any order (e.g. ``2d3h``,
     ``45m10s``, ``30s``). Durations >= 24h are folded into days + hours;
     shorter ones into hours + minutes, or just minutes. Returns an empty
-    string when no hint is present. The raw English is never echoed.
+    string when no hint is present or its total is non-positive. The raw
+    English is never echoed.
     """
-    match = _RESETS_IN_RE.search(raw or "")
-    if not match:
+    total_seconds = _extract_reset_seconds(raw)
+    if total_seconds <= 0:
         return ""
-    parts = {unit: int(num) for num, unit in _RESET_PART_RE.findall(match.group(1))}
-    total_minutes = (
-        parts.get("d", 0) * 24 * 60
-        + parts.get("h", 0) * 60
-        + parts.get("m", 0)
-    )
+    total_minutes = total_seconds // 60
     # Sub-minute durations still deserve an approximate lower bound.
-    if total_minutes == 0 and parts.get("s", 0) > 0:
+    if total_minutes == 0:
         return "约 1 分钟后重置"
     days, rem = divmod(total_minutes, 24 * 60)
     hours, minutes = divmod(rem, 60)
@@ -1678,6 +1762,23 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
     if _THIRD_PARTY_QUOTA_RE.search(lower):
         return "third_party_quota"
 
+    # A bare `Resets in Xs` hint is NOT by itself a long-term quota: short
+    # windows (e.g. `Resets in 3s`, `Resets in 30s`) are retryable rate limits.
+    # Only treat it as quota when the window is long (>= 600s / 10 minutes)
+    # or an explicit `quota` keyword is also present. Never classify a plain
+    # `rate limit` / `too many requests` message as quota via this hint.
+    reset_seconds = _extract_reset_seconds(raw)
+    has_rate_limit_feature = (
+        "rate limit" in lower
+        or "rate_limit" in lower
+        or "too many requests" in lower
+    )
+    bare_reset_is_quota = (
+        bool(_RESETS_IN_RE.search(lower))
+        and (reset_seconds >= 600 or "quota" in lower)
+        and not has_rate_limit_feature
+    )
+
     if (
         "quota exceeded" in lower
         or "quota_exceeded" in lower
@@ -1685,7 +1786,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "daily quota" in lower
         or "usage limit" in lower
         or "quota reached" in lower
-        or _RESETS_IN_RE.search(lower)
+        or bare_reset_is_quota
         or (
             "quota" in lower
             and (

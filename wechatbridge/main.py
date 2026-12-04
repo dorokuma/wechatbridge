@@ -39,6 +39,7 @@ from .runner_common import (
     format_ok,
     format_oversized_artifact_notice,
     format_upstream_retry_notice,
+    format_warn,
     get_session_dir,
     is_dangerous,
     is_sensitive_artifact_path,
@@ -81,6 +82,11 @@ _DRAIN_TIMEOUT_S = 90.0
 
 # 后台任务强引用集合（事件循环只持弱引用，防止任务被 GC 提前回收）
 _background_tasks: set = set()
+
+# 当前 client generation 内由 _fire_interrupt_merge_notice 创建的发送任务。
+# 与 msg_tasks 一并在 main_loop 的 finally 中排空/取消后再关闭 client，避免
+# 轻提示在 client 已关闭后才重试。
+_active_msg_tasks: set = set()
 
 # 每轮回传给用户的产物上限：超出只发前 N 个并合并提示（防单轮刷屏/滥用）。
 MAX_OUTBOUND_ARTIFACTS_PER_TURN = 10
@@ -381,22 +387,31 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
             return
         remaining: list = []
         first_text_seen = False
-        if len(items) > 1:
-            flush_header = f"> **补发 {len(items)} 条未送达回复**\n---\n\n"
+        # Pre-count deliverable entries for the merge header. Text entries and
+        # readable media are deliverable; media whose local file is missing or
+        # unreadable is skipped below and must NOT inflate the `补发 N 条` count.
+        def _media_unreadable(path: str) -> bool:
+            if not path or not os.path.exists(path):
+                return True
+            try:
+                with open(path, "rb"):
+                    return False
+            except OSError:
+                return True
+
+        valid_count = sum(
+            1 for it in items
+            if it.get("kind") != _OUTBOX_MEDIA
+            or not _media_unreadable(it.get("path", ""))
+        )
+        if valid_count > 1:
+            flush_header = f"> **补发 {valid_count} 条未送达回复**\n---\n\n"
         else:
             flush_header = "> **补发未送达回复**\n---\n\n"
         for idx, item in enumerate(items):
             if item.get("kind") == _OUTBOX_MEDIA:
                 media_path = item.get("path", "")
-                unreadable = False
-                if not media_path or not os.path.exists(media_path):
-                    unreadable = True
-                else:
-                    try:
-                        with open(media_path, "rb"):
-                            pass
-                    except OSError:
-                        unreadable = True
+                unreadable = _media_unreadable(media_path)
                 if unreadable:
                     logger.warning("待发队列媒体文件不存在或不可读，跳过: %s", media_path)
                     await send_to_user(
@@ -2117,19 +2132,20 @@ async def main_loop() -> None:
             logger.info("收到退出信号")
             raise
         finally:
-            # 先排空/取消在途消息任务，再关连接，避免任务拿死 client 静默失败
-            if msg_tasks:
-                snapshot = set(msg_tasks)
+            # 先排空/取消在途消息任务（含轻提示发送任务），再关连接，避免任务拿死 client 静默失败
+            drain_set = set(msg_tasks) | set(_active_msg_tasks)
+            if drain_set:
                 logger.info(
                     "等待 %d 个在途消息任务完成（最长 %.0fs）...",
-                    len(snapshot), _DRAIN_TIMEOUT_S,
+                    len(drain_set), _DRAIN_TIMEOUT_S,
                 )
-                _, still_pending = await asyncio.wait(snapshot, timeout=_DRAIN_TIMEOUT_S)
+                _, still_pending = await asyncio.wait(drain_set, timeout=_DRAIN_TIMEOUT_S)
                 if still_pending:
                     logger.warning("强制取消 %d 个未完成的在途任务", len(still_pending))
                     for t in still_pending:
                         t.cancel()
                     await asyncio.gather(*still_pending, return_exceptions=True)
+            _active_msg_tasks.clear()
             await client.close()
 
         # Decide whether to re-login or exit
@@ -2385,11 +2401,17 @@ def _enqueue_inbox(msg: dict, waiter=None, client=None) -> None:
             and config.interrupt_window_s > 0
             and (time.monotonic() - active.started_at) <= config.interrupt_window_s
         ):
-            active.interrupt_requested = True
-            # Graded feedback: <5s silent, >=5s one ultra-light notice.
+            # Graded feedback: fire at most one ultra-light notice per active
+            # run. `not active.interrupt_requested` is checked BEFORE setting
+            # the flag so a burst of interrupt messages only notifies once.
             elapsed = time.monotonic() - active.started_at
-            if elapsed >= _INTERRUPT_MERGE_SILENT_S and client is not None:
+            if (
+                not active.interrupt_requested
+                and elapsed >= _INTERRUPT_MERGE_SILENT_S
+                and client is not None
+            ):
                 _fire_interrupt_merge_notice(client, msg)
+            active.interrupt_requested = True
             active.task.cancel()
 
     if _inbox_arrived is not None:
@@ -2412,8 +2434,10 @@ def _fire_interrupt_merge_notice(client, msg: dict) -> None:
                 queue_on_failure=False,
             )
         )
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
+        # Track in the current generation so main_loop drains/cancels it before
+        # closing the client (no retry on an already-closed connection).
+        _active_msg_tasks.add(task)
+        task.add_done_callback(_active_msg_tasks.discard)
     except Exception as e:
         logger.debug("合并提示发送失败: %s", e)
 

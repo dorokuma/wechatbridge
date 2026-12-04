@@ -7012,5 +7012,243 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
                         sent_notices)
 
 
+class TestGateFixDeterministicBugs(unittest.IsolatedAsyncioTestCase):
+    """C-gate deterministic bug fixes: format_warn import, /add-dir cap,
+    grok empty-stdout stderr, structured-JSON model passthrough, quote fences,
+    short-window reset classification, bridge bubble whitelist, interrupt
+    notice dedup, and flush header valid count.
+    """
+
+    # ---- Must-fix 1: gate_and_run dangerous confirm must not NameError --------
+
+    async def test_gate_and_run_dangerous_uses_format_warn_no_nameerror(self):
+        from wechatbridge import main as mm
+        client = MagicMock()
+        with mock.patch.object(mm.config, "confirm_keywords", ["rm -rf /"]), \
+             mock.patch.object(mm.config, "confirm_token", "y"), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock()) as send:
+            result = await mm.gate_and_run(client, "alice", "ctx", "rm -rf /tmp/x")
+        self.assertIsNone(result, "dangerous prompt must enter confirmation flow")
+        sent = send.await_args.args[1]
+        self.assertTrue(sent.startswith("🟡 **危险操作确认**"), sent[:120])
+        self.assertIn("```", sent)
+
+    # ---- Must-fix 2: 4 backends /add-dir cap returns a real 🔴 card ----------
+
+    async def test_add_dir_cap_returns_real_card_four_backends(self):
+        from wechatbridge import agy, codex, grok, pig
+        from wechatbridge.runner_common import MAX_ADD_DIRS
+
+        cases = [
+            (agy, "handle_slash_command", agy._cmd_add_dir),
+            (codex, "handle_codex_slash_command", None),
+            (grok, "handle_grok_slash_command", None),
+            (pig, "handle_pig_slash_command", None),
+        ]
+        for mod, handler_name, _ in cases:
+            full_prefs = {"add_dirs": [f"/tmp/d{i}" for i in range(MAX_ADD_DIRS)]}
+            handler = getattr(mod, handler_name)
+            with mock.patch.object(mod, "load_prefs", return_value=full_prefs), \
+                 mock.patch.object(mod, "validate_add_dir", return_value=(True, "/tmp/newdir")), \
+                 mock.patch.object(mod, "save_prefs"):
+                out = await handler("/add-dir /tmp/newdir")
+            self.assertTrue(
+                out.startswith("🔴 **"),
+                f"{mod.__name__} cap must return a real formatted card, got: {out!r}",
+            )
+            self.assertIn(str(MAX_ADD_DIRS), out)
+            self.assertNotIn("format_error('", out)
+
+    # ---- Must-fix 3: grok empty stdout + nonzero exit uses stderr ------------
+
+    async def test_grok_empty_stdout_nonzero_uses_stderr(self):
+        from wechatbridge import grok as grok_mod
+        from tests.test_hardening import _FakeGrokProc
+
+        err_text = "backend exploded with fatal error"
+        async def spawn(*_a, **_k):
+            return _FakeGrokProc("", err_text, rc=2)
+
+        with mock.patch.object(grok_mod.config, "session_base_dir", tempfile.mkdtemp()), \
+             mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            display, arts = await grok_mod.run_grok("hi")
+        # stderr must be surfaced through format_cli_error, not swallowed as EMPTY_REPLY
+        self.assertTrue(display.startswith("🔴 **"), display[:120])
+        self.assertIn("执行失败", display)
+
+    # ---- Must-fix 4: structured JSON errors carry model ----------------------
+
+    def test_parse_functions_pass_model_to_formatted_error(self):
+        from wechatbridge.codex import _parse_codex_output
+        from wechatbridge.grok import _parse_grok_output
+        from wechatbridge.pig import _parse_pig_output, PIG_MODEL_ID
+
+        # codex turn.failed/quota -> model appears in "当前模型额度已用尽" card
+        codex_stream = json.dumps({
+            "type": "turn.failed",
+            "error": {"message": "You exceeded your current quota"},
+        })
+        disp, _arts, _tid, failed = _parse_codex_output(
+            codex_stream, "/tmp", model="o3-gate"
+        )
+        self.assertTrue(failed)
+        self.assertIn("当前模型额度已用尽", disp)
+        self.assertIn("o3-gate", disp)
+
+        # grok error JSON -> model appears
+        grok_json = json.dumps({
+            "type": "error", "message": "You exceeded your current quota",
+        })
+        gdisp, _ga = _parse_grok_output(grok_json, "/tmp", model="grok-gate")
+        self.assertIn("当前模型额度已用尽", gdisp)
+        self.assertIn("grok-gate", gdisp)
+
+        # pig failed path -> PIG_MODEL_ID appears
+        pdisp, _pa, pfailed, _ = _parse_pig_output(
+            '{"type":"error","message":"You exceeded your current quota"}',
+            "You exceeded your current quota", 1, "/tmp", {}, time.time(), []
+        )
+        self.assertTrue(pfailed)
+        self.assertIn("当前模型额度已用尽", pdisp)
+        self.assertIn(PIG_MODEL_ID, pdisp)
+
+    # ---- Should-fix 5: _quote_detail preserves code fences -------------------
+
+    def test_quote_detail_preserves_code_fence(self):
+        from wechatbridge.runner_common import _quote_detail
+        detail = "说明文字\n```\nprint('hi')\n```\n结尾说明"
+        out = _quote_detail(detail)
+        lines = out.split("\n")
+        self.assertEqual(lines[0], "> 说明文字")
+        self.assertEqual(lines[1], "```")
+        self.assertEqual(lines[2], "print('hi')")
+        self.assertEqual(lines[3], "```")
+        self.assertEqual(lines[4], "> 结尾说明")
+
+    # ---- Must-fix 6: short-window reset + boundaries -------------------------
+
+    def test_short_window_reset_not_quota_and_boundaries(self):
+        from wechatbridge.runner_common import (
+            _classify_cli_error, _extract_reset_hint_cn, _extract_reset_seconds,
+        )
+        self.assertEqual(
+            _classify_cli_error("Rate limit exceeded. Resets in 3s."), "rate_limit"
+        )
+        self.assertEqual(
+            _classify_cli_error(
+                "429 Too Many Requests: rate limit exceeded. Resets in 20s."
+            ),
+            "rate_limit",
+        )
+        self.assertNotEqual(
+            _classify_cli_error("Resets in 30s"), "quota",
+            "short bare reset window must not be classified as long-term quota",
+        )
+        # long window still quota
+        self.assertEqual(
+            _classify_cli_error("Resets in 142h4m22s"), "quota"
+        )
+        # explicit quota keyword + reset -> quota regardless of length
+        self.assertEqual(
+            _classify_cli_error("quota exceeded. Resets in 30s"), "quota"
+        )
+        # pathological long digits must not crash (int() 4300-digit guard)
+        huge = "Resets in " + "9" * 5000 + "s"
+        self.assertIsInstance(_extract_reset_seconds(huge), int)
+        self.assertIsInstance(_extract_reset_hint_cn(huge), str)
+        # case-insensitive parse
+        self.assertEqual(_extract_reset_seconds("RESETS IN 2H"), 7200)
+        # non-positive / zero returns empty hint
+        self.assertEqual(_extract_reset_hint_cn("Resets in 0s"), "")
+
+    # ---- Should-fix 7: bridge bubble whitelist --------------------------------
+
+    def test_is_bridge_formatted_reply_whitelist(self):
+        from wechatbridge.runner_common import (
+            format_cli_error, format_notice, is_bridge_formatted_reply,
+        )
+        self.assertFalse(is_bridge_formatted_reply("🔴 **重点**\n正文"))
+        self.assertFalse(is_bridge_formatted_reply("🟡 **提示**\n正文"))
+        # genuine bridge cards still recognised
+        self.assertTrue(is_bridge_formatted_reply(format_notice("请求较多", "x")))
+        self.assertTrue(is_bridge_formatted_reply(
+            format_cli_error("rate limit exceeded", backend="codex")
+        ))
+
+    # ---- Should-fix 8: interrupt notice dedup (3 messages -> 1 notice) --------
+
+    async def test_three_interrupts_fire_only_one_notice(self):
+        from wechatbridge import main as mm
+        loop = asyncio.get_running_loop()
+        notices: list[str] = []
+
+        async def _capture(_client, text, **_kw):
+            notices.append(text)
+            return True
+
+        task = loop.create_task(asyncio.sleep(10))
+        active = mm._ActiveRunState(
+            task=task, from_user="u1", is_coalesceable=True,
+            started_at=time.monotonic() - 6.0, batch_items=[],
+        )
+        msg = {
+            "from_user_id": "u1", "context_token": "ctx-i",
+            "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+        }
+        orig_active = mm._active_run
+        try:
+            with mock.patch.object(mm, "_active_run", active), \
+                 mock.patch.object(mm, "pending_confirm", None), \
+                 mock.patch.object(mm.config, "interrupt_window_s", 30.0), \
+                 mock.patch.object(mm.config, "allowed_senders", ["*"]), \
+                 mock.patch.object(mm, "send_to_user", new=_capture):
+                for _ in range(3):
+                    # re-arm task so it is not done; interrupt_requested persists
+                    mm._enqueue_inbox(msg, client=MagicMock())
+            for _ in range(10):
+                await asyncio.sleep(0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            mm._active_run = orig_active
+        self.assertEqual(
+            len(notices), 1,
+            f"burst of 3 interrupts must fire at most one light notice, got {len(notices)}",
+        )
+
+    # ---- Should-fix 9: flush header excludes invalid media --------------------
+
+    async def test_flush_header_excludes_invalid_media(self):
+        from wechatbridge import main as mm
+        base = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        valid_media = os.path.join(base, "ok.png")
+        with open(valid_media, "wb") as f:
+            f.write(b"\x00")
+        missing_media = os.path.join(base, "gone.png")
+        path = os.path.join(base, "outbox.json")
+        items = [
+            {"kind": mm._OUTBOX_TEXT, "text": "one"},
+            {"kind": mm._OUTBOX_MEDIA, "path": missing_media},
+            {"kind": mm._OUTBOX_TEXT, "text": "two"},
+        ]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(items, f)
+        delivered: list[str] = []
+        async def _deliver(_client, item, _token):
+            delivered.append(item.get("text", ""))
+            return True
+        with mock.patch.object(mm.config, "pending_reply_path", path), \
+             mock.patch.object(mm, "_latest_context_token", "ctx"), \
+             mock.patch.object(mm, "_deliver_now", new=_deliver), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=True)):
+            await mm.flush_pending_replies(MagicMock(), "ctx")
+        header_text = delivered[0]
+        # 2 valid entries (two texts); invalid media must not inflate to 3
+        self.assertIn("补发 2 条未送达回复", header_text)
+        self.assertNotIn("补发 3 条", header_text)
+
+
+
 if __name__ == "__main__":
     unittest.main()

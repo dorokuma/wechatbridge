@@ -566,7 +566,7 @@ def _snapshot_regular_files(roots: list) -> dict:
     return _rc_snapshot_regular_files(roots)
 
 
-def _parse_codex_output(stdout_text: str, session_dir: str, since: float = 0.0) -> tuple:
+def _parse_codex_output(stdout_text: str, session_dir: str, since: float = 0.0, model: str = "") -> tuple:
     """Parse codex JSONL output into (display_text, artifacts, thread_id, parse_failed).
 
     stdout is a JSONL stream (not a single JSON). Events:
@@ -634,11 +634,11 @@ def _parse_codex_output(stdout_text: str, session_dir: str, since: float = 0.0) 
         elif t == "turn.failed":
             err = d.get("error") or {}
             msg = err.get("message", "") if isinstance(err, dict) else str(err)
-            display = format_cli_error(msg, backend="codex")
+            display = format_cli_error(msg, backend="codex", model=model)
             parse_failed = True
         elif t == "error":
             msg = d.get("message", "")
-            display = format_cli_error(msg, backend="codex")
+            display = format_cli_error(msg, backend="codex", model=model)
             parse_failed = True
 
     # 全部非 JSON（或空）：回退为纯文本
@@ -823,7 +823,7 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         display, artifacts, parsed_thread_id, parse_failed = await asyncio.to_thread(
-            _parse_codex_output, stdout_text, session_dir, t0
+            _parse_codex_output, stdout_text, session_dir, t0, model_name
         )
         if parse_failed and process.returncode == 0:
             logger.warning(
@@ -890,7 +890,7 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
                 r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                 r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
                 r_display, r_artifacts, r_thread_id, r_parse_failed = await asyncio.to_thread(
-                    _parse_codex_output, r_stdout_text, session_dir, t0
+                    _parse_codex_output, r_stdout_text, session_dir, t0, model_name
                 )
                 if r_parse_failed and retry_process.returncode == 0:
                     logger.warning(
@@ -1371,12 +1371,12 @@ async def handle_codex_slash_command(text: str) -> str | None:
         dirs = prefs.get("add_dirs", [])
         if resolved not in dirs:
             if len(dirs) >= MAX_ADD_DIRS:
-                return f"format_error('附加目录数量已达上限 ({MAX_ADD_DIRS})')"
+                return format_error(f"附加目录数量已达上限 ({MAX_ADD_DIRS})")
             dirs.append(resolved)
             prefs["add_dirs"] = dirs
             save_prefs(prefs)
         return (
-            format_ok('已添加工作目录', f'```\n{resolved}\n```\n\nℹ️ 后续对话会带上 `--add-dir`，codex 可读取/写入该目录。')
+            format_ok('已添加工作目录', f'```\n{resolved}\n```\n\n后续对话会带上 `--add-dir`，codex 可读取/写入该目录。')
         )
 
     if cmd == "/agents":

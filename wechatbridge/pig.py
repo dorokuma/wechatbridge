@@ -883,7 +883,7 @@ def _parse_pig_output(
         )
 
     if failed:
-        return format_cli_error(err_src, backend="pig"), [], True, err_src
+        return format_cli_error(err_src, backend="pig", model=PIG_MODEL_ID), [], True, err_src
 
     # Artifacts: text links + tool-written paths + session-dir delta scan.
     # Markdown links are pre-filtered through the exact same sensitive /
@@ -1507,7 +1507,7 @@ async def handle_pig_slash_command(text: str) -> str | None:
         dirs = prefs.get("add_dirs", [])
         if resolved not in dirs:
             if len(dirs) >= MAX_ADD_DIRS:
-                return f"format_error('附加目录数量已达上限 ({MAX_ADD_DIRS})')"
+                return format_error(f"附加目录数量已达上限 ({MAX_ADD_DIRS})")
             dirs.append(resolved)
             prefs["add_dirs"] = dirs
             save_prefs(prefs)

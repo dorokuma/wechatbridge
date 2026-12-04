@@ -742,7 +742,7 @@ def _snapshot_grok_history_sizes(session_dir: str) -> dict:
     return out
 
 
-def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, history_offsets: dict | None = None) -> tuple:
+def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, history_offsets: dict | None = None, model: str = "") -> tuple:
     """Parse grok JSON output into (display_text, artifacts).
 
     Handles both success JSON ({text, sessionId, ...}) and error JSON
@@ -760,7 +760,7 @@ def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, h
     if data.get("type") == "error":
         msg = data.get("message", "unknown grok error")
         logger.warning("grok error: %s", msg)
-        return format_cli_error(msg, backend="grok"), []
+        return format_cli_error(msg, backend="grok", model=model), []
 
     display = data.get("text", "")
     session_id = data.get("sessionId", "")
@@ -887,7 +887,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         display, artifacts = await asyncio.to_thread(
-            _parse_grok_output, stdout_text, session_dir, t0, history_offsets
+            _parse_grok_output, stdout_text, session_dir, t0, history_offsets, model_name
         )
 
         # Failure detection: 非零退出一律视为失败（与 agy 行为对齐）；
@@ -904,7 +904,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
             artifacts = []
             # 已是 format_error|format_notice 气泡时禁止再 format_cli_error，
             # 否则 🔔 限流文案会被洗成 ❌ 执行失败，A 防护失效。
-            if not (isinstance(display, str) and is_bridge_formatted_reply(display)):
+            if display == EMPTY_REPLY or not (isinstance(display, str) and is_bridge_formatted_reply(display)):
                 raw_err = stderr_text or ("" if display == EMPTY_REPLY else display) or "process exited abnormally"
                 display = format_cli_error(raw_err, backend="grok", model=model_name)
 
@@ -941,7 +941,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
                 r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                 r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
                 r_display, r_artifacts = await asyncio.to_thread(
-                    _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets
+                    _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets, model_name
                 )
                 r_failed = retry_process.returncode != 0 or (
                     isinstance(r_display, str) and is_bridge_formatted_reply(r_display)
@@ -952,7 +952,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
                         retry_process.returncode, r_stderr_text,
                     )
                     r_artifacts = []
-                    if not (isinstance(r_display, str) and is_bridge_formatted_reply(r_display)):
+                    if r_display == EMPTY_REPLY or not (isinstance(r_display, str) and is_bridge_formatted_reply(r_display)):
                         raw_err = r_stderr_text or ("" if r_display == EMPTY_REPLY else r_display) or "process exited abnormally"
                         r_display = format_cli_error(raw_err, backend="grok", model=model_name)
                 if not r_failed:
@@ -1260,12 +1260,12 @@ async def handle_grok_slash_command(text: str) -> str | None:
         dirs = prefs.get("add_dirs", [])
         if resolved not in dirs:
             if len(dirs) >= MAX_ADD_DIRS:
-                return f"format_error('附加目录数量已达上限 ({MAX_ADD_DIRS})')"
+                return format_error(f"附加目录数量已达上限 ({MAX_ADD_DIRS})")
             dirs.append(resolved)
             prefs["add_dirs"] = dirs
             save_prefs(prefs)
         return (
-            format_ok('已记录工作目录', f'```\n{resolved}\n```\n\nℹ️ 当前引擎暂不支持额外工作目录，路径已记下备用。')
+            format_ok('已记录工作目录', f'```\n{resolved}\n```\n\n当前引擎暂不支持额外工作目录，路径已记下备用。')
         )
 
     if cmd == "/agents":
