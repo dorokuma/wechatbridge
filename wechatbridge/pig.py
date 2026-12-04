@@ -1150,7 +1150,7 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
         if process.returncode != 0 and not failed and not display:
             failed = True
             err_src = stderr_text or "process exited abnormally"
-            display = format_cli_error(err_src, backend="pig")
+            display = format_cli_error(err_src, backend="pig", model=PIG_MODEL_ID)
             artifacts = []
 
         # Single self-heal retry: --continue failed because the recorded
@@ -1210,7 +1210,8 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
                     if retry_process.returncode != 0 and not r_failed and not r_display:
                         r_failed = True
                         r_display = format_cli_error(
-                            r_stderr_text or "process exited abnormally", backend="pig"
+                            r_stderr_text or "process exited abnormally",
+                            backend="pig", model=PIG_MODEL_ID,
                         )
                         r_artifacts = []
                     # Same non-empty success criterion as the normal

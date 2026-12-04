@@ -850,6 +850,8 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         )
         first = True
     prefs = load_prefs()
+    # Effective model name shown to the user if this turn hits a quota error.
+    model_name = prefs.get("model", "")
     persona_content = _read_persona(session_dir)
     safe_prompt = _sanitize_prompt_at_paths(prompt, session_dir)
     cmd = _build_grok_command(safe_prompt, prefs, first, persona_content)
@@ -904,7 +906,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
             # 否则 🔔 限流文案会被洗成 ❌ 执行失败，A 防护失效。
             if not (isinstance(display, str) and is_bridge_formatted_reply(display)):
                 raw_err = stderr_text or ("" if display == EMPTY_REPLY else display) or "process exited abnormally"
-                display = format_cli_error(raw_err, backend="grok")
+                display = format_cli_error(raw_err, backend="grok", model=model_name)
 
         # Fallback: if --continue failed because no session was found,
         # retry once without --continue (fresh session).
@@ -952,7 +954,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
                     r_artifacts = []
                     if not (isinstance(r_display, str) and is_bridge_formatted_reply(r_display)):
                         raw_err = r_stderr_text or ("" if r_display == EMPTY_REPLY else r_display) or "process exited abnormally"
-                        r_display = format_cli_error(raw_err, backend="grok")
+                        r_display = format_cli_error(raw_err, backend="grok", model=model_name)
                 if not r_failed:
                     mark_initialized(session_dir, backend="grok")
                 elapsed = time.time() - t0

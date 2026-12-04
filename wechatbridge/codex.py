@@ -767,6 +767,9 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
             first = True
 
     prefs = load_prefs()
+    # Effective model name shown to the user if this turn hits a quota error.
+    # Kept as a plain string — format_cli_error does no disk I/O of its own.
+    model_name = prefs.get("model", "")
     # 验证并规范化 add_dirs，确保命令构建与 fallback 扫描使用同一批目录
     validated_add_dirs = _resolve_add_dirs(prefs.get("add_dirs"), session_dir)
     prefs["add_dirs"] = validated_add_dirs
@@ -843,7 +846,7 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
             # display；仅当非结构化非零退出才用 stderr 兜底格式化。
             if not parse_failed:
                 raw_err = stderr_text or ("" if display == EMPTY_REPLY else display) or "process exited abnormally"
-                display = format_cli_error(raw_err, backend="codex")
+                display = format_cli_error(raw_err, backend="codex", model=model_name)
 
         # 防线二（失败后降级重试）：resume 退出码非 0 且结构化错误匹配
         # 明确的 session 不存在语义时，清状态按首轮重试一次。
@@ -903,7 +906,7 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
                     r_artifacts = []
                     if not r_parse_failed:
                         raw_err = r_stderr_text or ("" if r_display == EMPTY_REPLY else r_display) or "process exited abnormally"
-                        r_display = format_cli_error(raw_err, backend="codex")
+                        r_display = format_cli_error(raw_err, backend="codex", model=model_name)
                 if not r_failed:
                     mark_initialized(session_dir, backend="codex")
                     if r_thread_id:
@@ -969,7 +972,7 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.codex_binary_path):
             logger.error("CLI binary not found for %s: %s", "codex", e)
-            return format_cli_error("command not found", backend="codex"), []
+            return format_cli_error("command not found", backend="codex", model=model_name), []
         logger.exception("Unexpected error running codex: %s", e)
         return format_error(
             "执行出错",

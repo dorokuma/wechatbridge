@@ -24,6 +24,7 @@ from .ilink import SendResult, ILinkClient, send_succeeded
 from .runner_common import (
     KNOWN_BACKENDS,
     MAX_ADD_DIRS,
+    QUOTA_TITLES,
     _live_key_in_path_names,
     _redact_live_key,
     _sanitize_prompt_at_paths,
@@ -630,8 +631,11 @@ async def _run_llm_with_guard(
         # Long-term third-party / account quota is never retryable: a 30s
         # "正在重试" loop on an exhausted quota is pure waste. Force zero
         # retries regardless of a (mis)configured quota_retry_max.
-        if kind == "quota" and (
-            "**当前模型额度已用尽**" in reply or "**额度已用尽**" in reply
+        # Any bridge-formatted quota title (see QUOTA_TITLES) is never
+        # retryable — cover all of them, not just a hardcoded subset, so a new
+        # title cannot silently re-enable the wasteful retry loop.
+        if kind == "quota" and any(
+            f"**{title}**" in reply for title in QUOTA_TITLES
         ):
             kind_retry_max = 0
         logger.warning(

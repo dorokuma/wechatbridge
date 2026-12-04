@@ -1389,6 +1389,7 @@ QUOTA_TITLES = (
     "额度相关",
     "额度已用尽",
     "当前模型额度已用尽",
+    "当前账号额度已用尽",
 )
 THROTTLE_TITLES = RETRYABLE_THROTTLE_TITLES + QUOTA_TITLES
 
@@ -1802,11 +1803,15 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
     return "unknown"
 
 
-def format_cli_error(raw_message: str, *, backend: str = "") -> str:
+def format_cli_error(raw_message: str, *, backend: str = "", model: str = "") -> str:
     """Map backend stderr/JSON error text into a short Chinese user reply.
 
     Never put English raw blobs or internal path/env names into user text.
     Details stay in the server log only.
+
+    ``model`` is the effective model name of the current turn (passed by the
+    backend runner). It is a pure string input: no preference/disk lookup is
+    performed here, so callers that omit it keep the account-level wording.
     """
     raw = clean_output(raw_message or "") or "未知错误"
     category = _classify_cli_error(raw, backend=backend)
@@ -1856,14 +1861,38 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
             "本次输入参数有误，请检查内容后重试。",
         )
 
-    # --- third-party quota: long-term, zero retry ---------------------------------
-    if category == "third_party_quota":
+    # --- third-party / account quota: long-term, zero retry -----------------------
+    # Generic across all backends: the title names the exhausted scope (model
+    # vs account) and the body names the exact backend/model plus the action
+    # that backend actually supports (dsh has no /models).
+    if category in ("third_party_quota", "quota"):
         reset_hint = _extract_reset_hint_cn(raw)
         reset_part = f"（{reset_hint}）" if reset_hint else ""
+        backend_name = (backend or "").strip()
+        model_name = (model or "").strip()
+        if model_name:
+            title = "当前模型额度已用尽"
+        elif not backend_name and not reset_hint:
+            title = "额度已用尽"
+        else:
+            title = "当前账号额度已用尽"
+        if backend_name and model_name:
+            exhausted = f"当前 `{backend_name}` 模型 `{model_name}` 配额已达上限"
+        elif model_name:
+            exhausted = f"当前模型 `{model_name}` 配额已达上限"
+        elif backend_name:
+            exhausted = f"当前 `{backend_name}` 账号配额已达上限"
+        else:
+            exhausted = "当前账号或模型配额已达上限"
+        if category == "third_party_quota":
+            action = "发送 `/models` 切换至 Gemini 或其他模型，或发送 `/backend` 切换引擎。"
+        elif backend_name.lower() == "dsh":
+            action = "请稍后再试，或发送 `/backend` 切换其他引擎。"
+        else:
+            action = "发送 `/models` 切换其他模型，或发送 `/backend` 切换引擎。"
         return format_notice(
-            "当前模型额度已用尽",
-            "第三方模型配额已达上限" + reset_part + "。\n"
-            "发送 `/models` 切换至 Gemini 系列模型即可立即继续使用。",
+            title,
+            f"{exhausted}{reset_part}。\n{action}",
         )
 
     # --- throttle / quota (🟡 notice style) ----------------------------------------
@@ -1884,17 +1913,6 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
             "助手通道繁忙",
             "上游暂时限流或繁忙，请稍等片刻再试。",
         )
-
-    if category == "quota":
-        reset_hint = _extract_reset_hint_cn(raw)
-        if reset_hint:
-            detail = (
-                f"当前账号或模型配额已达上限（{reset_hint}）。\n"
-                "可发送 `/models` 切换模型或 `/backend` 切换引擎。"
-            )
-        else:
-            detail = "当前额度或配额受限，请稍后再试，或发送 `/models` / `/backend` 切换。"
-        return format_notice("额度已用尽", detail)
 
     if category == "network":
         return format_error("网络错误", "连不上服务，请检查网络后重试。")

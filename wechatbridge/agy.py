@@ -399,7 +399,7 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                                 "模型响应超时",
                                 "模型响应超时，自动重试仍超时。请稍后重试或简化指令。",
                             ), []
-                        return format_cli_error(stderr_text, backend="agy"), []
+                        return format_cli_error(stderr_text, backend="agy", model=model), []
                     except (asyncio.CancelledError, Exception):
                         await terminate_process(retry_process, graceful=False)
                         raise
@@ -431,12 +431,12 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                             "模型响应超时",
                             "模型响应超时，自动重试仍失败。请稍后重试或简化指令。",
                         ), []
-                    return format_cli_error(r_stderr_text or stderr_text, backend="agy"), []
-                return format_cli_error(stderr_text, backend="agy"), []
+                    return format_cli_error(r_stderr_text or stderr_text, backend="agy", model=model), []
+                return format_cli_error(stderr_text, backend="agy", model=model), []
             # Non-zero exit: never treat raw stdout as a normal success reply,
             # but preserve any valid non-sensitive artifacts already emitted.
             raw = stderr_text or stdout_text or display or "process exited abnormally"
-            return format_cli_error(raw, backend="agy"), artifacts
+            return format_cli_error(raw, backend="agy", model=model), artifacts
 
         # Success path only — never mark on ❌/🔔 error/throttle bubbles
         if first and display != EMPTY_REPLY and not is_bridge_formatted_reply(display):
@@ -477,7 +477,7 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.agy_binary_path):
             logger.error("CLI binary not found for %s: %s", "agy", e)
-            return format_cli_error("command not found", backend="agy"), []
+            return format_cli_error("command not found", backend="agy", model=model), []
         logger.exception("Unexpected error running agy: %s", e)
         return format_error(
             "执行出错",

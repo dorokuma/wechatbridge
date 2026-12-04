@@ -1542,7 +1542,7 @@ class TestFormatCliErrorRateQuota(unittest.TestCase):
 
     def test_quota_exceeded(self):
         out = self._fmt("You exceeded your current quota, please check billing")
-        self._assert_notice(out, "额度已用尽")
+        self._assert_notice(out, "当前账号额度已用尽")
         self.assertNotIn("助手通道繁忙", out)
 
     def test_bare_429_not_too_frequent(self):
@@ -6854,10 +6854,61 @@ class TestStyleBCardsAndQuotaFix(unittest.TestCase):
         )
         self.assertEqual(_classify_cli_error(raw), "third_party_quota")
         card = format_cli_error(raw)
-        self.assertIn("当前模型额度已用尽", card)
+        # No model passed (pure function: no disk I/O) -> account-level title.
+        self.assertIn("当前账号额度已用尽", card)
         self.assertIn("约 5 天 22 小时后重置", card)
         self.assertIn("Gemini", card)
         self.assertNotIn("Resets in", card)  # no raw English leak
+        self.assertEqual(classify_upstream_failure(card), "quota")
+
+    def test_generic_quota_agy_third_party_with_model(self):
+        """agy third-party quota names backend + model + reset + Gemini hint."""
+        from wechatbridge.runner_common import (
+            classify_upstream_failure, format_cli_error, is_upstream_quota_reply,
+        )
+        raw = (
+            'Third-party quota reached. Please switch to Gemini models... '
+            'Resets in 142h4m22s. AGY_ERROR: {"short_error":'
+            '"RESOURCE_EXHAUSTED (code 429): quota"}'
+        )
+        card = format_cli_error(
+            raw, backend="agy", model="claude-opus-5-5-medium"
+        )
+        self.assertIn("**当前模型额度已用尽**", card)
+        self.assertIn("`agy`", card)
+        self.assertIn("`claude-opus-5-5-medium`", card)
+        self.assertIn("约 5 天 22 小时后重置", card)
+        self.assertIn("Gemini", card)
+        self.assertNotIn("Resets in", card)
+        self.assertTrue(is_upstream_quota_reply(card))
+        self.assertEqual(classify_upstream_failure(card), "quota")
+
+    def test_generic_quota_codex_with_model(self):
+        """codex generic quota names backend + model, no third-party/Gemini copy."""
+        from wechatbridge.runner_common import (
+            classify_upstream_failure, format_cli_error,
+        )
+        card = format_cli_error(
+            "You exceeded your current quota", backend="codex", model="o3"
+        )
+        self.assertIn("当前模型额度已用尽", card)
+        self.assertIn("`codex`", card)
+        self.assertIn("`o3`", card)
+        self.assertIn("/models", card)
+        self.assertNotIn("第三方", card)
+        self.assertNotIn("Gemini", card)
+        self.assertEqual(classify_upstream_failure(card), "quota")
+
+    def test_generic_quota_dsh_without_model(self):
+        """dsh (no /models) quota hints only /backend, never /models."""
+        from wechatbridge.runner_common import (
+            classify_upstream_failure, format_cli_error,
+        )
+        card = format_cli_error("quota exceeded", backend="dsh")
+        self.assertIn("当前账号额度已用尽", card)
+        self.assertIn("`dsh`", card)
+        self.assertIn("/backend", card)
+        self.assertNotIn("/models", card)
         self.assertEqual(classify_upstream_failure(card), "quota")
 
 
