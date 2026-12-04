@@ -8527,6 +8527,42 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         tid = conn.execute("SELECT id FROM turns LIMIT 1").fetchone()[0]
         self.assertEqual(self.ms.forget_turns([tid], conn), 1)
 
+    def test_half_migrated_fts_shadow_rebuild_and_wipe(self):
+        """Oracle should-fix 1: a db that already has FTS DDL + history but
+        an empty shadow index must self-heal on get_connection so wipe/forget
+        never raise 'database disk image is malformed'."""
+        if not self.ms.probe_fts5_trigram():
+            self.skipTest("FTS5 trigram unavailable in this SQLite build")
+        db = os.path.join(self.td.name, "half_migrated.db")
+        # Build the残留 directly: full base schema + historical turns and an
+        # FTS virtual table, but NO triggers / shadow index yet (a prior
+        # migration that created the DDL and stopped before the rebuild).
+        raw = sqlite3.connect(db)
+        raw.executescript(self.ms._SCHEMA_SQL)
+        raw.execute("PRAGMA user_version=1")
+        raw.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('epoch','1')")
+        raw.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) "
+            "VALUES(?,1,'半迁移历史','回复')", (time.time(),))
+        raw.execute(
+            "CREATE VIRTUAL TABLE turns_fts USING fts5("
+            "user_text, reply_text, content='turns', content_rowid='id', tokenize='trigram')"
+        )
+        raw.commit()
+        raw.close()
+        self.ms.close_all_memory_connections()
+        # Reopen: _migrate sees FTS DDL + history, runs integrity-check, and
+        # rebuilds the shadow index so wipe must succeed without 'malformed'.
+        conn2 = self.ms.get_connection(db)
+        self.ms.wipe_memory(conn2)
+        self.assertEqual(conn2.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        # A subsequent forget on fresh history must also work.
+        conn2.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) "
+            "VALUES(?,1,'新的历史','回复')", (time.time(),))
+        tid = conn2.execute("SELECT id FROM turns LIMIT 1").fetchone()[0]
+        self.assertEqual(self.ms.forget_turns([tid], conn2), 1)
+
     def test_epoch_floors_keyed_by_db_path_not_instance(self):
         """Oracle M2: A instance floor must never leak into B's connection."""
         db_a = os.path.join(self.td.name, "floor_a.db")
@@ -8539,11 +8575,10 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         self.ms.reset_epoch_floor()
         with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: db_a):
             floor_a = self.ms.bump_epoch_floor("instA")
-        # B connection must see B's persisted epoch (1), not A's floor.
+        # B connection must see EXACTLY B's persisted epoch (1), not A's floor.
+        self.assertEqual(self.ms.current_epoch(ca), floor_a)
         self.assertEqual(self.ms.current_epoch(cb), self.ms.get_epoch(cb))
         self.assertLess(self.ms.current_epoch(cb), floor_a)
-        # A's own connection sees the raised floor.
-        self.assertGreaterEqual(self.ms.current_epoch(ca), floor_a - 1)
 
     def test_redact_sensitive_text_live_key_and_paths(self):
         from wechatbridge import security as sec
@@ -8697,8 +8732,10 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
                           epoch_boundary=False)
         self.mm._post_run_hook(rec3)
         self.assertEqual(self.ms.current_epoch(), before + 1)
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        # Drain the async persist job before inspecting the persisted epoch.
         await shutdown_background(timeout=0.5)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(conn), before + 1)
 
     def test_recall_trigram_threshold_and_epoch_exclusion(self):
         from wechatbridge.prompting import PromptContext
@@ -8839,20 +8876,52 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - t0, 0.5)
         await pr.shutdown_background(timeout=0.2)
 
-    def test_stale_payload_does_not_roll_back_epoch(self):
-        """Oracle M2: a delayed/reordered ingest payload with an older epoch
-        must not roll the persisted epoch backwards (max(db, target))."""
-        from wechatbridge.postrun import TurnRecord, start_background_worker, shutdown_background
+    async def test_stale_payload_does_not_roll_back_epoch(self):
+        """Oracle M2: a delayed/reordered persist job with an older target
+        must not roll the persisted epoch backwards (max(db, target)). Also
+        cover cold-start /new -> ingest -> restart keeping epoch >= 2."""
+        from wechatbridge.postrun import start_background_worker, shutdown_background
         self.ms.reset_epoch_floor()
-        self.ms.set_meta("epoch", "7")
-        payload = {
-            "epoch": 2, "user_text": "陈旧载荷", "reply_text": "",
-            "media": (), "instance": "default", "dedup_key": None,
-            "backend": "agy", "model": "", "status": "ok",
-            "continued": False, "send_ok": True, "artifacts": "[]",
-        }
-        self.mm._ingest_turn_sync(payload)
-        self.assertEqual(self.ms.get_epoch(self.ms.get_connection()), 7)
+        start_background_worker(maxsize=8)
+        conn = self.ms.get_connection()
+        self.ms.set_meta("epoch", "7", conn)
+        # Directly exercise the worker-side floor persister: a stale target 2
+        # must leave the persisted 7 untouched.
+        self.mm._persist_epoch_floor(2)
+        self.assertEqual(self.ms.get_epoch(conn), 7)
+        # Cold-start /new -> ingest -> restart: with NO persisted epoch yet,
+        # a /new advances the in-process floor to 2; the following turn must
+        # persist that floor into the db. After a restart (reset floor +
+        # seed from the db) the epoch must stay >= 2, never roll back to 1.
+        cold_root = os.path.join(self.td.name, "cold_root")
+        cold_db = os.path.join(cold_root, "memory.db")
+        self.ms.init_db(cold_db)
+        cold_conn = self.ms.get_connection(cold_db)
+        self.assertEqual(self.ms.get_epoch(cold_conn), 1)  # fresh db
+        self.ms.reset_epoch_floor()
+        with mock.patch.object(self.ms, "db_path_for_instance", lambda instance=None: cold_db), \
+             mock.patch.object(self.ms, "memory_dir", lambda instance=None: cold_root):
+            cold_floor = self.ms.bump_epoch_floor("default")  # /new -> 2
+            self.assertEqual(cold_floor, 2)
+            payload = {
+                "epoch": None, "user_text": "冷启动对话", "reply_text": "答复",
+                "media": (), "instance": "default", "dedup_key": None,
+                "backend": "agy", "model": "", "status": "ok",
+                "continued": False, "send_ok": True, "artifacts": "[]",
+            }
+            self.mm._ingest_turn_sync(payload)
+        # Ingest persisted the floor >= 2 and stamped the turn with it.
+        self.assertGreaterEqual(self.ms.get_epoch(cold_conn), 2)
+        self.assertGreaterEqual(cold_conn.execute(
+            "SELECT epoch FROM turns LIMIT 1").fetchone()[0], 2)
+        # Restart: drop the in-process floor and re-seed from the db only.
+        self.ms.close_all_memory_connections()
+        self.ms.reset_epoch_floor()
+        self.ms.seed_epoch_floor(cold_db)
+        restarted = self.ms.get_connection(cold_db)
+        self.assertGreaterEqual(self.ms.current_epoch(restarted), 2)
+        self.assertGreaterEqual(self.ms.get_epoch(restarted), 2)
+        await shutdown_background(timeout=0.5)
 
     def test_close_all_connections_invalidates_other_threads(self):
         """Reviewer #2: a thread whose cached conn was closed by teardown must
@@ -9036,8 +9105,10 @@ class TestV118MemorySlashAndE2ECommit3(unittest.IsolatedAsyncioTestCase):
         rec = records[-1]
         self.assertTrue(rec.is_control_cmd)
         self.assertTrue(rec.consumed_pending_confirm)
-        await asyncio.sleep(0.05)
-        self.assertEqual(self.ms.get_connection().execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        await shutdown_background(timeout=0.5)
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(conn), 1)
 
     async def test_memory_wipe_cancel_word_not_ingested(self):
         from wechatbridge.postrun import start_background_worker, shutdown_background
@@ -9058,8 +9129,10 @@ class TestV118MemorySlashAndE2ECommit3(unittest.IsolatedAsyncioTestCase):
         rec = records[-1]
         self.assertTrue(rec.is_control_cmd)
         self.assertTrue(rec.consumed_pending_confirm)
-        await asyncio.sleep(0.05)
-        self.assertEqual(self.ms.get_connection().execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        await shutdown_background(timeout=0.5)
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(conn), 1)
 
     async def test_memory_wipe_cancel_by_media_s3(self):
         from wechatbridge.postrun import start_background_worker, shutdown_background
@@ -9083,10 +9156,12 @@ class TestV118MemorySlashAndE2ECommit3(unittest.IsolatedAsyncioTestCase):
         rec = records[-1]
         self.assertTrue(rec.is_control_cmd)
         self.assertTrue(rec.consumed_pending_confirm)
-        await asyncio.sleep(0.05)
+        await shutdown_background(timeout=0.5)
         # S3: post-run hook short-circuits on consumed_pending_confirm so the
         # cancelling media never reaches the store.
-        self.assertEqual(self.ms.get_connection().execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        conn = self.ms.get_connection()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.ms.get_epoch(conn), 1)
 
     async def test_off_state_slash_cards_and_help_zero_change(self):
         from wechatbridge.agy import _cmd_help
@@ -9240,16 +9315,35 @@ class TestV118MemorySlashAndE2ECommit3(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(p.stop)
         # gate_and_run and _run_llm_with_guard are REAL so recall is assembled
         # on the real path; only the CLI backend (_run_llm) is faked.
+        # Bounded polling instead of a fixed sleep: wait until the ingest job
+        # for each turn has actually landed before advancing the sequence.
+        async def _wait_until(predicate, what):
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if predicate():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail(f"timed out waiting for {what}")
+
+        conn = self.ms.get_connection()
         with mock.patch.object(self.mm, "_get_backend", return_value="agy"), \
              mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_llm)):
             await self.mm.process_message(self._client(), _msg("上海天气怎么样今天"))
-            await asyncio.sleep(0.08)
+            await _wait_until(
+                lambda: conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 1,
+                "first ingest")
             await self.mm.process_message(self._client(), _msg("/new"))
-            await asyncio.sleep(0.08)
+            # /new bumps the floor synchronously; its persist job is async.
+            # Poll until the persisted epoch lands before the next turn.
+            await _wait_until(lambda: self.ms.get_epoch(conn) >= 2,
+                              "epoch persist after /new")
             await self.mm.process_message(self._client(), _msg("上海天气怎么样"))
-            await asyncio.sleep(0.02)
+            await _wait_until(
+                lambda: conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 2,
+                "second ingest")
         self.assertTrue(any("可能相关的历史" in p for p in prompts),
                         f"no recall injected: {prompts}")
+        await shutdown_background(timeout=0.5)
 
 
 class TestV118DeployBackupScripts(unittest.TestCase):
@@ -9299,13 +9393,40 @@ class TestV118DeployBackupScripts(unittest.TestCase):
         self.assertIn("restore drill ok", proc.stdout)
 
     def test_snapshot_script_rejects_bad_instance(self):
-        """A path-traversal --instance must be rejected with non-zero."""
-        proc = subprocess.run(
-            ["python3", self.snapshot_py, "--instance", "../evil"],
-            capture_output=True, text=True,
+        """Reviewer #2: traversal (..) and leading-dash option injection must
+        both be rejected by the tightened --instance whitelist."""
+        for bad in ("../evil", "..", "-bad"):
+            with self.subTest(instance=bad):
+                proc = subprocess.run(
+                    ["python3", self.snapshot_py, f"--instance={bad}"],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("invalid --instance", proc.stderr)
+
+    def test_default_remote_dir_is_relative_and_no_literal_home(self):
+        """Reviewer #1/#2: with WECHATBRIDGE_DATA_ROOT unset, the rsync remote
+        path must be a relative .local/share/wechatbridge/<inst>/memory (so any
+        rsync version resolves it under the remote SSH user's HOME) with no
+        literal $HOME, and ssh must use the -- host separator."""
+        src = read_text(self.script)
+        self.assertIn('remote_dir=".local/share/wechatbridge/$inst/memory"', src)
+        self.assertNotIn("remote_dir='\"$HOME\"", src)
+        self.assertIn('ssh -- "$host" "$remote_cmd"', src)
+        # Execute the default-branch path assignment in a real bash shell and
+        # confirm the value fed to rsync has no literal $HOME and the expected
+        # relative form.
+        inst = "default"
+        probe = (
+            f"inst={inst}\n"
+            "remote_dir=\".local/share/wechatbridge/$inst/memory\"\n"
+            "printf '%s' \"$remote_dir\"\n"
         )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("invalid --instance", proc.stderr)
+        proc = subprocess.run(["bash", "-c", probe],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, ".local/share/wechatbridge/default/memory")
+        self.assertNotIn("$HOME", proc.stdout)
 
 
 def read_text(path):

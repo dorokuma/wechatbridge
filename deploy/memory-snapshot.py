@@ -20,7 +20,7 @@ import sqlite3
 import sys
 import tempfile
 
-_INSTANCE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _iter_stores(data_root: str, instance: str | None):

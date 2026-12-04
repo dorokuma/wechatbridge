@@ -18,7 +18,6 @@ if [[ -n "${WECHATBRIDGE_DATA_ROOT:-}" ]]; then
   DATA_ROOT="$WECHATBRIDGE_DATA_ROOT"
   REMOTE_DATA_ROOT_SET=1
 else
-  DATA_ROOT='"$HOME"/.local/share/wechatbridge'
   REMOTE_DATA_ROOT_SET=0
 fi
 SNAPSHOT_SCRIPT="${WECHATBRIDGE_SNAPSHOT_SCRIPT:-/opt/wechatbridge/deploy/memory-snapshot.py}"
@@ -73,7 +72,7 @@ PY
   return "$rc"
 }
 
-name_re='^[A-Za-z0-9._-]+$'
+name_re='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 failures=0
 
 for entry in $HOSTS_DEFAULT; do
@@ -94,14 +93,17 @@ for entry in $HOSTS_DEFAULT; do
     remote_dir="$DATA_ROOT/$inst/memory"
     remote_cmd="python3 $q_script --instance $q_inst --data-root $q_data_root"
   else
-    remote_dir='"$HOME"/.local/share/wechatbridge/'"$inst"'/memory'
+    # Unquoted relative path: every rsync version resolves it against the
+    # remote SSH user's $HOME (avoiding a literal $HOME that newer rsync
+    # treats as a relative path under the backup host's cwd).
+    remote_dir=".local/share/wechatbridge/$inst/memory"
     remote_cmd="python3 $q_script --instance $q_inst"
   fi
   dest="$BACKUP_ROOT/$host-$inst/$STAMP"
   echo "== $host:$inst -> $dest"
 
   # 1) Trigger the node-side online snapshot (VACUUM INTO, single file).
-  if ! ssh "$host" "$remote_cmd"; then
+  if ! ssh -- "$host" "$remote_cmd"; then
     echo "snapshot failed on $host:$inst" >&2
     failures=$((failures+1))
     continue

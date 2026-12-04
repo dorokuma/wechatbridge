@@ -339,6 +339,30 @@ def _migrate(conn: sqlite3.Connection, abs_path: str) -> None:
                             conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('rebuild')")
                     except sqlite3.Error:
                         pass
+                elif had_fts and has_fts:
+                    # Half-migrated db: FTS DDL already exists (possibly with
+                    # historical turns) but the shadow index is empty or was
+                    # deleted out-of-band. Run an integrity-check (oracle
+                    # should-fix 1) and rebuild whenever it mismatches/raises.
+                    # FTS5 external-content integrity-check cannot detect an
+                    # EMPTY index over existing content in every SQLite build,
+                    # yet the next DELETE trigger still raises "database disk
+                    # image is malformed"; a rebuild is idempotent and safe,
+                    # so apply it whenever this db has turns to index. This
+                    # keeps wipe_memory / forget_turns permanently safe.
+                    try:
+                        if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone():
+                            try:
+                                conn.execute(
+                                    "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')"
+                                )
+                            except sqlite3.DatabaseError:
+                                pass
+                            conn.execute(
+                                "INSERT INTO turns_fts(turns_fts) VALUES('rebuild')"
+                            )
+                    except sqlite3.Error:
+                        pass
             return
         # ver == 0: create schema. executescript() issues an implicit COMMIT,
         # so group the DDL into single script strings rather than nesting an

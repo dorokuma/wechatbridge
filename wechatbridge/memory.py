@@ -209,9 +209,15 @@ def _ingest_turn_sync(p: dict) -> None:
     count_media = 0
     try:
         base = store.ensure_memory_dirs(p["instance"])
-        store.init_db(os.path.join(base, "memory.db"))
-        conn = store.get_connection()
-        target_epoch = store.current_epoch()
+        db_path = os.path.join(base, "memory.db")
+        store.init_db(db_path)
+        conn = store.get_connection(db_path)
+        target_epoch = store.current_epoch(conn)
+        # Bind every write (including the epoch floor) to this payload's db
+        # path, so a cold-start /new followed by a turn persists its epoch
+        # and the value survives a restart without rolling back.
+        if target_epoch > store.get_epoch(conn):
+            store.set_meta("epoch", str(target_epoch), conn)
         session_dir = p.get("session_dir", "")
 
         dedup = p["dedup_key"]
