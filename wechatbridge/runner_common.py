@@ -2072,20 +2072,11 @@ def format_cli_error(raw_message: str, *, backend: str = "", model: str = "") ->
 
 
 def format_timeout_error(timeout: int, backend: str = "") -> str:
-    """User-facing timeout bubble for run_* TimeoutError branches.
-
-    dsh does not support ``/fast`` so its hint omits the fast-mode switch.
-    """
-    if (backend or "").strip().lower() == "dsh":
-        detail = (
-            f"超过 {timeout} 秒未完成，已终止本次任务。"
-            "建议将问题拆小后重试，或发送 `/new` 开启新对话。"
-        )
-    else:
-        detail = (
-            f"超过 {timeout} 秒未完成，已终止本次任务。"
-            "建议将问题拆小后重试，或发送 `/fast` 切换快速模式、`/new` 开启新对话。"
-        )
+    """User-facing timeout bubble for run_* TimeoutError branches."""
+    detail = (
+        f"超过 {timeout} 秒未完成，已终止本次任务。"
+        "建议将问题拆小后重试，或发送 `/new` 开启新对话。"
+    )
     return format_error("处理超时", detail)
 
 
@@ -2283,7 +2274,7 @@ def switch_backend_prefs(prefs: dict, new_backend: str) -> tuple[str, str]:
 def update_active_prefs(**fields) -> dict:
     """Load prefs, update top-level fields, mirror into current backend memory, save.
 
-    Use for /model, /fast, /planning and any backend-scoped preference change.
+    Use for /model, /planning and any backend-scoped preference change.
     Unknown keys are still written to the top level (e.g. add_dirs) but only
     model/effort/mode are mirrored into by_backend.
     """

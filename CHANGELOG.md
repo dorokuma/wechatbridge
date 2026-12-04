@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-04
+
+### Removed
+
+- **移除 `/fast` 快速模式快捷开关**：删除五个后端（agy / grok / codex / pig / dsh）的 `/fast` 命令与 `/help` 条目，以及 `/status` 状态面板、`format_timeout_error` 超时提示与两份 README 中的「快速模式」文案，避免误导用户。底层 `prefs["effort"]` 字段保留不动，`/model o3:low`、`/model gemini-web/gemini-4-neon:low` 等内联档位与存量 `prefs.json` 继续可用；需低推理开销时改由 `/model` 直接选择模型档位。
+
 ## [1.14.0] - 2026-12-04
 
 ### Added

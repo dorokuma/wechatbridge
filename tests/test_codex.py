@@ -677,11 +677,13 @@ class TestCodexSlash(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_parse_codex_models(""), [])
         self.assertEqual(_parse_codex_models("{}"), [])
 
-    async def test_fast_and_planning(self):
+    async def test_fast_passthrough_and_planning(self):
         from wechatbridge.codex import handle_codex_slash_command
         from wechatbridge.runner_common import load_prefs
-        await handle_codex_slash_command("/fast")
-        self.assertEqual(load_prefs()["effort"], "low")
+        # /fast is no longer a bridge-internal switch: it passes through (None)
+        # and must not mutate the preserved effort field.
+        self.assertIsNone(await handle_codex_slash_command("/fast"))
+        self.assertEqual(load_prefs()["effort"], "")
         await handle_codex_slash_command("/planning")
         self.assertEqual(load_prefs()["mode"], "plan")
 

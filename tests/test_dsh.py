@@ -702,9 +702,11 @@ class TestDshSlashCommands(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(load_memory(), [])
 
     async def test_model_commands_not_supported(self):
-        for cmd in ("/model gemini-3", "/models", "/fast", "/planning", "/persona hi", "/add-dir /tmp", "/agents"):
+        for cmd in ("/model gemini-3", "/models", "/planning", "/persona hi", "/add-dir /tmp", "/agents"):
             out = await self._handle(cmd)
             self.assertIn("不支持", out, cmd)
+        # /fast is no longer a bridge-internal switch; it passes through to dsh.
+        self.assertIsNone(await self._handle("/fast"))
 
     async def test_dangerous_rejected(self):
         for cmd in ("/exit", "/quit", "/logout"):

@@ -848,7 +848,6 @@ def _cmd_status() -> str:
             model = _PID
         except (ImportError, ModuleNotFoundError):
             pass
-    fast = "开启" if prefs.get("effort") == "low" else "关闭"
     planning = "开启" if prefs.get("mode") == "plan" else "关闭"
     try:
         add_dirs_n = len(prefs.get("add_dirs") or [])
@@ -865,7 +864,7 @@ def _cmd_status() -> str:
     detail = (
         f"- 引擎: `{backend}`\n"
         f"- 模型: `{model}`\n"
-        f"- 快速模式: {fast} · 规划模式: {planning}\n"
+        f"- 规划模式: {planning}\n"
         f"- 额外目录: {add_dirs_n} · 工作区: `{workspace}`\n"
         f"- 待发队列: {backlog} 条\n"
         f"- 防抖: 文字 {config.batch_debounce_text_s}s / 媒体 {config.batch_debounce_media_s}s "

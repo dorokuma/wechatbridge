@@ -266,7 +266,7 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
     # --dangerously-skip-permissions 保留：可信小圈子用户需 agy 能自动调工具，风险由服务层(root)+输入来源(可信用户)承担
     # NOTE: effort 归并进已知家族的模型名后缀（canonical_agy_model 白名单）；
     #       未知模型不造后缀、effort 不落 flag（canonical_agy_model 已 warn）。
-    #       例外：无 model 只设 effort（如未设模型直接 /fast）时透传 --effort，
+    #       例外：无 model 只设 effort（如存量 prefs.json 仅含 effort）时透传 --effort，
     #       由 agy 作用于其会话默认模型——这是 effort-only 唯一的可达路径。
     cmd = [config.agy_binary_path, "--dangerously-skip-permissions"]
     prefs = load_prefs()
@@ -575,7 +575,6 @@ def _cmd_help() -> str:
         "",
         "**对话控制**",
         "- `/clear` 或 `/new` — 重置对话（开始新会话）",
-        "- `/fast` — 开启/关闭**快速模式**（回答更快，思考更少，可带 on/off）",
         "- `/planning` — 开启/关闭**规划模式**（先想清楚再动手，可带 on/off）",
         "",
         "**工具**",
@@ -696,17 +695,6 @@ def _cmd_clear() -> str:
 
 
 _OFF_ARGS = frozenset({"off", "0", "false", "no", "normal", "default", "reset", "clear", "agent"})
-
-
-def _cmd_fast(args: str = "") -> str:
-    """Handle /fast [on|off]: set effort=low or toggle off (scoped to current backend)."""
-    sub = (args or "").strip().lower()
-    prefs = load_prefs()
-    if sub in _OFF_ARGS or (not sub and prefs.get("effort") == "low"):
-        update_active_prefs(effort="")
-        return format_switch_ok('已关闭快速模式', 'agy', format_model_label(prefs.get('model', '')))
-    update_active_prefs(effort="low")
-    return format_switch_ok('已开启快速模式', 'agy', format_model_label(prefs.get('model', '')))
 
 
 def _cmd_planning(args: str = "") -> str:
@@ -869,9 +857,6 @@ async def handle_slash_command(text: str) -> str | None:
 
     if cmd in ("/clear", "/new"):
         return _cmd_clear()
-
-    if cmd == "/fast":
-        return _cmd_fast(args)
 
     if cmd == "/planning":
         return _cmd_planning(args)
