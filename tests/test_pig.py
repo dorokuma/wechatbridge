@@ -417,7 +417,7 @@ class TestParsePigOutput(_PigTestBase):
         })
         display, artifacts, failed, err = self._parse(stdout)
         self.assertTrue(failed)
-        self.assertIn("🔔", display)
+        self.assertIn("🟡", display)
 
     def test_rc0_auth_401(self):
         stdout = json.dumps({
@@ -761,7 +761,7 @@ class TestRunPigIntegration(_PigTestBase):
 
     def test_rc0_error_reply_classified(self):
         display, _ = self._run("hi", _uid("err"), mode="rate_limit_rc0")
-        self.assertIn("🔔", display)
+        self.assertIn("🟡", display)
 
     def test_continue_self_heal(self):
         import asyncio

@@ -205,13 +205,13 @@ class TestParseCodexOutput(unittest.TestCase):
 
     def test_turn_failed(self):
         display, artifacts, _, parse_failed = self._parse("codex_turn_failed.jsonl")
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(artifacts, [])
         self.assertTrue(parse_failed)             # 结构化错误 -> parse_failed
 
     def test_error_event(self):
         display, artifacts, _, parse_failed = self._parse("codex_error.jsonl")
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(artifacts, [])
         self.assertTrue(parse_failed)             # 结构化错误 -> parse_failed
 
@@ -781,7 +781,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
 
     def test_fail_first_returns_error(self):
         display, artifacts = self._run("hi", mode="fail_first")
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(artifacts, [])
 
     def test_timeout(self):
@@ -827,7 +827,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         # 限流最终用户文案用 🔔（不是 ❌）。
         log = os.path.join(self.td, "inv-turn-fail.log")
         display, _ = self._run("again", mode="resume_turn_fail", log_path=log)
-        self.assertTrue(display.startswith("🔔"), msg=display[:80])
+        self.assertTrue(display.startswith("🟡"), msg=display[:80])
         self.assertIn("**请求较多**", display)
         # 旧 thread_id 保留
         self.assertEqual(_read_tid(sd), old_tid)
@@ -844,7 +844,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(old_tid)
         log = os.path.join(self.td, "inv-miss-cred.log")
         display, _ = self._run("again", mode="resume_missing_credentials", log_path=log)
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         # 旧 thread_id 保留（不得误清，否则会丢失可续轮的会话）
         self.assertEqual(_read_tid(sd), old_tid)
         # 只运行一次（无降级重试）
@@ -860,7 +860,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(old_tid)
         log = os.path.join(self.td, "inv-file-nf.log")
         display, _ = self._run("again", mode="resume_file_not_found", log_path=log)
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(_read_tid(sd), old_tid)
         with open(log, "r", encoding="utf-8") as f:
             self.assertEqual(len([l for l in f.read().splitlines() if l.strip()]), 1)
@@ -874,7 +874,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(old_tid)
         log = os.path.join(self.td, "inv-perm-den.log")
         display, _ = self._run("again", mode="resume_permission_denied", log_path=log)
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(_read_tid(sd), old_tid)
         with open(log, "r", encoding="utf-8") as f:
             self.assertEqual(len([l for l in f.read().splitlines() if l.strip()]), 1)
@@ -883,7 +883,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         # 首轮普通 turn.failed（模型过载）：返回 ❌ 错误，不 fallback（本就是首轮），
         # 不写 thread_id。
         display, artifacts = self._run("hi", mode="turn_fail")
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(artifacts, [])
         sd = get_session_dir()
         self.assertFalse(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
@@ -905,7 +905,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
     def test_structured_turn_failed_exit0_no_persist(self):
         # 零退出但结构化 turn.failed：仍判定为失败，且不落盘 thread_id。
         display, artifacts = self._run("hi", mode="ok_turn_failed")
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(artifacts, [])
         sd = get_session_dir()
         self.assertFalse(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
@@ -914,7 +914,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
     def test_structured_error_event_exit0_no_persist(self):
         # 零退出但结构化 error 事件：仍判定为失败，且不落盘 thread_id。
         display, artifacts = self._run("hi", mode="ok_error")
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(artifacts, [])
         sd = get_session_dir()
         self.assertFalse(os.path.isfile(os.path.join(sd, ".codex_thread_id")))
@@ -1171,7 +1171,7 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
     def test_fallback_scan_not_on_failure(self):
         """Fallback scan must NOT run when process fails."""
         display, artifacts = self._run("hi", mode="fail_first")
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(artifacts, [])
 
     def test_fallback_scan_not_on_timeout(self):
@@ -1368,11 +1368,11 @@ class TestCodexEnvOverride(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
             display, artifacts = await codex_mod.run_codex("   ")
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
         self.assertEqual(artifacts, [])
         self.assertEqual(launched, [])  # 进程未启动
         # 空 prompt 在 ensure_codex_dir/session 副作用前被拒绝
-        self.assertTrue(display.startswith("❌"))
+        self.assertTrue(display.startswith("🔴"))
 
 
 def _rmtree(path):

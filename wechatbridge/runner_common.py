@@ -63,6 +63,11 @@ _HTTP_429_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*429\b")
 _STALLED_RE = re.compile(r"\bstalled for \d+\s*s")
 _HTTP_5XX_NET_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*(?:502|503|522)\b")
 _HTTP_5XX_TIMEOUT_RE = re.compile(r"(?:status|code|http)\s*[:=]?\s*(?:504|524)\b")
+# Quota reset hints: "third-party quota reached … Resets in 142h4m22s."
+_THIRD_PARTY_QUOTA_RE = re.compile(r"third[-\s]?party\s+quota", re.IGNORECASE)
+_QUOTA_REACHED_RE = re.compile(r"quota\s+reached", re.IGNORECASE)
+_RESETS_IN_RE = re.compile(r"\bresets\s+in\s+(\d+[dhms](?:\d+[dhms])*)", re.IGNORECASE)
+_RESET_PART_RE = re.compile(r"(\d+)([dhms])")
 # Shared by agy.py / dsh.py and grok.py / codex.py respectively.
 _MD_FILE_LINK_EXTRACT_RE = re.compile(
     r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\((?:file:///|/|\.\.?/)(?:[^()\s]|\([^()\s]*\))+\)"
@@ -1363,12 +1368,17 @@ def clean_output(text: str) -> str:
 
 # Shown when backend returns successfully but with no display text.
 # Empty output after a successful run is, in practice, an exhausted-quota
-# signal (agy/grok/codex CLI stay exit-0 and just print nothing) — say so
-# explicitly instead of the confusing "no text reply" phrasing.
-EMPTY_REPLY = "🔔 对话额度已用尽\n\n后端没有返回任何内容，通常是本账号的对话额度/用量已耗尽。请稍后再试或联系管理员确认额度。"
+# signal (agy/grok/codex CLI stay exit-0 and just print nothing) — phrased
+# objectively here (could be quota or a dropped connection) and rendered as a
+# standard style-B card so it satisfies `is_bridge_formatted_reply`.
+EMPTY_REPLY = (
+    "🟡 **未收到助手回复**\n"
+    "> 后端未返回内容，可能是额度耗尽或连接中断。\n"
+    "> 请稍后重试，或发送 `/new` 开启新对话。"
+)
 
 
-# Titles used for upstream throttle / quota user replies (🔔 notice style).
+# Titles used for upstream throttle / quota user replies (🟡 notice style).
 # Keep in sync with format_cli_error branches and is_upstream_throttle_reply.
 # Short-window throttle (retryable by default) vs account/daily quota (no spam retry).
 RETRYABLE_THROTTLE_TITLES = (
@@ -1377,49 +1387,111 @@ RETRYABLE_THROTTLE_TITLES = (
 )
 QUOTA_TITLES = (
     "额度相关",
+    "额度已用尽",
+    "当前模型额度已用尽",
 )
 THROTTLE_TITLES = RETRYABLE_THROTTLE_TITLES + QUOTA_TITLES
 
-# Header of format_error / format_notice: "❌ **title** ❌" or "🔔 **title** 🔔"
+# Header of style-B cards. Only the single leading colour dot is permitted
+# (no double-wrapped emoji). The optional `· detail` inline tail is produced
+# by format_ok(inline=True). Deliberately strict: a free-text model reply such
+# as "❌ something looks off..." or "🔴 普通文字" must NOT match.
 _BRIDGE_BUBBLE_HEADER_RE = re.compile(
-    r"^(?P<mark>[❌🔔])\s+\*\*[^*]+?\*\*\s+(?P=mark)\s*$"
+    r"^(?P<mark>[🔴🟡])\s+\*\*[^*]+?\*\*(?:\s+·\s+.*)?$"
 )
 
 
-def format_error(title: str, detail: str = "", *, emoji: str = "❌") -> str:
-    """Standard error/notice bubble: header line only, body below.
+def _quote_detail(detail: str) -> str:
+    """Render *detail* as a Markdown quote block (one `> ` prefix per line).
 
-    Example:
-        ❌ **未登录** ❌
-
-        助手尚未登录，请联系管理员。
-
-    ``emoji`` defaults to ❌; pass 🔔 for throttle/notice-style messages.
+    Blank lines become a bare `>` so quoting survives round-trips. Only the
+    trailing newline is stripped; interior line structure (and code fences)
+    is preserved verbatim.
     """
-    mark = (emoji or "❌").strip() or "❌"
+    lines = (detail or "").rstrip("\n").split("\n")
+    return "\n".join(("> " + ln) if ln else ">" for ln in lines)
+
+
+def format_error(
+    title: str,
+    detail: str = "",
+    *,
+    emoji: str = "🔴",
+    quote_detail: bool = True,
+) -> str:
+    """Style-B error card: `🔴 **title**` followed by a quoted detail block.
+
+    No `#`/`##` headings and no double-wrapped emoji. ``quote_detail=False``
+    keeps the detail as plain Markdown (used when it contains code fences).
+    ``emoji`` is overridable for callers that need a different colour dot.
+    """
+    mark = (emoji or "🔴").strip() or "🔴"
     title = (title or "错误").strip().replace("\n", " ")
     detail = (detail or "").strip()
-    if detail:
-        return f"{mark} **{title}** {mark}\n\n{detail}"
-    return f"{mark} **{title}** {mark}"
+    if not detail:
+        return f"{mark} **{title}**"
+    body = _quote_detail(detail) if quote_detail else detail
+    return f"{mark} **{title}**\n{body}"
 
 
-def format_notice(title: str, detail: str = "") -> str:
-    """User-facing notice bubble with 🔔 (throttle / cooldown / retry, etc.).
+def format_notice(title: str, detail: str = "", *, quote_detail: bool = True) -> str:
+    """Style-B notice card with 🟡 (throttle / quota / retry / reminders)."""
+    return format_error(title, detail, emoji="🟡", quote_detail=quote_detail)
 
-    Example:
-        🔔 **上游繁忙，正在重试** 🔔
 
-        第 1/2 次重试，请稍候…
+def format_warn(title: str, detail: str = "", *, quote_detail: bool = True) -> str:
+    """Style-B warning card with 🟡 (warning / oversized / failed / danger)."""
+    return format_error(title, detail, emoji="🟡", quote_detail=quote_detail)
+
+
+def format_ok(
+    title: str,
+    detail: str = "",
+    *,
+    inline: bool = False,
+) -> str:
+    """Style-B success card with 🟢.
+
+    ``inline=True`` with a short single-line detail yields a compact one-line
+    card (`🟢 **title** · detail`); otherwise a standard quoted card.
     """
-    return format_error(title, detail, emoji="🔔")
+    mark = "🟢"
+    title = (title or "完成").strip().replace("\n", " ")
+    detail = (detail or "").strip()
+    if inline and detail and "\n" not in detail:
+        return f"{mark} **{title}** · {detail}"
+    return format_error(title, detail, emoji=mark)
+
+
+def format_info(
+    title: str,
+    detail: str = "",
+    *,
+    quote_detail: bool = False,
+) -> str:
+    """Style-B info card with ⚪ (info panels: /help, /status, /version, …).
+
+    Detail keeps its original Markdown (lists / code fences) by default.
+    """
+    return format_error(title, detail, emoji="⚪", quote_detail=quote_detail)
+
+
+def format_switch_ok(title: str, backend: str, model: str) -> str:
+    """Compact one-line success card for mode/model/backend switches.
+
+    Carries the current engine and model label so the user can confirm the
+    active context without a second ``/status`` call.
+    """
+    backend = (backend or "?").strip() or "?"
+    model = (model or "默认").strip() or "默认"
+    return format_ok(title, f"当前 `{backend}` / `{model}`", inline=True)
 
 
 def is_bridge_formatted_reply(text: str) -> bool:
-    """True if *text* is already a format_error / format_notice bubble.
+    """True if *text* is already a style-B formatted card.
 
     Used so backends never re-run format_cli_error on an already-formatted
-    display (which would wash 🔔 throttle copy into a generic ❌ failure),
+    display (which would wash a 🟡 throttle copy into a generic 🔴 failure),
     and so zero-exit structured errors count as failed (no mark_initialized).
     """
     if not text or not isinstance(text, str):
@@ -1434,10 +1506,10 @@ def format_oversized_artifact_notice(art_name: str, size_mb: float) -> str:
     Must never include server absolute paths — only the display name and size.
     """
     name = (art_name or "file").replace("`", "'").strip() or "file"
-    return (
-        f"⚠️ **文件过大** ⚠️\n\n"
+    return format_warn(
+        "文件过大",
         f"`{name}` {float(size_mb):.1f} MB\n"
-        f"文件已生成，但太大无法发到微信。请联系管理员获取，或让我改小后再试。"
+        "文件已生成，但太大无法发到微信。请到服务器目录获取，或让我改小后再试。",
     )
 
 
@@ -1461,11 +1533,36 @@ def format_artifact_send_failure_notice(art_name: str, reason: str) -> str:
     """
     name = _redact_live_key((art_name or "file").replace("`", "'").strip()) or "file"
     detail = _ARTIFACT_FAIL_REASONS.get(reason) or _ARTIFACT_FAIL_REASONS["error"]
-    return (
-        f"⚠️ **文件未能发送** ⚠️\n\n"
-        f"`{name}`\n"
-        f"{detail}"
+    return format_warn("文件未能发送", f"`{name}`\n{detail}")
+
+
+def _extract_reset_hint_cn(raw: str) -> str:
+    """Parse an upstream ``Resets in 142h4m22s`` hint into safe Chinese.
+
+    Accepts ``d``/``h``/``m``/``s`` components in any order (e.g. ``2d3h``,
+    ``45m10s``, ``30s``). Durations >= 24h are folded into days + hours;
+    shorter ones into hours + minutes, or just minutes. Returns an empty
+    string when no hint is present. The raw English is never echoed.
+    """
+    match = _RESETS_IN_RE.search(raw or "")
+    if not match:
+        return ""
+    parts = {unit: int(num) for num, unit in _RESET_PART_RE.findall(match.group(1))}
+    total_minutes = (
+        parts.get("d", 0) * 24 * 60
+        + parts.get("h", 0) * 60
+        + parts.get("m", 0)
     )
+    # Sub-minute durations still deserve an approximate lower bound.
+    if total_minutes == 0 and parts.get("s", 0) > 0:
+        return "约 1 分钟后重置"
+    days, rem = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(rem, 60)
+    if days:
+        return f"约 {days} 天 {hours} 小时后重置"
+    if hours:
+        return f"约 {hours} 小时 {minutes} 分钟后重置"
+    return f"约 {minutes} 分钟后重置"
 
 
 def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
@@ -1473,10 +1570,10 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
 
     Returns one of:
       payload_too_large, context_too_large, invalid_argument,
-      auth, account_verify, resource_exhausted, rate_limit, bare_429, quota,
-      agent_stream_interrupted, network, timeout, cascade_timeout,
-      permission, session_not_found, model_invalid, command_not_found,
-      not_found, unknown
+      auth, account_verify, third_party_quota, quota, resource_exhausted,
+      rate_limit, bare_429, agent_stream_interrupted, network, timeout,
+      cascade_timeout, permission, session_not_found, model_invalid,
+      command_not_found, not_found, unknown
 
     This is a pure function (no I/O, no logging).  ``format_cli_error``
     drives user-facing copy from the category; callers that need the
@@ -1571,15 +1668,14 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
     ):
         return "account_verify"
 
-    # --- 5. Rate limit / quota (RESOURCE_EXHAUSTED without context/token) ---------
-    # Must come AFTER context_too_large and account_verify so neither
-    # "context/token + RESOURCE_EXHAUSTED" nor "eligibility + RESOURCE_EXHAUSTED"
-    # lands here.
-    if (
-        "resource_exhausted" in lower
-        or "resource exhausted" in lower
-    ):
-        return "resource_exhausted"
+    # --- 5. Third-party / account quota FIRST -------------------------------------
+    # dmit's real stderr is "Third-party quota reached … Resets in 142h4m22s.
+    # AGY_ERROR: RESOURCE_EXHAUSTED (code 429) …" — it must classify as a
+    # long-term quota (zero retry), NOT as retryable resource_exhausted /
+    # bare_429. Hence quota checks strictly precede all three of those.
+    # Must still come AFTER context_too_large and account_verify.
+    if _THIRD_PARTY_QUOTA_RE.search(lower):
+        return "third_party_quota"
 
     if (
         "quota exceeded" in lower
@@ -1587,6 +1683,8 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "exceeded your quota" in lower
         or "daily quota" in lower
         or "usage limit" in lower
+        or "quota reached" in lower
+        or _RESETS_IN_RE.search(lower)
         or (
             "quota" in lower
             and (
@@ -1599,6 +1697,12 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         )
     ):
         return "quota"
+
+    if (
+        "resource_exhausted" in lower
+        or "resource exhausted" in lower
+    ):
+        return "resource_exhausted"
 
     if (
         "rate limit" in lower
@@ -1714,15 +1818,17 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
 
     # --- category → user-facing copy -----------------------------------------------
     if category == "auth":
+        cmd = (backend or "agy").strip() or "agy"
         return format_error(
             "未登录",
-            "助手尚未登录或凭证失效，请联系管理员处理。",
+            f"当前 `{cmd}` 账号尚未登录或凭证失效，请到服务器运行 `{cmd}` 重新登录后再试。",
         )
 
     if category == "account_verify":
+        cmd = (backend or "agy").strip() or "agy"
         return format_error(
             "账号需要验证",
-            "助手账号需要重新验证，请在服务器上运行 agy 按提示完成验证后再试。",
+            f"当前 `{cmd}` 账号未通过资格检查，请在服务器运行 `{cmd}` 按提示完成验证后重试。",
         )
 
     if category == "payload_too_large":
@@ -1730,7 +1836,7 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
             "请求内容过大",
             (
                 "本次发送的内容超出服务端限制。\n"
-                "如果已续聊很久，请发 /new 开始新会话；\n"
+                "如果已续聊很久，请发 `/new` 开始新会话；\n"
                 "若新会话仍失败，请减少本次文字、图片或文件。"
             ),
         )
@@ -1740,7 +1846,7 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
             "会话内容过长",
             (
                 "会话累积内容超出模型上下文限制。\n"
-                "请发 /new 开始新会话后重试。"
+                "请发 `/new` 开始新会话后重试。"
             ),
         )
 
@@ -1750,7 +1856,17 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
             "本次输入参数有误，请检查内容后重试。",
         )
 
-    # --- throttle / quota (🔔 notice style — existing behaviour preserved) ---------
+    # --- third-party quota: long-term, zero retry ---------------------------------
+    if category == "third_party_quota":
+        reset_hint = _extract_reset_hint_cn(raw)
+        reset_part = f"（{reset_hint}）" if reset_hint else ""
+        return format_notice(
+            "当前模型额度已用尽",
+            "第三方模型配额已达上限" + reset_part + "。\n"
+            "发送 `/models` 切换至 Gemini 系列模型即可立即继续使用。",
+        )
+
+    # --- throttle / quota (🟡 notice style) ----------------------------------------
     if category == "resource_exhausted":
         return format_notice(
             "助手通道繁忙",
@@ -1770,10 +1886,15 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
         )
 
     if category == "quota":
-        return format_notice(
-            "额度相关",
-            "当前额度或配额可能受限，请稍后再试或联系管理员。",
-        )
+        reset_hint = _extract_reset_hint_cn(raw)
+        if reset_hint:
+            detail = (
+                f"当前账号或模型配额已达上限（{reset_hint}）。\n"
+                "可发送 `/models` 切换模型或 `/backend` 切换引擎。"
+            )
+        else:
+            detail = "当前额度或配额受限，请稍后再试，或发送 `/models` / `/backend` 切换。"
+        return format_notice("额度已用尽", detail)
 
     if category == "network":
         return format_error("网络错误", "连不上服务，请检查网络后重试。")
@@ -1783,7 +1904,7 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
             "助手连接中断",
             (
                 "助手响应流意外中断。\n"
-                "请发 /new 开始新会话或稍后再试。"
+                "请发 `/new` 开始新会话或稍后再试。"
             ),
         )
 
@@ -1811,7 +1932,7 @@ def format_cli_error(raw_message: str, *, backend: str = "") -> str:
     if category == "command_not_found":
         return format_error(
             "助手不可用",
-            "助手程序未正确安装或配置，请联系管理员或发送 `/backend` 切换其它助手引擎。",
+            "助手程序未正确安装或配置，请检查服务器配置或发送 `/backend` 切换其它助手引擎。",
         )
 
     if category == "not_found":
@@ -1839,27 +1960,27 @@ def format_timeout_error(timeout: int, backend: str = "") -> str:
     if (backend or "").strip().lower() == "dsh":
         detail = (
             f"超过 {timeout} 秒未完成，已终止本次任务。"
-            "建议将问题拆小后重试，或发送 /new 开启新对话。"
+            "建议将问题拆小后重试，或发送 `/new` 开启新对话。"
         )
     else:
         detail = (
             f"超过 {timeout} 秒未完成，已终止本次任务。"
-            "建议将问题拆小后重试，或发送 /fast 切换快速模式、/new 开启新对话。"
+            "建议将问题拆小后重试，或发送 `/fast` 切换快速模式、`/new` 开启新对话。"
         )
     return format_error("处理超时", detail)
 
 
 def is_upstream_throttle_reply(text: str) -> bool:
-    """True if *text* is a bridge-formatted 🔔 throttle/quota user reply.
+    """True if *text* is a bridge-formatted 🟡 throttle/quota user reply.
 
-    Requires a real format_notice bubble (🔔 + **title**) so free-form model
+    Requires a real style-B notice card (🟡 + **title**) so free-form model
     replies that merely mention e.g. ``**请求较多**`` do not trigger retry.
-    Covers both short-window throttle and 额度相关 (caller decides retry policy).
+    Covers both short-window throttle and quota titles (caller decides policy).
     """
     if not is_bridge_formatted_reply(text):
         return False
     body = text.lstrip()
-    if not body.startswith("🔔"):
+    if not body.startswith("🟡"):
         return False
     for title in THROTTLE_TITLES:
         if f"**{title}**" in body:
@@ -1868,10 +1989,10 @@ def is_upstream_throttle_reply(text: str) -> bool:
 
 
 def is_upstream_quota_reply(text: str) -> bool:
-    """True if *text* is a bridge-formatted 🔔 额度相关 notice (not short-window)."""
+    """True if *text* is a bridge-formatted 🟡 quota notice (not short-window)."""
     if not is_upstream_throttle_reply(text):
         return False
-    return "**额度相关**" in text.lstrip()
+    return any(f"**{title}**" in text.lstrip() for title in QUOTA_TITLES)
 
 
 def classify_upstream_failure(text: str) -> str | None:

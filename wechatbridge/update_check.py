@@ -13,6 +13,7 @@ import httpx
 
 from . import __version__
 from .config import config
+from .runner_common import format_info, format_notice
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +125,11 @@ def format_update_hint() -> str:
     if not update_available():
         return ""
     return (
-        f"\n\n🆕 发现新版本 `{latest_version}`，更新：`pipx upgrade wechatbridge-cli`"
+        "\n\n"
+        + format_notice(
+            "发现新版本",
+            f"`{latest_version}` 已发布，更新：`pipx upgrade wechatbridge-cli`",
+        )
     )
 
 
@@ -155,12 +160,12 @@ async def maybe_notify_admin(send, from_user: str) -> None:
     # Mark as notified immediately to prevent concurrent duplicates
     _notified_admins.add(from_user)
 
-    text = (
-        f"🆕 **wechatbridge 有新版本** 🆕\n\n"
+    text = format_info(
+        "wechatbridge 有新版本",
         f"当前 `{__version__}` → 最新 `{latest_version}`\n\n"
         f"更新方法：\n"
         f"`pipx upgrade wechatbridge-cli && sudo systemctl restart wechatbridge`\n\n"
-        f"更新内容：{RELEASES_URL}"
+        f"更新内容：{RELEASES_URL}",
     )
 
     try:

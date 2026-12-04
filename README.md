@@ -89,6 +89,8 @@ Send these in WeChat; most are answered by the bridge itself — `/model`, `/mod
 | `/add-dir <path>` | Grant the agent extra working directories (agy/codex/pig) |
 | `/agents` | List available agents — agy/grok query the CLI; codex/pig return a note; not supported on dsh |
 | `/version` | Show version, instance and backend + upgrade hint |
+| `/status` | Show current engine / model / modes / queue / workspace status |
+| `/stop` | Abort the running task (or cancel queued messages) |
 | `/mcp`, `/agent <name> <task>` | Extension-tool usage hint / rewrite your request into a subagent prompt |
 
 Unsupported or TUI-only commands either get a polite refusal or are passed through to the CLI.

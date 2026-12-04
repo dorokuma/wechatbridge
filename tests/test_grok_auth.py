@@ -208,7 +208,7 @@ class GrokRunPromoteTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(artifacts, [])
         # 非零退出 → 格式化错误气泡（"boom" 无已知分类时是通用执行失败）
-        self.assertIn("❌", display)
+        self.assertIn("🔴", display)
 
     async def test_subcommand_exit_harvests(self):
         from wechatbridge import grok as grok_mod

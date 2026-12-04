@@ -5,6 +5,19 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-04
+
+### Added
+
+- **风格 B 克制色点 Markdown 卡片体系**：新增 `format_error` / `format_notice` / `format_warn` / `format_ok` / `format_info` 五个统一语义渲染原语（单侧色点、无 `#` 标题、无双包 emoji），全仓收口 `runner_common.py` / `main.py` / `update_check.py` 与 5 后端的手拼气泡；详情按行渲染为引用块，`format_info` 保留原 Markdown 列表/代码块。
+- **五项新交互**：进度提示带耗时与 `/stop` 入口；分级打断反馈（<5s 静默、≥5s 轻提示）；新增 `/status` 状态面板（引擎/模型/模式/额外目录/工作区短名/待发队列/防抖/打断窗口/版本，绝不泄服务器绝对路径）；成功切换附带当前上下文（inline 卡片）；待发队列多条冲刷合并头部。
+- **第三方/长期配额根治**：新增 `third_party_quota` 分类并置于 `resource_exhausted` / `rate_limit` / `bare_429` 之前；`_extract_reset_hint_cn` 将 `Resets in 142h4m22s` 转为「约 5 天 22 小时后重置」等纯中文提示；长期配额零重试，不再空刷「正在重试」。
+
+### Changed
+
+- 全仓「联系管理员」改为单用户私用 BOT 可执行动作；斜杠命令统一反引号；`account_verify` / `auth` 文案按 backend 动态填入；内部协议解析（`_BRIDGE_BUBBLE_HEADER_RE` / `is_bridge_formatted_reply` / `is_upstream_throttle_reply` / `is_upstream_quota_reply`）同步到风格 B，限流重试与 `mark_initialized` 守卫不变。
+
+
 ## [1.13.0] - 2026-12-03
 
 ### Removed
