@@ -311,8 +311,11 @@ class AppConfig:
     # iLink CDN base URL for image download
     cdn_base_url: str = os.getenv("WECHATBRIDGE_CDN_BASE", "https://novac2c.cdn.weixin.qq.com/c2c")
 
-    # agy scratch directory (where agy writes generated files)
-    agy_scratch_dir: str = os.getenv("AGY_SCRATCH_DIR", os.path.expanduser("~/.gemini/antigravity-cli/scratch"))
+    # agy scratch directory (where agy writes generated files).
+    # Default "" = disabled: the real agy scratch is <session_dir>/.gemini/
+    # antigravity-cli/scratch (HOME is overridden per session), already handled
+    # by _SESSION_TEMP_REL_DIRS.  Explicit AGY_SCRATCH_DIR keeps legacy behaviour.
+    agy_scratch_dir: str = os.getenv("AGY_SCRATCH_DIR", "")
 
     # Global agy scratch retention days (TTL cleanup)
     scratch_retention_days: int = _env_int("AGY_SCRATCH_RETENTION_DAYS", 7)
@@ -409,17 +412,76 @@ class AppConfig:
 config = AppConfig()
 
 
+# Instance-scoped path kinds (seam 4).  "data"/"scratch" are derived from the
+# *current* ``config.instance`` at call time (not the import-time ``_instance``)
+# so multi-instance tests can patch ``config.instance`` dynamically.  The rest
+# map to explicitly configurable fields, preserving every env-var override.
+# Directory-valued kinds: the configured path IS a directory and must exist
+# with tight perms.  File-valued kinds: only the parent directory is created.
+_DIR_KINDS = ("data", "sessions", "dsh_state", "scratch")
+_FILE_KINDS = ("state", "qrcode", "qrcode_url", "pending_replies")
+_INSTANCE_KINDS = _DIR_KINDS + _FILE_KINDS
+
+
+def _instance_data_dir_for(instance: str) -> str:
+    return os.path.join(
+        os.path.expanduser("~"), ".local", "share", "wechatbridge", instance
+    )
+
+
+def instance_path(self, kind: str) -> str:
+    """Return the instance-scoped path for *kind* (KeyError for unknown kinds)."""
+    if kind == "data":
+        return _instance_data_dir_for(self.instance)
+    if kind == "scratch":
+        return os.path.join(_instance_data_dir_for(self.instance), "scratch")
+    if kind == "sessions":
+        return self.session_base_dir
+    if kind == "dsh_state":
+        return self.dsh_state_dir
+    if kind == "state":
+        return self.state_file_path
+    if kind == "qrcode":
+        return self.qrcode_png_path
+    if kind == "qrcode_url":
+        return self.qrcode_url_path
+    if kind == "pending_replies":
+        return self.pending_reply_path
+    raise KeyError(kind)
+
+
+def ensure_instance_dir(self, kind: str) -> str:
+    """Ensure *kind*'s directory exists (0700) and return its configured path.
+
+    Directory kinds get the path itself created+chmodded; file kinds only get
+    their parent directory created.  Unknown kinds raise ``KeyError`` via
+    ``instance_path``.
+    """
+    path = self.instance_path(kind)
+    target = path if kind in _DIR_KINDS else (os.path.dirname(os.path.abspath(path)) or ".")
+    if target and target != ".":
+        os.makedirs(target, exist_ok=True)
+        os.chmod(target, 0o700)
+    return path
+
+
+# Attach the instance-path helpers to AppConfig without changing construction.
+AppConfig.instance_path = instance_path
+AppConfig.ensure_instance_dir = ensure_instance_dir
+
+
 def ensure_runtime_dirs() -> None:
-    """Create instance data / session / state / qrcode parent dirs with tight perms."""
-    paths = {
-        _instance_data_dir,
-        config.session_base_dir,
-        os.path.dirname(os.path.abspath(config.state_file_path)) or ".",
-        os.path.dirname(os.path.abspath(config.pending_reply_path)) or ".",
-        os.path.dirname(os.path.abspath(config.qrcode_png_path)) or ".",
-        os.path.dirname(os.path.abspath(config.qrcode_url_path)) or ".",
-    }
-    for path in paths:
+    """Create dir-valued instance paths and file-valued paths' parents (0700).
+
+    ``sessions`` and ``dsh_state`` are created as directories themselves; the
+    four file kinds only get their parent created.  ``scratch`` is intentionally
+    NOT created eagerly — it is only created when explicitly requested via
+    ``ensure_instance_dir("scratch")`` (and ``data`` remains lazily created by
+    its consumers).
+    """
+    for kind in ("sessions", "dsh_state") + _FILE_KINDS:
+        cfg_path = config.instance_path(kind)
+        path = cfg_path if kind in _DIR_KINDS else (os.path.dirname(os.path.abspath(cfg_path)) or ".")
         if not path or path == ".":
             continue
         try:

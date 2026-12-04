@@ -23,14 +23,16 @@ from .config import config
 from .runner_common import (
     get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, parse_model_effort,
-    sanitize_env, terminate_process, update_active_prefs, is_bridge_formatted_reply,
+    sanitize_env, terminate_process, update_active_prefs,
     format_error, format_cli_error, format_timeout_error, format_model_label, EMPTY_REPLY, validate_add_dir, path_is_under,
+    build_cli_error_result, build_timeout_result, _classify_cli_error,
     format_ok, format_warn, format_info, format_switch_ok,
     MAX_ADD_DIRS, is_sensitive_artifact_path, _sanitize_prompt_at_paths,
     collect_session_fallback_artifacts, merge_artifact_groups,
     _is_cli_binary_missing,
 )
 from .runner_common import _snapshot_regular_files as _rc_snapshot_regular_files
+from .result import ErrorCategory, RunResult, RunStatus, status_for_category
 
 logger = logging.getLogger("codex_runner")
 
@@ -566,8 +568,10 @@ def _snapshot_regular_files(roots: list) -> dict:
     return _rc_snapshot_regular_files(roots)
 
 
-def _parse_codex_output(stdout_text: str, session_dir: str, since: float = 0.0, model: str = "") -> tuple:
-    """Parse codex JSONL output into (display_text, artifacts, thread_id, parse_failed).
+def _parse_codex_output_ex(
+    stdout_text: str, session_dir: str, since: float = 0.0, model: str = ""
+) -> tuple[str, list, str, bool, bool, ErrorCategory]:
+    """Parse codex JSONL into (display, artifacts, thread_id, parse_failed, is_empty, error_category).
 
     stdout is a JSONL stream (not a single JSON). Events:
       thread.started{thread_id}            -> capture thread_id (caller persists)
@@ -584,7 +588,7 @@ def _parse_codex_output(stdout_text: str, session_dir: str, since: float = 0.0, 
     (combined with a non-zero exit code) to decide success vs. failure.
     """
     if not stdout_text:
-        return EMPTY_REPLY, [], "", False
+        return EMPTY_REPLY, [], "", False, True, ErrorCategory.NONE
 
     agent_texts: list = []
     artifacts: list = []
@@ -596,6 +600,7 @@ def _parse_codex_output(stdout_text: str, session_dir: str, since: float = 0.0, 
     # 那种必须视为成功并落盘 thread_id。parse_failed 只代表"stdout 含结构化错误"。
     parse_failed = False
     parsed_any = False
+    classified_error: ErrorCategory = ErrorCategory.NONE
 
     for raw in stdout_text.splitlines():
         line = raw.strip()
@@ -636,17 +641,20 @@ def _parse_codex_output(stdout_text: str, session_dir: str, since: float = 0.0, 
             msg = err.get("message", "") if isinstance(err, dict) else str(err)
             display = format_cli_error(msg, backend="codex", model=model)
             parse_failed = True
+            classified_error = _classify_cli_error(msg, backend="codex")
         elif t == "error":
             msg = d.get("message", "")
             display = format_cli_error(msg, backend="codex", model=model)
             parse_failed = True
+            classified_error = _classify_cli_error(msg, backend="codex")
 
     # 全部非 JSON（或空）：回退为纯文本
     if not parsed_any:
-        return clean_output(stdout_text) or EMPTY_REPLY, [], "", False
+        cleaned = clean_output(stdout_text)
+        return cleaned or EMPTY_REPLY, [], "", False, not bool(cleaned), ErrorCategory.NONE
 
     if parse_failed:
-        return display, [], thread_id, True
+        return display, [], thread_id, True, False, classified_error
 
     last = agent_texts[-1] if agent_texts else ""
     if not last:
@@ -663,7 +671,23 @@ def _parse_codex_output(stdout_text: str, session_dir: str, since: float = 0.0, 
         r"[\1]",
         last,
     )
-    return clean_output(last) or EMPTY_REPLY, artifacts, thread_id, False
+    cleaned = clean_output(last)
+    return cleaned or EMPTY_REPLY, artifacts, thread_id, False, not bool(cleaned), ErrorCategory.NONE
+
+
+def _parse_codex_output(
+    stdout_text: str, session_dir: str, since: float = 0.0, model: str = ""
+) -> tuple[str, list, str, bool]:
+    """Backwards-compatible 4-tuple view of :func:`_parse_codex_output_ex`.
+
+    Kept as the public signature so existing tests can import/patch it.
+    Production ``run_codex`` calls ``_parse_codex_output_ex`` directly to read
+    structured ``is_empty`` / ``error_category``.
+    """
+    display, artifacts, thread_id, parse_failed, _is_empty, _cat = _parse_codex_output_ex(
+        stdout_text, session_dir, since, model
+    )
+    return display, artifacts, thread_id, parse_failed
 
 
 def _extract_codex_error_messages(stdout_text: str) -> list:
@@ -719,7 +743,7 @@ def _merge_codex_artifacts(*groups) -> list:
     """Thin wrapper kept for backwards compatibility; shared impl in runner_common."""
     return merge_artifact_groups(*groups)
 
-async def run_codex(prompt: str, timeout: int = None) -> tuple:
+async def run_codex(prompt: str, timeout: int = None) -> RunResult:
     """Execute codex CLI for a given user message.
 
     Mirrors run_grok() interface.
@@ -731,18 +755,23 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
     # 空 / 全空白 prompt：在任何 session/env/subprocess 副作用前拒绝，绝不启动进程。
     if not prompt or not prompt.strip():
         logger.warning("Empty/whitespace prompt rejected")
-        return format_error(
-            "空的消息",
-            "这条消息是空的，请发送一段文字内容。",
-        ), []
+        return RunResult(
+            text=format_error("空的消息", "这条消息是空的，请发送一段文字内容。"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.INPUT_INVALID,
+            backend="codex",
+        )
 
     # argv 单参数上限约 128KB（MAX_ARG_STRLEN），超长 prompt 直接拒绝，避免 E2BIG
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
         logger.warning("Prompt too large for argv")
-        return format_error(
-            "消息过长",
-            f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "消息过长",
+                f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.INPUT_INVALID,
+            backend="codex",
+        )
 
     t0 = time.time()
     session_dir = ensure_codex_dir()
@@ -822,8 +851,8 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
-        display, artifacts, parsed_thread_id, parse_failed = await asyncio.to_thread(
-            _parse_codex_output, stdout_text, session_dir, t0, model_name
+        display, artifacts, parsed_thread_id, parse_failed, parsed_empty, parsed_cat = await asyncio.to_thread(
+            _parse_codex_output_ex, stdout_text, session_dir, t0, model_name
         )
         if parse_failed and process.returncode == 0:
             logger.warning(
@@ -845,8 +874,10 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
             # 结构化错误（parse_failed 由 turn.failed/error 置位）已有格式化
             # display；仅当非结构化非零退出才用 stderr 兜底格式化。
             if not parse_failed:
-                raw_err = stderr_text or ("" if display == EMPTY_REPLY else display) or "process exited abnormally"
-                display = format_cli_error(raw_err, backend="codex", model=model_name)
+                raw_err = stderr_text or ("" if parsed_empty else display) or "process exited abnormally"
+                built = build_cli_error_result(raw_err, backend="codex", model=model_name)
+                display = built.text
+                parsed_cat = built.error_category
 
         # 防线二（失败后降级重试）：resume 退出码非 0 且结构化错误匹配
         # 明确的 session 不存在语义时，清状态按首轮重试一次。
@@ -882,15 +913,15 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
                     )
                 except asyncio.TimeoutError:
                     await terminate_process(retry_process, graceful=True)
-                    return format_error("处理超时", f"超过 {timeout} 秒未完成，已终止本次任务。"), []
+                    return build_timeout_result(timeout, backend="codex")
                 except (asyncio.CancelledError, Exception):
                     await terminate_process(retry_process, graceful=False)
                     raise
 
                 r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                 r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
-                r_display, r_artifacts, r_thread_id, r_parse_failed = await asyncio.to_thread(
-                    _parse_codex_output, r_stdout_text, session_dir, t0, model_name
+                r_display, r_artifacts, r_thread_id, r_parse_failed, r_empty, r_cat = await asyncio.to_thread(
+                    _parse_codex_output_ex, r_stdout_text, session_dir, t0, model_name
                 )
                 if r_parse_failed and retry_process.returncode == 0:
                     logger.warning(
@@ -905,9 +936,11 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
                     )
                     r_artifacts = []
                     if not r_parse_failed:
-                        raw_err = r_stderr_text or ("" if r_display == EMPTY_REPLY else r_display) or "process exited abnormally"
-                        r_display = format_cli_error(raw_err, backend="codex", model=model_name)
-                if not r_failed:
+                        raw_err = r_stderr_text or ("" if r_empty else r_display) or "process exited abnormally"
+                        built = build_cli_error_result(raw_err, backend="codex", model=model_name)
+                        r_display = built.text
+                        r_cat = built.error_category
+                if not r_failed and not r_empty:
                     mark_initialized(session_dir, backend="codex")
                     if r_thread_id:
                         _write_codex_thread_id(session_dir, r_thread_id)
@@ -930,10 +963,26 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
                     "codex retry done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
                     elapsed, len(r_artifacts), len(r_display), r_failed,
                 )
-                return r_display, r_artifacts
+                # Structured upstream status: rate-limit/quota/timeout failures
+                # must reach _run_llm_with_guard so throttle backoff and quota
+                # circuit-breaking actually fire (never collapse to ERROR).
+                if r_failed:
+                    retry_status = (
+                        status_for_category(r_cat)
+                        if r_cat is not ErrorCategory.NONE else RunStatus.ERROR
+                    )
+                else:
+                    retry_status = RunStatus.OK
+                return RunResult(
+                    text=r_display, artifacts=r_artifacts,
+                    status=(RunStatus.EMPTY if (r_empty and not r_cat and not r_failed)
+                            else retry_status),
+                    error_category=r_cat, backend="codex", model=model_name,
+                    elapsed_s=elapsed, continued=True,
+                )
 
-        # 仅在真正的成功回复后标记已初始化并落盘 thread_id
-        if first and not failed:
+        # S2: only a genuinely non-empty, successful reply marks initialized.
+        if first and not failed and not parsed_empty:
             mark_initialized(session_dir, backend="codex")
             if parsed_thread_id:
                 _write_codex_thread_id(session_dir, parsed_thread_id)
@@ -956,12 +1005,29 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
             "codex done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
             elapsed, len(artifacts), len(display), failed,
         )
-        return display, artifacts
+        # S2: unified Empty does not mark .initialized.codex (mark block above
+        # is guarded by `not failed` but parse-empty also skips mark).
+        if parsed_empty and not failed:
+            status = RunStatus.EMPTY
+        elif failed:
+            # Map the classified category (rate limit / quota / timeout) to the
+            # matching RunStatus; only an unclassified failure stays ERROR.
+            status = (
+                status_for_category(parsed_cat)
+                if parsed_cat is not ErrorCategory.NONE else RunStatus.ERROR
+            )
+        else:
+            status = RunStatus.OK
+        return RunResult(
+            text=display, artifacts=artifacts,
+            status=status, error_category=parsed_cat, backend="codex",
+            model=model_name, elapsed_s=elapsed, continued=not first,
+        )
 
     except asyncio.TimeoutError:
         logger.warning("codex execution timed out after %ss", timeout)
         await terminate_process(process, graceful=True)
-        return format_timeout_error(timeout, backend="codex"), []
+        return build_timeout_result(timeout, backend="codex")
 
     except asyncio.CancelledError:
         # 任务被取消（如重登录前排空）：必须杀掉子进程再传递取消
@@ -972,20 +1038,32 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.codex_binary_path):
             logger.error("CLI binary not found for %s: %s", "codex", e)
-            return format_cli_error("command not found", backend="codex", model=model_name), []
+            return RunResult(
+                text=format_cli_error("command not found", backend="codex", model=model_name),
+                status=RunStatus.ERROR, error_category=ErrorCategory.COMMAND_NOT_FOUND,
+                backend="codex", model=model_name,
+            )
         logger.exception("Unexpected error running codex: %s", e)
-        return format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="codex", model=model_name,
+        )
 
     except Exception as e:
         logger.exception("Unexpected error running codex: %s", e)
         await terminate_process(process, graceful=False)
-        return format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="codex", model=model_name,
+        )
 
     finally:
         # 子进程结束后立刻 harvest：CLI 可能刚用 rename 拆掉 symlink 刷新了
@@ -997,7 +1075,7 @@ async def run_codex(prompt: str, timeout: int = None) -> tuple:
 # Slash command support
 # ---------------------------------------------------------------------------
 
-async def _run_codex_subcommand(subcmd_args: list) -> str:
+async def _run_codex_subcommand(subcmd_args: list) -> RunResult:
     """Run a short codex subcommand (e.g. ``debug models``) and return cleaned output.
 
     Timeout is fixed at 30 seconds. Session isolation matches ``run_codex``:
@@ -1040,16 +1118,19 @@ async def _run_codex_subcommand(subcmd_args: list) -> str:
                 " ".join(subcmd_args),
                 process.returncode,
             )
-            return format_cli_error(
+            return build_cli_error_result(
                 stderr_text or stdout_text or "终端指令执行失败",
                 backend="codex",
             )
 
-        return clean_output(stdout_text) or EMPTY_REPLY
+        cleaned = clean_output(stdout_text)
+        if not cleaned:
+            return RunResult(text=EMPTY_REPLY, status=RunStatus.EMPTY, backend="codex")
+        return RunResult(text=cleaned, status=RunStatus.OK, backend="codex")
 
     except asyncio.TimeoutError:
         await terminate_process(process, graceful=True)
-        return format_error("查询超时", "查询超时，请稍后再试。")
+        return build_timeout_result(30, backend="codex")
     except asyncio.CancelledError:
         await terminate_process(process, graceful=False)
         raise
@@ -1057,18 +1138,24 @@ async def _run_codex_subcommand(subcmd_args: list) -> str:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.codex_binary_path):
             logger.error("CLI binary not found for %s: %s", "codex", e)
-            return format_cli_error("command not found", backend="codex")
+            return RunResult(
+                text=format_cli_error("command not found", backend="codex"),
+                status=RunStatus.ERROR, error_category=ErrorCategory.COMMAND_NOT_FOUND,
+                backend="codex",
+            )
         logger.exception("codex subcommand error: %s", e)
-        return format_error(
-            "执行出错",
-            "命令执行失败，请稍后重试。",
+        return RunResult(
+            text=format_error("执行出错", "命令执行失败，请稍后重试。"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="codex",
         )
     except Exception as e:
         logger.exception("codex subcommand error: %s", e)
         await terminate_process(process, graceful=False)
-        return format_error(
-            "执行出错",
-            "命令执行失败，请稍后重试。",
+        return RunResult(
+            text=format_error("执行出错", "命令执行失败，请稍后重试。"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="codex",
         )
 
     finally:
@@ -1178,11 +1265,10 @@ async def _fetch_codex_model_list() -> list[str] | None:
     Strict: empty / error / bridge-formatted failure → None (caller must not write prefs).
     """
     for args in (["debug", "models"], ["debug", "models", "--bundled"]):
-        output = await _run_codex_subcommand(args)
-        if not output or output.startswith("[error]") or is_bridge_formatted_reply(output):
+        sub = await _run_codex_subcommand(args)
+        if not sub.ok:
             continue
-        if output == EMPTY_REPLY:
-            continue
+        output = sub.text
         models = _parse_codex_models(output)
         if models:
             return models

@@ -176,7 +176,9 @@ class GrokRunPromoteTest(unittest.IsolatedAsyncioTestCase):
             ),
             mock.patch(
                 "wechatbridge.grok._parse_grok_output",
-                return_value=("oops", []),
+                return_value=__import__(
+                    "wechatbridge.result", fromlist=["RunResult"]
+                ).RunResult("oops"),
             ),
         ]
         for p in self._patchers:
@@ -229,7 +231,7 @@ class GrokRunPromoteTest(unittest.IsolatedAsyncioTestCase):
         promote.assert_called_once_with(
             os.path.join(self.session_dir, ".grok")
         )
-        self.assertIn("models", result)
+        self.assertIn("models", result.text)
 
 
 if __name__ == "__main__":

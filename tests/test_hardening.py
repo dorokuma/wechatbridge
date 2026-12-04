@@ -7,6 +7,7 @@ string-copied stand-ins of the user-facing copy.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -1741,10 +1742,15 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
 
         self.client.send_message = AsyncMock(side_effect=_capture_send)
 
-    def _throttle(self, title: str = "助手通道繁忙") -> tuple[str, list]:
-        from wechatbridge.runner_common import format_notice
+    def _throttle(self, title: str = "助手通道繁忙"):
+        from wechatbridge.runner_common import format_notice, QUOTA_TITLES
+        from wechatbridge.result import RunResult, RunStatus
 
-        return format_notice(title, "上游助手通道暂时限流或繁忙，请稍等片刻再试。"), []
+        status = RunStatus.QUOTA if title in QUOTA_TITLES else RunStatus.THROTTLE
+        return RunResult(
+            text=format_notice(title, "上游助手通道暂时限流或繁忙，请稍等片刻再试。"),
+            status=status,
+        )
 
     def _ok(self, text: str = "hello") -> tuple[str, list]:
         return text, []
@@ -1850,8 +1856,9 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
             'Resets in 142h4m22s. AGY_ERROR: {"short_error":'
             '"RESOURCE_EXHAUSTED (code 429): quota"}'
         )
+        from wechatbridge.runner_common import build_cli_error_result
         quota_card = format_cli_error(raw)
-        run = AsyncMock(return_value=(quota_card, []))
+        run = AsyncMock(return_value=build_cli_error_result(raw))
         with mock.patch.object(self.main, "_run_llm", new=run), mock.patch.object(
             self.main.asyncio, "sleep", new=AsyncMock()
         ) as sleep, mock.patch.object(
@@ -1872,8 +1879,12 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_throttle_error_no_retry(self):
         from wechatbridge.runner_common import format_error
+        from wechatbridge.result import ErrorCategory, RunResult, RunStatus
 
-        err = format_error("未登录", "请联系管理员"), []
+        err = RunResult(
+            text=format_error("未登录", "请联系管理员"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.AUTH,
+        )
         with mock.patch.object(
             self.main, "_run_llm", new=AsyncMock(return_value=err)
         ) as run, mock.patch.object(
@@ -2062,7 +2073,10 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
             return True
 
         client.send_message = AsyncMock(side_effect=_cap)
-        throttle = format_notice("请求较多", "rate limit exceeded, please slow down"), []
+        from wechatbridge.runner_common import build_cli_error_result
+        throttle = build_cli_error_result(
+            "rate limit exceeded, please slow down", backend="grok"
+        )
         ok = ("recovered", [])
         run = AsyncMock(side_effect=[throttle, ok])
 
@@ -2092,7 +2106,11 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.runner_common import format_notice
         from wechatbridge import agy as agy_mod
 
-        thr = format_notice("助手通道繁忙", "上游限流")
+        from wechatbridge.result import ErrorCategory, RunResult, RunStatus
+        thr = RunResult(
+            text=format_notice("助手通道繁忙", "上游限流"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.RATE_LIMIT,
+        )
         with mock.patch.object(
             agy_mod, "_run_agy_subcommand", new=AsyncMock(return_value=thr)
         ):
@@ -2104,7 +2122,11 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.runner_common import format_notice
         from wechatbridge import grok as grok_mod
 
-        thr = format_notice("请求较多", "稍后再试")
+        from wechatbridge.result import ErrorCategory, RunResult, RunStatus
+        thr = RunResult(
+            text=format_notice("请求较多", "稍后再试"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.RATE_LIMIT,
+        )
         with mock.patch.object(
             grok_mod, "_run_grok_subcommand", new=AsyncMock(return_value=thr)
         ):
@@ -2116,7 +2138,11 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.runner_common import format_notice
         from wechatbridge import codex as codex_mod
 
-        thr = format_notice("助手通道繁忙", "上游限流")
+        from wechatbridge.result import ErrorCategory, RunResult, RunStatus
+        thr = RunResult(
+            text=format_notice("助手通道繁忙", "上游限流"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.RATE_LIMIT,
+        )
         with mock.patch.object(
             codex_mod, "_run_codex_subcommand", new=AsyncMock(return_value=thr)
         ):
@@ -3806,7 +3832,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(config, "agy_binary_path", "/nonexistent/agy"), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
             out = await agy_mod._run_agy_subcommand(["models"])
-        self.assertIn("助手不可用", out)
+        self.assertIn("助手不可用", out.text)
 
     # ---- FileNotFoundError 指向 session_dir/其它路径 → 不得报「未安装」 -------
 
@@ -5475,10 +5501,12 @@ class TestAccountVerifyClassification(unittest.IsolatedAsyncioTestCase):
             reply_text = format_cli_error(raw, backend="agy")
             calls = 0
 
+            from wechatbridge.runner_common import build_cli_error_result
+
             async def _fake_run(_prompt):
                 nonlocal calls
                 calls += 1
-                return reply_text, []
+                return build_cli_error_result(raw, backend="agy")
 
             client = MagicMock()
             with mock.patch.object(main_mod, "_run_llm", side_effect=_fake_run), \
@@ -7406,6 +7434,857 @@ class TestV116SingleUserAndRefAndFallback(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hasattr(cfg, "admin_users"))
         self.assertFalse(hasattr(mm, "_sender_allowed"))
         self.assertFalse(hasattr(mm, "_log_access_control_state"))
+
+
+class TestOutboxV2StateAndDirtyFallback(unittest.IsolatedAsyncioTestCase):
+    """Commit 3: v1 list compat + sentinel v2 resume, OSError memory fallback
+    (F7 empty-queue retry), non-reentrant lock (F6) and S10 token source."""
+
+    def setUp(self):
+        from wechatbridge import main as mm
+        from wechatbridge import outbox
+        self.mm = mm
+        self.outbox = outbox
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.path = os.path.join(self._td.name, "outbox.json")
+        self._orig_token = mm._latest_context_token
+        self._orig_user = mm._last_inbound_user
+        self.addCleanup(self._restore)
+        outbox._reset_outbox_state_for_tests()
+
+    def _restore(self):
+        self.mm._latest_context_token = self._orig_token
+        self.mm._last_inbound_user = self._orig_user
+        self.outbox._reset_outbox_state_for_tests()
+
+    def _client(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "tok"
+        client._reply_to_user = "u1"
+        client.send_message = AsyncMock(return_value=SendResult.OK)
+        client.send_media = AsyncMock(return_value=SendResult.OK)
+        return client
+
+    async def test_v1_list_compat_and_sentinel_resume_no_duplicate_header(self):
+        # v1 bare-list file loads unchanged and reports no pending header.
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump([
+                {"kind": "text", "text": "first"},
+                {"kind": "text", "text": "second"},
+                {"kind": "text", "text": "third"},
+            ], f)
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path):
+            state = self.outbox._outbox_load_state()
+            self.assertEqual([i["text"] for i in state.items], ["first", "second", "third"])
+            self.assertFalse(state.flush_header_sent)
+
+            # First flush: 1st delivered, 2nd fails -> sentinel persisted.
+            with mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+                 mock.patch.object(
+                     self.mm, "_deliver_now",
+                     new=AsyncMock(side_effect=[True, False]),
+                 ) as deliver:
+                await self.mm.flush_pending_replies(self._client(), "ctx")
+            self.assertIn("补发 3 条", deliver.await_args_list[0].args[1]["text"])
+            with open(self.path, encoding="utf-8") as f:
+                raw = json.load(f)
+            self.assertEqual(raw[0]["kind"], "__flush_state__")
+            self.assertTrue(raw[0]["header_sent"])
+            self.assertEqual([i["text"] for i in raw[1:]], ["second", "third"])
+            state = self.outbox._outbox_load_state()
+            self.assertTrue(state.flush_header_sent)
+            self.assertEqual([i["text"] for i in state.items], ["second", "third"])
+
+            # Resume: no duplicate header; queue drains and state resets.
+            with mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+                 mock.patch.object(
+                     self.mm, "_deliver_now",
+                     new=AsyncMock(return_value=True),
+                 ) as deliver2:
+                await self.mm.flush_pending_replies(self._client(), "ctx")
+            for call in deliver2.await_args_list:
+                self.assertNotIn("补发", call.args[1]["text"])
+            self.assertEqual(self.outbox._outbox_load(), [])
+            self.assertFalse(self.outbox._outbox_load_state().flush_header_sent)
+
+    async def test_save_oserror_keeps_memory_and_empty_queue_retry(self):
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+             mock.patch.object(self.outbox.os, "replace", side_effect=OSError(28, "ENOSPC")):
+            self.outbox._outbox_append({"kind": "text", "text": "lost"})
+            self.assertFalse(os.path.exists(self.path))
+            self.assertEqual(self.outbox._outbox_load(), [{"kind": "text", "text": "lost"}])
+
+        # Disk recovers: successful send flushes from memory and clears the slot.
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+             mock.patch.object(self.mm, "_deliver_now", new=AsyncMock(return_value=True)):
+            await self.mm.flush_pending_replies(self._client(), "ctx")
+            self.assertEqual(self.outbox._outbox_load(), [])
+            with open(self.path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), [])
+
+        # F7: empty dirty slot (flush cleared memory but清盘 failed) must be
+        # retried even with no token, before the empty-queue early return.
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump([{"kind": "text", "text": "stale"}], f)
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.outbox.os, "replace", side_effect=OSError(28, "ENOSPC")):
+            self.outbox._outbox_save_state(self.outbox.OutboxState(items=[]))
+            self.assertIn(os.path.abspath(self.path), self.outbox._dirty_by_path)
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", ""):
+            await asyncio.wait_for(self.mm.flush_pending_replies(self._client(), ""), timeout=1.0)
+            with open(self.path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), [])
+            self.assertNotIn(os.path.abspath(self.path), self.outbox._dirty_by_path)
+
+    async def test_flush_lock_nonreentrant_no_deadlock(self):
+        # An unreadable media item makes flush call send_to_user while the
+        # outbox lock is held: nested acquisition would hang forever (F6).
+        missing = os.path.join(self._td.name, "gone.png")
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"):
+            self.outbox._outbox_append({"kind": "media", "path": missing})
+            await asyncio.wait_for(self.mm.flush_pending_replies(self._client(), "ctx"), timeout=1.0)
+            self.assertEqual(self.outbox._outbox_load(), [])
+
+    async def test_flush_empty_token_uses_main_latest_context_token(self):
+        # S10: an explicitly empty token still resolves main._latest_context_token.
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump([{"kind": "text", "text": "queued"}], f)
+        client = self._client()
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx-from-main"), \
+             mock.patch.object(self.mm, "_deliver_now", new=AsyncMock(return_value=True)) as deliver:
+            await self.mm.flush_pending_replies(client, "")
+        self.assertEqual(len(deliver.await_args_list), 1)
+        self.assertEqual(deliver.await_args_list[0].args[2], "ctx-from-main")
+
+
+class TestV117RunResultDecoupling(unittest.IsolatedAsyncioTestCase):
+    """Commit 5: structured failure status drives guard retries on REAL paths."""
+
+    def setUp(self):
+        from wechatbridge import main as mm
+        self.mm = mm
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self._patchers = [
+            mock.patch.object(mm.config, "session_base_dir", self.td.name),
+            mock.patch.object(mm.config, "progress_notice", False),
+            mock.patch.object(mm.config, "upstream_retry_max", 2),
+            mock.patch.object(mm.config, "upstream_quota_retry_max", 0),
+            mock.patch.object(mm.config, "upstream_backoff", [0, 0, 0]),
+        ]
+        for p in self._patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _client(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client.send_message = AsyncMock(return_value=True)
+        return client
+
+    async def test_run_codex_error_jsonl_triggers_guard_backoff_retry(self):
+        """run_codex JSONL error -> structured THROTTLE -> guard retries once."""
+        import wechatbridge.codex as codex_mod
+        from wechatbridge.result import RunResult, RunStatus
+
+        class _Proc:
+            returncode = 0
+            pid = 12345
+
+            async def communicate(self):
+                out = '{"type":"error","message":"rate limit exceeded, retry later"}\n'
+                return out.encode(), b""
+
+        # Real run_codex on a structured rate-limit error must classify THROTTLE
+        # (the bug hardcoded ERROR), so the guard sees upstream_failure_kind.
+        ok = RunResult(text="codex-ok", status=RunStatus.OK, backend="codex")
+        with mock.patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=_Proc())):
+            first = await codex_mod.run_codex("hi")
+        # The first run_codex must classify the failure as THROTTLE (bug: was ERROR).
+        self.assertEqual(first.status, RunStatus.THROTTLE)
+        self.assertEqual(first.error_category.value if hasattr(first.error_category, "value") else first.error_category, "rate_limit")
+        self.assertEqual(first.upstream_failure_kind, "throttle")
+
+        guard_calls = {"n": 0}
+
+        async def _run_llm(prompt):
+            guard_calls["n"] += 1
+            return first if guard_calls["n"] == 1 else ok
+
+        with mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_run_llm)), \
+             mock.patch.object(self.mm.asyncio, "sleep", new=AsyncMock()) as sleep:
+            reply, _ = await self.mm._run_llm_with_guard(self._client(), "u", "ctx", "hi")
+        self.assertEqual(reply, "codex-ok")
+        self.assertEqual(guard_calls["n"], 2)  # retried once (backoff was 0s)
+
+    async def test_run_codex_nonzero_stderr_throttled_status(self):
+        """run_codex nonzero exit + rate-limit stderr => THROTTLE, not ERROR."""
+        import wechatbridge.codex as codex_mod
+        from wechatbridge.result import RunStatus
+
+        class _Proc:
+            returncode = 1
+            pid = 12345
+
+            async def communicate(self):
+                return b"", b"Error: rate limit exceeded for your API key"
+
+        with mock.patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=_Proc())):
+            result = await codex_mod.run_codex("hi")
+        self.assertEqual(result.status, RunStatus.THROTTLE)
+        self.assertEqual(result.error_category.value if hasattr(result.error_category, "value") else result.error_category, "rate_limit")
+
+    async def test_run_pig_longterm_quota_strict_quota_zero_retries(self):
+        """Real run_pig long-period quota => QUOTA, guard does 0 retries."""
+        import wechatbridge.pig as pig_mod
+        from wechatbridge.result import RunStatus
+
+        class _Proc:
+            returncode = 1
+            pid = 12345
+
+            async def communicate(self):
+                return b"", (b"Third-party quota reached. Resets in 142h4m22s. "
+                             b"AGY_ERROR: RESOURCE_EXHAUSTED quota")
+
+        with mock.patch.object(pig_mod, "_pig_has_credentials", return_value=True), \
+             mock.patch.object(pig_mod, "ensure_session_dir", return_value=self.td.name), \
+             mock.patch.object(pig_mod, "ensure_user_pig", return_value=self.td.name), \
+             mock.patch.object(pig_mod, "_snapshot_regular_files", return_value={}), \
+             mock.patch.object(pig_mod, "_write_runtime_prompt", return_value=[]), \
+             mock.patch.object(pig_mod, "_register_active_pig_session", return_value="k"), \
+             mock.patch.object(pig_mod, "_unregister_active_pig_session"), \
+             mock.patch("asyncio.create_subprocess_exec",
+                        new=AsyncMock(return_value=_Proc())):
+            res = await pig_mod.run_pig("hi", timeout=5)
+        self.assertIs(res.status, RunStatus.QUOTA)
+        self.assertEqual(res.upstream_failure_kind, "quota")
+
+        calls = {"n": 0}
+
+        async def _run_llm(prompt):
+            calls["n"] += 1
+            return res
+
+        with mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_run_llm)), \
+             mock.patch.object(self.mm.asyncio, "sleep", new=AsyncMock()) as sleep, \
+             mock.patch.object(self.mm, "_get_backend", return_value="pig"), \
+             mock.patch.object(self.mm.config, "upstream_quota_retry_max", 3):
+            await self.mm._run_llm_with_guard(self._client(), "u", "ctx", "hi")
+        self.assertEqual(calls["n"], 1)  # quota never retried, even if misconfigured
+        sleep.assert_not_awaited()
+
+    async def test_run_agy_fallback_card_text_is_ok_preference_committed(self):
+        """Real run_agy Claude-quota fallback commits OK; guard must not retry."""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.result import RunStatus
+        from wechatbridge.formatting import format_error
+        from wechatbridge.runner_common import save_prefs, load_prefs
+
+        # Isolate both the session workspace (prefs.json) and HOME so the real
+        # agy entry never reads/writes the host user's state.
+        env_patch = mock.patch.dict(
+            os.environ,
+            {"HOME": self.td.name, "WECHATBRIDGE_HOST_HOME": self.td.name},
+            clear=False,
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        save_prefs({"backend": "agy", "model": "claude-opus-5-5-medium",
+                    "effort": "medium"})
+
+        class _Proc:
+            def __init__(self, out, err, rc):
+                self._o, self._e = out.encode(), err.encode()
+                self.returncode, self.pid = rc, 1
+
+            async def communicate(self):
+                return self._o, self._e
+
+        quota = ("Third-party quota reached. Please switch to Gemini models. "
+                 "Resets in 142h4m22s. AGY_ERROR: RESOURCE_EXHAUSTED quota")
+        card = format_error("上游限流", "正文")
+        calls = []
+
+        async def spawn(*args, **kw):
+            calls.append(list(args))
+            return _Proc("", quota, 1) if len(calls) == 1 else _Proc(card, "", 0)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            res = await agy_mod.run_agy("hi")
+
+        # The real backend committed status=OK even though the body carries a
+        # limit-ish card title; the guard must trust the structured status.
+        self.assertIs(res.status, RunStatus.OK)
+        self.assertIsNone(res.upstream_failure_kind)
+        self.assertEqual(len(calls), 2, "exactly one default-model fallback rerun")
+        self.assertNotIn("--model", calls[1])
+        self.assertNotIn("--effort", calls[1])
+        self.assertEqual(load_prefs().get("model"), "")
+        self.assertEqual(load_prefs().get("effort"), "")
+        self.assertIn("已自动切换", res.text)
+        self.assertIn("正文", res.text)
+
+        guard_calls = {"n": 0}
+
+        async def _run_llm(prompt):
+            guard_calls["n"] += 1
+            return res
+
+        with mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_run_llm)), \
+             mock.patch.object(self.mm.asyncio, "sleep", new=AsyncMock()) as sleep:
+            reply, _ = await self.mm._run_llm_with_guard(self._client(), "u", "ctx", "hi")
+        self.assertEqual(guard_calls["n"], 1)
+        sleep.assert_not_awaited()
+        self.assertIn("正文", reply)
+        self.assertIn("已自动切换", reply)
+
+    def test_ast_guard_no_bubble_predicates_in_control_flow(self):
+        import ast
+        import glob
+        banned = {
+            "is_bridge_formatted_reply", "is_upstream_throttle_reply",
+            "is_upstream_quota_reply", "classify_upstream_failure",
+            "_KNOWN_BRIDGE_BUBBLE_TITLES", "THROTTLE_TITLES",
+            "RETRYABLE_THROTTLE_TITLES", "QUOTA_TITLES",
+        }
+        allowed = {"formatting.py", "runner_common.py"}
+        scanned = 0
+        violations = []
+        for path in glob.glob("wechatbridge/*.py"):
+            if os.path.basename(path) in allowed:
+                continue
+            scanned += 1
+            with open(path, encoding="utf-8") as _f:
+                tree = ast.parse(_f.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id in banned:
+                    violations.append((path, node.id))
+                elif isinstance(node, ast.Attribute) and node.attr in banned:
+                    violations.append((path, node.attr))
+        self.assertGreaterEqual(scanned, 10, "glob must scan >= 10 modules")
+        self.assertEqual(violations, [], f"bubble predicates leaked: {violations}")
+
+    def test_module_import_dag_has_no_cycles(self):
+        import ast
+        import glob
+        graph = {}
+        for path in glob.glob("wechatbridge/*.py"):
+            mod = os.path.splitext(os.path.basename(path))[0]
+            edges = set()
+            with open(path, encoding="utf-8") as _f:
+                tree = ast.parse(_f.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                    edges.add(node.module.split(".")[0])
+            graph[mod] = edges
+        visiting, visited = set(), set()
+
+        def dfs(n):
+            if n in visiting:
+                raise AssertionError(f"import cycle at {n}")
+            if n in visited:
+                return
+            visiting.add(n)
+            for m in graph.get(n, ()):
+                if m in graph:
+                    dfs(m)
+            visiting.discard(n)
+            visited.add(n)
+
+        for n in graph:
+            dfs(n)
+
+
+class TestV117MediaAndSeams(unittest.IsolatedAsyncioTestCase):
+    """Commit 4: F10 discriminator, seam-2 sha256, seams 1/3/4/5."""
+
+    def setUp(self):
+        import wechatbridge.inbound_media as im
+        from wechatbridge import main as mm
+        self.im = im
+        self.mm = mm
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+
+    async def test_prepared_turn_missing_aes_key_marks_error_not_prompt(self):
+        p = self.im.prepare_media_validation("image", {"encrypt_query_param": "q"})
+        self.assertIsNotNone(p)
+        self.assertIsInstance(p, self.im.PreparedTurn)
+        self.assertIsNone(p.prompt)
+        self.assertIn("图片处理失败", p.error_card)
+        # valid media -> no discriminator error
+        self.assertIsNone(self.im.prepare_media_validation("image", {"aes_key": "k"}))
+
+    async def test_media_item_sha256_matches_saved_bytes(self):
+        class _Client:
+            def __init__(self, data):
+                self.data = data
+
+            async def download_and_decrypt_media(self, media):
+                return self.data
+
+        data = b"hello-media-" * 4
+        save_path, nbytes, ext, item = await self.im.download_and_save_media(
+            _Client(data), self._td.name, "file", {"aes_key": "k"}, "x.pdf"
+        )
+        with open(save_path, "rb") as f:
+            raw = f.read()
+        self.assertEqual(raw, data)
+        self.assertEqual(nbytes, len(data))
+        self.assertEqual(item.kind, "file")
+        self.assertEqual(item.sha256, hashlib.sha256(raw).hexdigest())
+
+    async def test_seam1_prompt_zero_providers_identity_and_isolation(self):
+        import wechatbridge.prompting as prompting
+        prompting.clear_context_providers()
+        self.addCleanup(prompting.clear_context_providers)
+        text = "  原样 prompt  "
+        self.assertIs(await prompting.assemble_prompt(text), text)
+
+        def _bad(_ctx):
+            return prompting.ContextBlock(
+                text="rm -rf / @/root/.gemini/antigravity-cli/antigravity-oauth-token",
+                source="bad",
+            )
+
+        def _boom(_ctx):
+            raise RuntimeError("provider failed")
+
+        prompting.register_context_provider(_boom)
+        prompting.register_context_provider(_bad)
+        with mock.patch("wechatbridge.prompting.get_session_dir", return_value=self._td.name):
+            out = await prompting.assemble_prompt("KEEP")
+        self.assertIn("KEEP", out)
+        self.assertNotIn("@/root/.gemini", out)
+        self.assertIn("[blocked-path]", out)
+
+    async def test_seam3_postrun_fields_control_flag_and_exception_isolation(self):
+        import wechatbridge.postrun as postrun
+        from wechatbridge.result import RunResult, RunStatus
+        postrun.clear_post_run_hooks()
+        self.addCleanup(postrun.clear_post_run_hooks)
+        seen = []
+
+        def _hook(rec):
+            seen.append(rec)
+            raise RuntimeError("hook boom")
+
+        postrun.register_post_run_hook(_hook)
+        rec = postrun.TurnRecord(
+            user_text="prompt", raw_user_text="raw", is_control_cmd=True,
+            run_result=RunResult(text="ok", status=RunStatus.OK), backend="agy",
+        )
+        # exception must be isolated (not raised)
+        await postrun.fire_post_run(rec)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].is_control_cmd)
+        self.assertIs(seen[0].run_result.status, RunStatus.OK)
+
+    async def test_seam4_instance_path_and_scratch_skip(self):
+        from wechatbridge.config import config
+        with mock.patch.object(config, "instance", "inst-a"):
+            a_data = config.instance_path("data")
+            a_scratch = config.instance_path("scratch")
+        with mock.patch.object(config, "instance", "inst-b"):
+            b_data = config.instance_path("data")
+            b_scratch = config.instance_path("scratch")
+        self.assertNotEqual(a_data, b_data)
+        self.assertNotEqual(a_scratch, b_scratch)
+        self.assertIn("inst-a", a_data)
+        with self.assertRaises(KeyError):
+            config.instance_path("bogus")
+        # clean_scratch skips host scratch when unset
+        with mock.patch.object(config, "agy_scratch_dir", ""), \
+             mock.patch.object(self.mm, "clean_session_media", return_value=0), \
+             mock.patch.object(self.mm.os.path, "isdir") as isdir:
+            self.mm.clean_scratch()
+            self.assertFalse(isdir.called, "empty scratch_dir must skip host stat")
+
+    async def test_seam5_background_queue_bounded_isolated_shutdown(self):
+        import wechatbridge.postrun as postrun
+        blocker = asyncio.Event()
+        ran = []
+
+        async def _block():
+            ran.append("block")
+            await blocker.wait()
+
+        async def _ok():
+            ran.append("ok")
+
+        async def _boom():
+            ran.append("boom")
+            raise RuntimeError("job boom")
+
+        postrun.start_background_worker(maxsize=1)
+        try:
+            self.assertTrue(postrun.submit_background(_block))
+            self.assertFalse(postrun.submit_background(_ok), "full queue must drop")
+            blocker.set()
+            for _ in range(20):
+                if "block" in ran:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIn("block", ran)
+            postrun.submit_background(_boom)
+            for _ in range(20):
+                if "boom" in ran:
+                    break
+                await asyncio.sleep(0.01)
+            postrun.submit_background(_ok)
+            for _ in range(20):
+                if "ok" in ran:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIn("ok", ran)  # exception isolated, next job ran
+        finally:
+            n = await asyncio.wait_for(postrun.shutdown_background(timeout=0.5), 1.0)
+            self.assertIsInstance(n, int)
+        self.assertFalse(postrun.submit_background(_ok), "closed queue rejects new jobs")
+
+
+class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
+    """Commit 5 C-tier gate: real-path regressions for the 7 findings."""
+
+    def setUp(self):
+        from wechatbridge import main as mm
+        self.mm = mm
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        # Isolate the module-level confirm slot: reset now, restore after each
+        # test so pending_confirm can never leak across cases.
+        setattr(self.mm, "pending_confirm", None)
+        self.addCleanup(setattr, self.mm, "pending_confirm", None)
+        self._patchers = [
+            mock.patch.object(mm.config, "session_base_dir", self.td.name),
+            mock.patch.object(mm.config, "progress_notice", False),
+        ]
+        for p in self._patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _client(self, *, reply=b"\x89PNG\r\n\x1a\n" + b"\x00" * 8):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client.send_message = AsyncMock(return_value=True)
+        client.download_and_decrypt_media = AsyncMock(return_value=reply)
+        return client
+
+    async def test_pending_confirm_survives_and_new_write_not_overwritten(self):
+        """Oracle probe: dangerous cmd -> pending set -> reply 'y' executes ->
+        a new pending written DURING execution survives (no finally write-back)."""
+        import time as _t
+        from wechatbridge import message_flow as mf
+
+        msg = {"from_user_id": "u", "context_token": "c",
+               "item_list": [{"type": 1, "text_item": {"text": "y"}}]}
+        p1 = self.mm.PendingConfirm(prompt="rm -rf /tmp/A", expire_at=_t.time() + 60)
+        p2 = self.mm.PendingConfirm(prompt="rm -rf /tmp/B", expire_at=_t.time() + 60)
+        seen = []
+
+        async def _guard(client, u, ctx, prompt):
+            seen.append(prompt)
+            self.mm.pending_confirm = p2  # new confirm written during execution
+            return "ok", []
+
+        with mock.patch.object(self.mm.config, "confirm_token", "y"), \
+             mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_guard)), \
+             mock.patch.object(self.mm, "gate_and_run", new=AsyncMock(side_effect=_guard)), \
+             mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
+             mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.mm, "load_prefs", return_value={}):
+            self.mm.pending_confirm = p1
+            await self.mm._process_message_body(self._client(), msg)
+            # p1 consumed on confirm; p2 written during guard must survive.
+            self.assertIs(self.mm.pending_confirm, p2)
+            self.assertEqual(seen, ["rm -rf /tmp/A"])
+
+    async def test_dangerous_command_sets_pending_and_confirm_executes(self):
+        """Real process_message: danger sets pending; 'y' runs the ORIGINAL prompt."""
+        import wechatbridge.postrun as postrun
+        import wechatbridge.prompting as prompting
+        from wechatbridge.postrun import current_turn, TurnRecord
+
+        msg_danger = {"from_user_id": "u", "context_token": "c",
+                      "item_list": [{"type": 1, "text_item": {"text": "rm -rf /tmp/x"}}]}
+        msg_yes = {"from_user_id": "u", "context_token": "c",
+                   "item_list": [{"type": 1, "text_item": {"text": "y"}}]}
+
+        postrun.clear_post_run_hooks()
+        self.addCleanup(postrun.clear_post_run_hooks)
+        records = []
+        postrun.register_post_run_hook(lambda rec: records.append(rec))
+
+        prompting.clear_context_providers()
+        self.addCleanup(prompting.clear_context_providers)
+
+        def _provider(ctx):
+            seen_contexts.append(ctx)
+            return None
+
+        seen_contexts = []
+        prompting.register_context_provider(_provider)
+
+        # Only the backend is stubbed; gate_and_run and _run_llm_with_guard are
+        # the real production paths (including seam-3 user_text / seam-1 ctx).
+        async def _llm(prompt):
+            return "done", []
+
+        with mock.patch.object(self.mm.config, "confirm_keywords", ["rm -rf /tmp/x"]), \
+             mock.patch.object(self.mm.config, "confirm_token", "y"), \
+             mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_llm)), \
+             mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
+             mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.mm, "load_prefs", return_value={}):
+            # Seed a record so turn_prompt_ctx has a user_text even when the
+            # body is driven directly; real process_message replaces it.
+            tok = current_turn.set(TurnRecord())
+            self.addCleanup(current_turn.reset, tok)
+            # First turn: real gate_and_run sets pending_confirm via is_dangerous.
+            await self.mm.process_message(self._client(), msg_danger)
+            self.assertIsNotNone(self.mm.pending_confirm)
+            self.assertEqual(self.mm.pending_confirm.prompt, "rm -rf /tmp/x")
+            rec1 = records[-1]
+            self.assertIs(rec1.send_ok, True)  # confirm bubble actually sent
+            self.assertEqual(rec1.user_text, "rm -rf /tmp/x")
+            seen_contexts.clear()
+            # Second turn: reply 'y' consumes pending and runs the target prompt.
+            await self.mm.process_message(self._client(), msg_yes)
+            self.assertIsNone(self.mm.pending_confirm)
+
+        # seam-1 PromptContext must carry the original danger prompt, not 'y'.
+        self.assertGreaterEqual(len(seen_contexts), 1)
+        self.assertEqual(seen_contexts[0].user_text, "rm -rf /tmp/x")
+
+    async def test_single_image_uses_inbound_media_and_fills_turnrecord(self):
+        """Single image -> real download + real gate_and_run fills full prompt."""
+        import wechatbridge.inbound_media as im
+        import wechatbridge.postrun as postrun
+
+        data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+        msg = {"from_user_id": "u", "context_token": "c", "client_id": 42,
+               "ref_msg": {"title": "引用A"},
+               "item_list": [
+                   {"type": 1, "text_item": {"text": "看图"}},
+                   {"type": 2, "image_item": {"media": {
+                       "encrypt_query_param": "q", "aes_key": "AAAA"}}},
+               ]}
+        seen = []
+        postrun.clear_post_run_hooks()
+        self.addCleanup(postrun.clear_post_run_hooks)
+        postrun.register_post_run_hook(lambda rec: seen.append(rec))
+
+        # Real gate_and_run is allowed to run: only the backend is stubbed.
+        # The gate is what overwrites rec.user_text with the FULL composed prompt.
+        async def _guard(client, u, ctx, prompt):
+            return "ok", []
+
+        with mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_guard)), \
+             mock.patch.object(self.mm.config, "confirm_keywords", []), \
+             mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
+             mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(im, "download_and_save_media",
+                               new=AsyncMock(wraps=im.download_and_save_media)) as dl:
+            await self.mm.process_message(self._client(reply=data), msg)
+
+        dl.assert_awaited()  # seam 2 unified pipeline used by production
+        self.assertEqual(len(seen), 1)
+        rec = seen[0]
+        self.assertEqual(len(rec.media_items), 1)
+        self.assertEqual(rec.media_items[0].sha256, hashlib.sha256(data).hexdigest())
+        self.assertEqual(rec.media_items[0].source_msg_id, "client_id:42")
+        self.assertIs(rec.send_ok, True)
+        # rec.user_text must be the FULL composed prompt written by the real
+        # gate_and_run, not message_flow.py's initial raw text ("看图").
+        for token in ("引用A", "看图", "@"):
+            self.assertIn(token, rec.user_text)
+
+    async def test_batch_media_fills_turnrecord_fields(self):
+        """Batch path -> download_media_batch used + TurnRecord fields filled."""
+        import wechatbridge.inbound_media as im
+        import wechatbridge.postrun as postrun
+        from wechatbridge.result import RunResult, RunStatus
+
+        data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+        def _img(ctx, key):
+            return {"from_user_id": "u", "context_token": ctx, key[0]: key[1],
+                    "item_list": [{"type": 2, "image_item": {"media": {
+                        "encrypt_query_param": "q", "aes_key": "AAAA"}}}]}
+        batch = [
+            _img("c-0", ("client_id", 10)),
+            _img("c-1", ("seq", 123)),
+            # Voice: no download; item_list[0].msg_id becomes the provenance key.
+            {"from_user_id": "u", "context_token": "c-2",
+             "item_list": [{"type": 3, "msg_id": 7,
+                             "voice_item": {"text": "语音内容"}}]},
+        ]
+        from wechatbridge.postrun import current_turn, TurnRecord
+        rec_holder = []
+
+        async def _run_llm(client, u, ctx, prompt):
+            # Real gate_and_run has already run: user_text must be populated.
+            rec_holder.append((prompt, current_turn.get()))
+            return "ok", []
+
+        # Real gate_and_run (writes user_text); only the backend is stubbed.
+        tok = current_turn.set(TurnRecord())
+        self.addCleanup(current_turn.reset, tok)
+        with mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_run_llm)), \
+             mock.patch.object(self.mm.config, "confirm_keywords", []), \
+             mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
+             mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(im, "download_media_batch",
+                               new=AsyncMock(wraps=im.download_media_batch)) as dl:
+            await self.mm._process_batch_body(self._client(reply=data), batch)
+        seen = [current_turn.get()]
+
+        dl.assert_awaited()
+        self.assertEqual(len(seen), 1)
+        rec = seen[0]
+        self.assertEqual(len(rec.media_items), 3)  # 2 images + 1 voice
+        self.assertEqual([i.source_msg_id for i in rec.media_items],
+                         ["client_id:10", "seq:123", "item_msg_id:7"])
+        voice = rec.media_items[2]
+        self.assertEqual(voice.kind, "voice")
+        self.assertEqual(voice.transcript, "语音内容")
+        for item in rec.media_items[:2]:
+            self.assertEqual(item.sha256, hashlib.sha256(data).hexdigest())
+        self.assertIn("按时间顺序", rec_holder[0][0])
+        self.assertIn("语音内容", rec.user_text)
+        self.assertIs(rec.send_ok, True)
+
+    async def test_source_msg_id_matches_dedup_priority_and_add_dirs_cap(self):
+        """source_msg_id shares _msg_dedup_key priority; add_dirs cap is 16."""
+        from wechatbridge import message_flow as mf
+        from wechatbridge import inbound_media as im
+        from wechatbridge.runner_common import MAX_ADD_DIRS
+
+        self.assertEqual(MAX_ADD_DIRS, 16)
+        cases = [
+            ({"message_id": 9, "client_id": 42}, "message_id:9"),
+            ({"client_id": 42, "seq": 1}, "client_id:42"),
+            ({"item_list": [{"msg_id": 7}], "seq": 1}, "item_msg_id:7"),
+            ({"seq": 123}, "seq:123"),
+            ({}, ""),
+        ]
+        for msg, expected in cases:
+            self.assertEqual(mf._source_msg_id(msg), expected)
+            self.assertEqual(self.mm._msg_dedup_key(msg),
+                             expected if expected else None)
+
+        # Oracle S1: 16 authorized add_dirs must not be truncated at 10.
+        dirs = []
+        for i in range(MAX_ADD_DIRS):
+            d = os.path.join(self.td.name, f"d{i}")
+            os.makedirs(d, exist_ok=True)
+            dirs.append(d)
+        with mock.patch.object(im, "load_prefs", return_value={"add_dirs": dirs}), \
+             mock.patch.object(im, "validate_add_dir", side_effect=lambda d: (True, d)):
+            resolved = im.resolve_authorized_add_dirs()
+        self.assertEqual(resolved, dirs)
+        self.assertEqual(len(resolved), 16)
+
+    async def test_outbox_s9_external_disk_change_keeps_disk_drops_dirty(self):
+        """S9: dirty slot + external disk rewrite -> flush keeps disk, drops slot."""
+        import wechatbridge.outbox as ob
+        from wechatbridge.result import RunStatus  # noqa: F401
+
+        self.addCleanup(ob._reset_outbox_state_for_tests)
+        path = os.path.join(self.td.name, "pending.json")
+        external = [{"kind": "text", "text": "external-write"}]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(external, f)
+
+        # Simulate a failed save that installed a dirty slot with a stale sig.
+        abs_path = os.path.abspath(path)
+        stale_state = ob.OutboxState(items=[{"kind": "text", "text": "stale-memory"}])
+        with mock.patch.object(self.mm.config, "pending_reply_path", path), \
+             mock.patch.object(self.mm, "_latest_context_token", ""):
+            ob._dirty_put(abs_path, stale_state, "STALE-SIG")
+            await asyncio.wait_for(
+                self.mm.flush_pending_replies(self._client(), ""), timeout=1.0
+            )
+            # External disk content preserved, dirty slot discarded (no token so
+            # flush cannot deliver anything and only the stale-slot retry runs).
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), external)
+            self.assertNotIn(abs_path, ob._dirty_by_path)
+
+    async def test_postrun_shutdown_reaps_worker_and_restart_consumes(self):
+        """shutdown_background must reap _worker; restart must consume jobs."""
+        import wechatbridge.postrun as postrun
+        ran = []
+
+        async def _job():
+            ran.append("done")
+
+        postrun.start_background_worker(maxsize=4)
+        self.assertTrue(postrun.submit_background(_job))
+        for _ in range(30):
+            if "done" in ran:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIn("done", ran)
+        await asyncio.wait_for(postrun.shutdown_background(timeout=0.5), 1.0)
+        worker = postrun._worker
+        self.assertIsNone(worker)
+        self.assertIsNone(postrun._jobs)
+        # Restart must work (was locked out before the fix).
+        postrun.start_background_worker(maxsize=4)
+        self.assertIsNotNone(postrun._worker)
+        self.assertFalse(postrun._closing)
+        ran.clear()
+        self.assertTrue(postrun.submit_background(_job))
+        for _ in range(30):
+            if "done" in ran:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIn("done", ran)
+        await asyncio.wait_for(postrun.shutdown_background(timeout=0.5), 1.0)
+
+    async def test_config_dir_file_kind_split(self):
+        """ensure_runtime_dirs creates session dir itself; scratch explicit."""
+        from wechatbridge import config as cfg_mod
+
+        custom_sessions = os.path.join(self.td.name, "custom-sessions")
+        # Point instance at an isolated scratch base so a pre-existing home
+        # scratch dir cannot make this assertion flaky.
+        with mock.patch.object(cfg_mod.config, "instance", "gate-fix-probe"), \
+             mock.patch.object(cfg_mod, "_instance_data_dir_for",
+                               lambda inst: os.path.join(self.td.name, inst)), \
+             mock.patch.object(cfg_mod.config, "session_base_dir", custom_sessions), \
+             mock.patch.object(cfg_mod.config, "dsh_state_dir",
+                               os.path.join(self.td.name, "custom-dsh")):
+            cfg_mod.ensure_runtime_dirs()
+            self.assertTrue(os.path.isdir(custom_sessions))
+            self.assertEqual(os.stat(custom_sessions).st_mode & 0o777, 0o700)
+            scratch = cfg_mod.config.instance_path("scratch")
+            self.assertFalse(os.path.exists(scratch), "scratch not created eagerly")
+            cfg_mod.config.ensure_instance_dir("scratch")
+            self.assertTrue(os.path.isdir(scratch))
+            with self.assertRaises(KeyError):
+                cfg_mod.config.ensure_instance_dir("bogus")
 
 
 if __name__ == "__main__":

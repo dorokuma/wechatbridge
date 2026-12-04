@@ -1,0 +1,388 @@
+"""L2 per-user preference persistence (``prefs.json``) and model canonicalisation."""
+
+from __future__ import annotations
+
+import json
+import os
+
+from .config import config
+from .result import resolve_facade_attr
+from .workspace import get_session_dir
+
+import logging
+logger = logging.getLogger("wechatbridge.runner.prefs")
+
+
+KNOWN_BACKENDS = ("agy", "grok", "codex", "dsh", "pig")
+
+
+BACKEND_SCOPED_KEYS = ("model", "effort", "mode")
+
+
+def _default_backend() -> str:
+    b = getattr(config, "backend", "agy") or "agy"
+    return b if b in KNOWN_BACKENDS else "agy"
+
+
+def _empty_backend_slot() -> dict:
+    return {"model": "", "effort": "", "mode": ""}
+
+
+def _slot_from(data) -> dict:
+    """Normalize a by_backend slot to model/effort/mode strings."""
+    if not isinstance(data, dict):
+        return _empty_backend_slot()
+    return {
+        "model": data.get("model") or "",
+        "effort": data.get("effort") or "",
+        "mode": data.get("mode") or "",
+    }
+
+
+def default_prefs() -> dict:
+    """Fresh prefs: empty model/effort/mode means CLI built-in default."""
+    backend = _default_backend()
+    return {
+        "model": "",
+        "effort": "",
+        "mode": "",
+        "add_dirs": [],
+        "backend": backend,
+        "by_backend": {b: _empty_backend_slot() for b in KNOWN_BACKENDS},
+    }
+
+
+def normalize_prefs(data: dict | None) -> dict:
+    """Fill defaults, migrate flat prefs → by_backend, ensure structure.
+
+    Migration (no by_backend yet): copy top-level model/effort/mode into the
+    *current* backend slot only; other backends stay empty (project default).
+    """
+    base = default_prefs()
+    if not isinstance(data, dict):
+        return base
+
+    backend = data.get("backend") or base["backend"]
+    if backend not in KNOWN_BACKENDS:
+        backend = base["backend"]
+
+    model = data.get("model") if data.get("model") is not None else ""
+    effort = data.get("effort") if data.get("effort") is not None else ""
+    mode = data.get("mode") if data.get("mode") is not None else ""
+    if not isinstance(model, str):
+        model = str(model) if model else ""
+    if not isinstance(effort, str):
+        effort = str(effort) if effort else ""
+    if not isinstance(mode, str):
+        mode = str(mode) if mode else ""
+
+    add_dirs = data.get("add_dirs", [])
+    if not isinstance(add_dirs, list):
+        add_dirs = []
+
+    raw_by = data.get("by_backend")
+    if isinstance(raw_by, dict):
+        by_backend = {b: _slot_from(raw_by.get(b)) for b in KNOWN_BACKENDS}
+        # Keep any extra backend keys only if well-formed (forward-compatible)
+        for k, v in raw_by.items():
+            if k not in by_backend and isinstance(v, dict):
+                by_backend[k] = _slot_from(v)
+    else:
+        # Legacy flat file: attribute current active fields to current backend only
+        by_backend = {b: _empty_backend_slot() for b in KNOWN_BACKENDS}
+        by_backend[backend] = {
+            "model": model or "",
+            "effort": effort or "",
+            "mode": mode or "",
+        }
+
+    return {
+        "model": model or "",
+        "effort": effort or "",
+        "mode": mode or "",
+        "add_dirs": add_dirs,
+        "backend": backend,
+        "by_backend": by_backend,
+    }
+
+
+def sync_active_to_memory(prefs: dict) -> None:
+    """Write top-level model/effort/mode into by_backend[current backend]."""
+    backend = prefs.get("backend") or _default_backend()
+    if backend not in KNOWN_BACKENDS:
+        backend = _default_backend()
+        prefs["backend"] = backend
+    by = prefs.setdefault("by_backend", {})
+    if not isinstance(by, dict):
+        by = {}
+        prefs["by_backend"] = by
+    slot = _empty_backend_slot()
+    for k in BACKEND_SCOPED_KEYS:
+        slot[k] = prefs.get(k) or ""
+    by[backend] = slot
+    # Ensure sibling backends exist
+    for b in KNOWN_BACKENDS:
+        if b not in by or not isinstance(by.get(b), dict):
+            by[b] = _empty_backend_slot()
+
+
+def apply_memory_to_active(prefs: dict, backend: str) -> None:
+    """Load by_backend[backend] into top-level model/effort/mode.
+
+    Empty slot → empty active fields (CLI default / project default).
+    """
+    if backend not in KNOWN_BACKENDS:
+        backend = _default_backend()
+    by = prefs.get("by_backend") if isinstance(prefs.get("by_backend"), dict) else {}
+    slot = _slot_from(by.get(backend))
+    for k in BACKEND_SCOPED_KEYS:
+        prefs[k] = slot.get(k) or ""
+
+
+def switch_backend_prefs(prefs: dict, new_backend: str) -> tuple[str, str]:
+    """Snapshot current backend memory, switch, restore target memory.
+
+    Returns (old_backend, new_backend). Mutates prefs in place.
+    First visit to a backend leaves model/effort/mode empty (CLI default).
+    """
+    if new_backend not in KNOWN_BACKENDS:
+        raise ValueError(f"unknown backend: {new_backend}")
+    old = prefs.get("backend") or _default_backend()
+    if old not in KNOWN_BACKENDS:
+        old = _default_backend()
+    # Persist whatever is active under the backend we are leaving
+    prefs["backend"] = old
+    sync_active_to_memory(prefs)
+    prefs["backend"] = new_backend
+    apply_memory_to_active(prefs, new_backend)
+    # Keep target slot materialised even if empty
+    sync_active_to_memory(prefs)
+    return old, new_backend
+
+
+def update_active_prefs(**fields) -> dict:
+    """Load prefs, update top-level fields, mirror into current backend memory, save.
+
+    Use for /model, /planning and any backend-scoped preference change.
+    Unknown keys are still written to the top level (e.g. add_dirs) but only
+    model/effort/mode are mirrored into by_backend.
+    """
+    prefs = load_prefs()
+    for k, v in fields.items():
+        if v is None:
+            prefs[k] = "" if k in BACKEND_SCOPED_KEYS else v
+        else:
+            prefs[k] = v
+    if any(k in BACKEND_SCOPED_KEYS for k in fields):
+        sync_active_to_memory(prefs)
+    save_prefs(prefs)
+    return prefs
+
+
+def format_model_label(model: str) -> str:
+    """Human-readable model for switch replies."""
+    model = (model or "").strip()
+    if not model:
+        return "默认（未指定）"
+    return model
+
+
+def load_prefs() -> dict:
+    """Load the single-workspace preferences (normalized + migrated).
+
+    After normalize, active model/effort/mode are re-aligned from
+    by_backend[current] so a stale top-level field cannot outlive memory.
+    """
+    session_dir = get_session_dir()
+    prefs_path = os.path.join(session_dir, "prefs.json")
+    try:
+        if os.path.exists(prefs_path):
+            with open(prefs_path, "r") as f:
+                data = json.load(f)
+            prefs = normalize_prefs(data)
+            apply_memory_to_active(prefs, prefs.get("backend") or _default_backend())
+            return prefs
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning("Failed to load prefs: %s", e)
+    return default_prefs()
+
+
+def save_prefs(prefs: dict) -> None:
+    """Save the single-workspace preferences to prefs.json."""
+    session_dir = get_session_dir()
+    os.makedirs(session_dir, exist_ok=True)
+    prefs_path = os.path.join(session_dir, "prefs.json")
+    try:
+        payload = normalize_prefs(prefs)
+        # Prefer caller's active fields / backend / add_dirs / by_backend
+        for k in BACKEND_SCOPED_KEYS:
+            if k in prefs:
+                payload[k] = prefs.get(k) or ""
+        if prefs.get("backend") in KNOWN_BACKENDS:
+            payload["backend"] = prefs["backend"]
+        if isinstance(prefs.get("add_dirs"), list):
+            payload["add_dirs"] = prefs["add_dirs"]
+        if isinstance(prefs.get("by_backend"), dict):
+            for b, slot in prefs["by_backend"].items():
+                payload["by_backend"][b] = _slot_from(slot)
+            for b in KNOWN_BACKENDS:
+                payload["by_backend"].setdefault(b, _empty_backend_slot())
+        # Current backend slot always mirrors active model/effort/mode
+        sync_active_to_memory(payload)
+        # tmp + os.replace 原子写，避免崩溃留下半截 prefs.json
+        tmp_path = prefs_path + ".tmp"
+        with open(tmp_path, "w") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, prefs_path)
+        # Keep caller's dict in sync with what was written
+        prefs.update(payload)
+    except OSError as e:
+        logger.error("Failed to save prefs: %s", e)
+
+
+def parse_model_effort(model: str) -> tuple[str, str | None]:
+    """Split 'gemini-3.6-flash-high' -> ('gemini-3.6-flash', 'high').
+
+    Returns (base_model, embedded_effort) where embedded_effort is None if
+    the model name does not end with -high, -medium, or -low.
+    """
+    for suffix in ("-high", "-medium", "-low"):
+        if model.endswith(suffix):
+            base = model[: -len(suffix)]
+            effort = suffix[1:]  # strip leading dash
+            return base, effort
+    return model, None
+
+
+_AGY_SUFFIX_FAMILIES = frozenset({
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+})
+
+
+_AGY_DEFAULT_SUFFIXES = frozenset({"low", "medium", "high"})
+
+
+_AGY_XHIGH_SUFFIXES = frozenset({"low", "medium", "high", "xhigh"})
+
+
+_AGY_FAMILY_SUFFIXES: dict[str, frozenset] = {
+    "gemini-4-neon": _AGY_XHIGH_SUFFIXES,
+    "gemini-4-hydrogen": _AGY_XHIGH_SUFFIXES,
+}
+
+
+_AGY_LEVEL_ORDER = ("low", "medium", "high", "xhigh", "max")
+
+
+_AGY_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+
+
+def canonical_agy_model(model: str, effort: str | None) -> str:
+    """Return an agy model id guaranteed to exist in `agy models` (or a bare
+    alias agy can resolve); never fabricate an id.
+
+    Rules:
+      - model carries a recognized level suffix (`-low`/`-medium`/`-high`/
+        `-xhigh`/`-max`):
+          * known family + level it ships -> keep the id verbatim (model
+            wins over any separate effort value); warns when a stored
+            effort disagrees with the suffix.
+          * known family + level it does not ship -> clamp to the family's
+            highest shipped level with a warning.
+          * unknown family -> strip the suffix with a warning and treat
+            the base as an unknown model (never forward a suffixed id we
+            cannot verify).
+      - known family + any other trailing word (e.g. a typo'd level like
+        `-ultra`) -> warn and fall back to the bare family alias.
+      - known suffix family + valid effort -> append '-' + effort; levels
+        not shipped for that family clamp to the family's highest shipped
+        level (default: ``high``) with a warning.
+      - known suffix family + no effort -> pass the bare family alias
+        through; agy resolves its own default level.
+      - unknown model -> pass through verbatim; if effort is set, warn that
+        it is dropped (we never suffix unknown names).
+      - empty model -> return ''.
+    """
+    m = (model or "").strip()
+    if not m:
+        return ""
+    e = (effort or "").strip().lower()
+    # Strip/resolve trailing level-looking suffixes first. Loop so chained
+    # suffixes (e.g. "foo-xhigh-xhigh") fully unwind.
+    while True:
+        stripped = False
+        for s in _AGY_SUFFIXES:
+            if m.endswith(s) and len(m) > len(s):
+                base, level = m[: -len(s)], s[1:]
+                if base in _AGY_SUFFIX_FAMILIES:
+                    allowed = _AGY_FAMILY_SUFFIXES.get(base, _AGY_DEFAULT_SUFFIXES)
+                    if level in allowed:
+                        # Real shipped id; the model's own suffix wins over
+                        # any separately stored effort (model wins).
+                        if e and e != level:
+                            logger.warning(
+                                "stored effort %r is not applied: model id %r "
+                                "already carries suffix %r and the model name "
+                                "takes precedence",
+                                e, m, level,
+                            )
+                        return m
+                    ceiling = max(
+                        allowed, key=_AGY_LEVEL_ORDER.index
+                    )
+                    logger.warning(
+                        "agy model id %r carries level %r that family %s does "
+                        "not ship; clamping to %r (highest available: %s)",
+                        m, level, base, f"{base}-{ceiling}",
+                        ", ".join(sorted(allowed)),
+                    )
+                    return f"{base}-{ceiling}"
+                logger.warning(
+                    "agy model %r carries level suffix %r but %r is not a "
+                    "verified suffix family; stripping the suffix instead of "
+                    "forwarding an unverifiable id",
+                    m, level, base,
+                )
+                m = base
+                stripped = True
+                break
+        if not stripped:
+            break
+    # No recognized level suffix: a known family followed by any other
+    # trailing word (typo'd level, e.g. "gemini-4-argon-ultra") still must
+    # not go out verbatim — fall back to the bare family alias.
+    for fam in _AGY_SUFFIX_FAMILIES:
+        if m.startswith(fam + "-"):
+            logger.warning(
+                "agy model %r looks like family %s plus unrecognized level "
+                "%r; falling back to bare family alias %r",
+                m, fam, m[len(fam) + 1 :], fam,
+            )
+            m = fam
+            break
+    if m in _AGY_SUFFIX_FAMILIES:
+        if e in ("low", "medium", "high", "xhigh", "max"):
+            allowed = _AGY_FAMILY_SUFFIXES.get(m, _AGY_DEFAULT_SUFFIXES)
+            if e not in allowed:
+                ceiling = max(allowed, key=_AGY_LEVEL_ORDER.index)
+                logger.warning(
+                    "agy model %s does not ship effort %r; clamping to %r "
+                    "(highest available: %s)",
+                    m, e, ceiling, ", ".join(sorted(allowed)),
+                )
+                e = ceiling
+            return f"{m}-{e}"
+        # No effort (or unrecognized value): bare alias is valid; agy
+        # resolves its default level server-side.
+        return m
+    if e in ("low", "medium", "high", "xhigh", "max"):
+        logger.warning(
+            "effort %r ignored for unknown agy model %r: suffix folding only "
+            "applies to known families %s; passing the model name verbatim",
+            e, m, sorted(_AGY_SUFFIX_FAMILIES),
+        )
+    return m

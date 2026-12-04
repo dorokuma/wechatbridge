@@ -56,7 +56,6 @@ from .runner_common import (
     format_timeout_error,
     get_dsh_private_dir,
     get_session_dir,
-    is_bridge_formatted_reply,
     is_dangerous,
     is_first_message,
     is_sensitive_artifact_path,
@@ -73,8 +72,11 @@ from .runner_common import (
     _strip_file_links,
     _BARE_FILE_URI_RE,
     ARTIFACT_FALLBACK_EXTENSIONS,
+    build_cli_error_result, build_timeout_result,
     EMPTY_REPLY,
 )
+from .result import ErrorCategory, RunResult, RunStatus
+from dataclasses import replace
 
 logger = logging.getLogger("dsh_runner")
 
@@ -811,7 +813,16 @@ def _has_bridge_runner_plugin(host_dsh: str, profile: str) -> bool:
     return False
 
 
-async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
+def _with_notice(
+    res: RunResult, notice_bubble: str | None, resume_mode: bool
+) -> RunResult:
+    """Attach the context-safety notice bubble without changing structured state."""
+    if notice_bubble and not resume_mode:
+        return replace(res, text=f"{notice_bubble}\n\n{res.text}")
+    return res
+
+
+async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
     """Execute the dsh headless profile for a single user message.
 
     - Runs with cwd = per-user session dir (per-user workspace isolation)
@@ -836,10 +847,14 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
 
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
         logger.warning("Prompt too large for argv")
-        return format_error(
-            "消息过长",
-            f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "消息过长",
+                f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.INPUT_INVALID,
+            backend="dsh",
+        )
 
     t0 = time.time()
     session_dir = ensure_session_dir()
@@ -854,10 +869,14 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
     cred_path = os.path.join(_host_dsh_home(), ".credentials.yaml")
     if not os.path.exists(cred_path):
         logger.warning("dsh credentials missing: %s", cred_path)
-        return format_error(
-            "未登录",
-            "助手尚未登录或凭证失效，请到服务器运行 `dsh` 重新登录后再试。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "未登录",
+                "助手尚未登录或凭证失效，请到服务器运行 `dsh` 重新登录后再试。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.AUTH,
+            backend="dsh",
+        )
 
     first = is_first_message(session_dir, backend="dsh")
 
@@ -877,10 +896,14 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
         session_id = load_or_create_session_id()
         if not session_id:
             logger.error("Failed to load or create dsh session id")
-            return format_error(
-                "会话初始化失败",
-                "无法创建或读取常驻会话标识，请检查服务器 `.workspace` 标记后重试。",
-            ), []
+            return RunResult(
+                text=format_error(
+                    "会话初始化失败",
+                    "无法创建或读取常驻会话标识，请检查服务器 `.workspace` 标记后重试。",
+                ),
+                status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+                backend="dsh",
+            )
         safe_prompt = _sanitize_prompt_at_paths(prompt, session_dir)
         cmd = _build_dsh_command(safe_prompt, task_as_env=True)
         logger.info("Running dsh (resume): session=%s", session_id)
@@ -963,13 +986,13 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
                 stderr_text,
             )
             raw = stderr_text.removeprefix("dsh: ").strip() or stdout_text or "process exited abnormally"
-            err_reply = format_cli_error(raw, backend="dsh")
-            if not resume_mode and notice_bubble:
-                return f"{notice_bubble}\n\n{err_reply}", []
-            return err_reply, []
+            res = build_cli_error_result(raw, backend="dsh")
+            return _with_notice(res, notice_bubble, resume_mode)
 
-        # Success path only — never mark on ❌/🔔 error/throttle bubbles
-        if first and display != EMPTY_REPLY and not is_bridge_formatted_reply(display):
+        # Success path only — status from cleaned stdout, never from card text.
+        cleaned = clean_display(stdout_text)
+        ok = bool(cleaned)
+        if ok and first:
             mark_initialized(session_dir, backend="dsh")
 
         # Fallback: 成功退出后补扫本用户 session_dir（绝不扫共享 scratch），
@@ -986,27 +1009,22 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
                 logger.info("Fallback scan collected %d additional dsh artifacts", added)
 
         # Persist the turn into long-term memory for continuity on next message.
-        # (常驻模式下会话本身持有上下文，无需窗口记忆)
-        if not resume_mode and display != EMPTY_REPLY and not is_bridge_formatted_reply(display):
+        if ok and not resume_mode:
             append_memory(prompt, display)
 
-        if not resume_mode and notice_bubble:
-            display = f"{notice_bubble}\n\n{display}"
-
-        elapsed = time.time() - t0
-        logger.info(
-            "dsh done: elapsed=%.1fs artifacts=%d output=%d chars",
-            elapsed, len(artifacts), len(display),
+        res = RunResult(
+            text=display, artifacts=artifacts,
+            status=RunStatus.OK if ok else RunStatus.EMPTY,
+            backend="dsh", elapsed_s=time.time() - t0,
+            continued=resume_mode,
         )
-        return display, artifacts
+        return _with_notice(res, notice_bubble, resume_mode)
 
     except asyncio.TimeoutError:
         logger.warning("dsh execution timed out after %ss", timeout)
         await terminate_process(process, graceful=True)
-        err = format_timeout_error(timeout, backend="dsh")
-        if not resume_mode and notice_bubble:
-            return f"{notice_bubble}\n\n{err}", []
-        return err, []
+        return _with_notice(build_timeout_result(timeout, backend="dsh"),
+                            notice_bubble, resume_mode)
 
     except asyncio.CancelledError:
         # 任务被取消（如重登录前排空）：必须杀掉子进程再传递取消
@@ -1017,29 +1035,35 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.dsh_binary_path):
             logger.error("CLI binary not found for %s: %s", "dsh", e)
-            err = format_cli_error("command not found", backend="dsh")
-            if not resume_mode and notice_bubble:
-                return f"{notice_bubble}\n\n{err}", []
-            return err, []
-        logger.exception("Unexpected error running dsh: %s", e)
-        err = format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        )
-        if not resume_mode and notice_bubble:
-            return f"{notice_bubble}\n\n{err}", []
-        return err, []
+            res = RunResult(
+                text=format_cli_error("command not found", backend="dsh"),
+                status=RunStatus.ERROR, error_category=ErrorCategory.COMMAND_NOT_FOUND,
+                backend="dsh",
+            )
+        else:
+            logger.exception("Unexpected error running dsh: %s", e)
+            res = RunResult(
+                text=format_error(
+                    "执行出错",
+                    "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+                ),
+                status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+                backend="dsh",
+            )
+        return _with_notice(res, notice_bubble, resume_mode)
 
     except Exception as e:
         logger.exception("Unexpected error running dsh: %s", e)
         await terminate_process(process, graceful=False)
-        err = format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+        res = RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="dsh",
         )
-        if not resume_mode and notice_bubble:
-            return f"{notice_bubble}\n\n{err}", []
-        return err, []
+        return _with_notice(res, notice_bubble, resume_mode)
 
 
 # ---------------------------------------------------------------------------

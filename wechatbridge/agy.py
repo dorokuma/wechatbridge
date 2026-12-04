@@ -21,7 +21,8 @@ from .runner_common import (
     get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, is_sensitive_artifact_path, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs, canonical_agy_model,
-    format_error, format_cli_error, format_timeout_error, format_model_label, _classify_cli_error, is_bridge_formatted_reply, EMPTY_REPLY,
+    format_error, format_cli_error, format_timeout_error, format_model_label, _classify_cli_error, EMPTY_REPLY,
+    build_cli_error_result, build_timeout_result,
     format_ok, format_warn, format_info, format_notice, format_switch_ok,
     ANSI_RE, HTML_TAG_RE, validate_add_dir, path_is_under,
     _snapshot_regular_files, collect_session_fallback_artifacts, merge_artifact_groups,
@@ -29,6 +30,8 @@ from .runner_common import (
     _BARE_FILE_URI_RE,
     ARTIFACT_FALLBACK_EXTENSIONS,
 )
+from .result import ErrorCategory, RunResult, RunStatus, status_for_category
+from dataclasses import replace
 
 logger = logging.getLogger("agy_runner")
 
@@ -165,12 +168,11 @@ async def _run_agy_default_model_fallback(
     timeout, snapshot_before, t0,
     first: bool,
     extract_and_filter,
-) -> tuple[str, list] | None:
+) -> RunResult | None:
     """Re-run ``cmd`` once without ``--model`` / ``--effort`` (agy default).
 
-    Returns ``(display, artifacts)`` when the fallback produces a usable reply,
-    else ``None`` so the caller returns the fallback's own ``format_cli_error``.
-    Used only for the Claude third-party-quota auto-switch.
+    Returns a :class:`RunResult` when the fallback produces a reply (including
+    a structured error), else ``None``. Used only for Claude quota fallback.
     """
     fb_cmd = []
     skip_next = False
@@ -203,7 +205,7 @@ async def _run_agy_default_model_fallback(
         )
     except asyncio.TimeoutError:
         await terminate_process(proc, graceful=True)
-        return format_timeout_error(timeout, backend="agy"), []
+        return build_timeout_result(timeout, backend="agy")
     except (asyncio.CancelledError, Exception):
         await terminate_process(proc, graceful=False)
         raise
@@ -217,15 +219,18 @@ async def _run_agy_default_model_fallback(
         )
         if extra:
             artifacts = merge_artifact_groups(artifacts, extra)
-        display = _strip_file_links(clean_output(out) or EMPTY_REPLY)
-        if (
-            first
-            and display != EMPTY_REPLY
-            and not is_bridge_formatted_reply(display)
-        ):
+        cleaned = clean_output(out)
+        if not cleaned:
+            return RunResult(text=EMPTY_REPLY, artifacts=artifacts,
+                             status=RunStatus.EMPTY, backend="agy")
+        display = _strip_file_links(cleaned)
+        if first:
             mark_initialized(session_dir, backend="agy")
-        return display, artifacts
-    return format_cli_error(err or out or "process exited abnormally", backend="agy"), []
+        return RunResult(text=display, artifacts=artifacts,
+                         status=RunStatus.OK, backend="agy")
+    return build_cli_error_result(
+        err or out or "process exited abnormally", backend="agy"
+    )
 
 
 def ensure_gemini_dir() -> str:
@@ -297,7 +302,7 @@ def ensure_gemini_dir() -> str:
 # agy CLI execution
 # ---------------------------------------------------------------------------
 
-async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
+async def run_agy(prompt: str, timeout: int = None) -> RunResult:
     """Execute agy CLI for a given user message.
 
     - Creates per-user session directory under config.session_base_dir
@@ -318,10 +323,14 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
     # argv 单参数上限约 128KB（MAX_ARG_STRLEN），超长 prompt 直接拒绝，避免 E2BIG
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
         logger.warning("Prompt too large for argv")
-        return format_error(
-            "消息过长",
-            f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "消息过长",
+                f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.INPUT_INVALID,
+            backend="agy",
+        )
 
     t0 = time.time()
     session_dir = ensure_gemini_dir()
@@ -411,7 +420,7 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
         # A: Extract artifacts from raw stdout (before clean_output!).
         # Allowed roots: per-user session_dir + shared agy scratch +
         # validated --add-dir roots. Never scan the shared scratch dir.
-        _art_roots = [config.agy_scratch_dir] + valid_add_dirs
+        _art_roots = ([config.agy_scratch_dir] if config.agy_scratch_dir else []) + valid_add_dirs
         def _extract_and_filter(text):
             return [
                 (n, p)
@@ -454,24 +463,17 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                     extract_and_filter=_extract_and_filter,
                 )
                 if fb is not None:
-                    fb_display, fb_artifacts = fb
-                    if (
-                        fb_display
-                        and not fb_display.startswith("🔴")
-                        and not fb_display.startswith("🟡")
-                        and fb_display != EMPTY_REPLY
-                        and not is_bridge_formatted_reply(fb_display)
-                    ):
+                    if fb.ok:
                         # Only commit the default-model switch after the
                         # fallback really produced a normal reply; a failed or
-                        # cancelled fallback must keep the user's preferences.
+                        # empty fallback must keep the user's preferences.
                         update_active_prefs(model="", effort="")
                         notice = format_notice(
                             "已自动切换至默认模型",
                             f"原模型 `{model}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
                         )
-                        return notice + "\n\n" + fb_display, fb_artifacts
-                    return fb_display, fb_artifacts
+                        return replace(fb, text=notice + "\n\n" + fb.text)
+                    return fb
             if not stdout_text and stderr_text:
                 err_kind = _is_transient_stream_error(stderr_text)
                 if err_kind:
@@ -503,11 +505,18 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                         )
                         await terminate_process(retry_process, graceful=True)
                         if err_kind == "cascade":
-                            return format_error(
-                                "模型响应超时",
-                                "模型响应超时，自动重试仍超时。请稍后重试或简化指令。",
-                            ), []
-                        return format_cli_error(stderr_text, backend="agy", model=model), []
+                            return RunResult(
+                                text=format_error(
+                                    "模型响应超时",
+                                    "模型响应超时，自动重试仍超时。请稍后重试或简化指令。",
+                                ),
+                                status=RunStatus.TIMEOUT,
+                                error_category=ErrorCategory.CASCADE_TIMEOUT,
+                                backend="agy", model=model,
+                            )
+                        return build_cli_error_result(
+                            stderr_text, backend="agy", model=model
+                        )
                     except (asyncio.CancelledError, Exception):
                         await terminate_process(retry_process, graceful=False)
                         raise
@@ -527,27 +536,40 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                             r_artifacts = merge_artifact_groups(r_artifacts, r_extra)
                         r_display = clean_output(r_stdout_text) or EMPTY_REPLY
                         r_display = _strip_file_links(r_display)
-                        if (
-                            first
-                            and r_display != EMPTY_REPLY
-                            and not is_bridge_formatted_reply(r_display)
-                        ):
+                        r_cleaned = clean_output(r_stdout_text)
+                        if r_cleaned and first:
                             mark_initialized(session_dir, backend="agy")
-                        return r_display, r_artifacts
+                        return RunResult(
+                            text=r_display, artifacts=r_artifacts,
+                            status=RunStatus.OK if r_cleaned else RunStatus.EMPTY,
+                            backend="agy", model=model, continued=not first,
+                        )
                     if err_kind == "cascade":
-                        return format_error(
-                            "模型响应超时",
-                            "模型响应超时，自动重试仍失败。请稍后重试或简化指令。",
-                        ), []
-                    return format_cli_error(r_stderr_text or stderr_text, backend="agy", model=model), []
-                return format_cli_error(stderr_text, backend="agy", model=model), []
+                        return RunResult(
+                            text=format_error(
+                                "模型响应超时",
+                                "模型响应超时，自动重试仍失败。请稍后重试或简化指令。",
+                            ),
+                            status=RunStatus.TIMEOUT,
+                            error_category=ErrorCategory.CASCADE_TIMEOUT,
+                            backend="agy", model=model,
+                        )
+                    return build_cli_error_result(
+                        r_stderr_text or stderr_text, backend="agy", model=model
+                    )
+                return build_cli_error_result(
+                    stderr_text, backend="agy", model=model
+                )
             # Non-zero exit: never treat raw stdout as a normal success reply,
             # but preserve any valid non-sensitive artifacts already emitted.
             raw = stderr_text or stdout_text or display or "process exited abnormally"
-            return format_cli_error(raw, backend="agy", model=model), artifacts
+            return build_cli_error_result(
+                raw, backend="agy", model=model, artifacts=artifacts
+            )
 
-        # Success path only — never mark on ❌/🔔 error/throttle bubbles
-        if first and display != EMPTY_REPLY and not is_bridge_formatted_reply(display):
+        # Success path only — construct status from cleaned stdout, not cards.
+        cleaned = clean_output(stdout_text)
+        if cleaned and first:
             mark_initialized(session_dir, backend="agy")
 
         # B: 成功退出后回退扫描——只扫本用户 session_dir（绝不扫共享
@@ -569,12 +591,17 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
             "agy done: elapsed=%.1fs artifacts=%d output=%d chars",
             elapsed, len(artifacts), len(display),
         )
-        return display, artifacts
+        return RunResult(
+            text=display, artifacts=artifacts,
+            status=RunStatus.OK if cleaned else RunStatus.EMPTY,
+            backend="agy", model=model, elapsed_s=time.time() - t0,
+            continued=not first,
+        )
 
     except asyncio.TimeoutError:
         logger.warning("agy execution timed out after %ss", timeout)
         await terminate_process(process, graceful=True)
-        return format_timeout_error(timeout, backend="agy"), []
+        return build_timeout_result(timeout, backend="agy")
 
     except asyncio.CancelledError:
         # 任务被取消（如重登录前排空）：必须杀掉子进程再传递取消
@@ -585,20 +612,32 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.agy_binary_path):
             logger.error("CLI binary not found for %s: %s", "agy", e)
-            return format_cli_error("command not found", backend="agy", model=model), []
+            return RunResult(
+                text=format_cli_error("command not found", backend="agy", model=model),
+                status=RunStatus.ERROR, error_category=ErrorCategory.COMMAND_NOT_FOUND,
+                backend="agy", model=model,
+            )
         logger.exception("Unexpected error running agy: %s", e)
-        return format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="agy", model=model,
+        )
 
     except Exception as e:
         logger.exception("Unexpected error running agy: %s", e)
         await terminate_process(process, graceful=False)
-        return format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="agy", model=model,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +645,7 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
 # ---------------------------------------------------------------------------
 
 
-async def _run_agy_subcommand(subcmd_args: list) -> str:
+async def _run_agy_subcommand(subcmd_args: list) -> RunResult:
     """Run an agy subcommand (e.g., 'models', 'agents') and return cleaned output.
 
     Timeout is fixed at 30 seconds.
@@ -638,17 +677,19 @@ async def _run_agy_subcommand(subcmd_args: list) -> str:
                 " ".join(subcmd_args),
                 process.returncode,
             )
-            return format_cli_error(
+            return build_cli_error_result(
                 stderr_text or stdout_text or "终端指令执行失败",
                 backend="agy",
             )
 
-        return clean_output(stdout_text) or EMPTY_REPLY
+        cleaned = clean_output(stdout_text)
+        if not cleaned:
+            return RunResult(text=EMPTY_REPLY, status=RunStatus.EMPTY, backend="agy")
+        return RunResult(text=cleaned, status=RunStatus.OK, backend="agy")
 
     except asyncio.TimeoutError:
-        # 超时必须回收子进程，否则挂死的查询进程成为孤儿
         await terminate_process(process, graceful=True)
-        return format_error("查询超时", "查询超时，请稍后再试。")
+        return build_timeout_result(30, backend="agy")
     except asyncio.CancelledError:
         await terminate_process(process, graceful=False)
         raise
@@ -656,18 +697,24 @@ async def _run_agy_subcommand(subcmd_args: list) -> str:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.agy_binary_path):
             logger.error("CLI binary not found for %s: %s", "agy", e)
-            return format_cli_error("command not found", backend="agy")
+            return RunResult(
+                text=format_cli_error("command not found", backend="agy"),
+                status=RunStatus.ERROR, error_category=ErrorCategory.COMMAND_NOT_FOUND,
+                backend="agy",
+            )
         logger.exception("Subcommand error: %s", e)
-        return format_error(
-            "执行出错",
-            "命令执行失败，请稍后重试。",
+        return RunResult(
+            text=format_error("执行出错", "命令执行失败，请稍后重试。"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="agy",
         )
     except Exception as e:
         logger.exception("Subcommand error: %s", e)
         await terminate_process(process, graceful=False)
-        return format_error(
-            "执行出错",
-            "命令执行失败，请稍后重试。",
+        return RunResult(
+            text=format_error("执行出错", "命令执行失败，请稍后重试。"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="agy",
         )
 
 
@@ -886,11 +933,11 @@ async def _cmd_model(args: str) -> str:
             f"`{model_label}`\n\n用 `/models` 查看可用模型，`/model <名称>` 切换。",
         )
 
-    output = await _run_agy_subcommand(["models"])
-    # 认 ❌/🔔 格式化错误气泡与限流通知，勿把中文错误当模型列表 parse
-    if output.startswith("[error]") or is_bridge_formatted_reply(output):
+    sub = await _run_agy_subcommand(["models"])
+    if not sub.ok:
         return format_error('无法获取模型列表')
 
+    output = sub.text
     models = _parse_agy_model_ids(output)
 
     # Exact match
@@ -976,14 +1023,15 @@ async def handle_slash_command(text: str) -> str | None:
         return _cmd_add_dir(args)
 
     if cmd == "/agents":
-        output = await _run_agy_subcommand(["agents"])
-        # Match CLI empty output; rewrite user-facing wording only
-        if not output or output.strip() in ("Available agents:", "Available agents"):
-            output = "**可用助手**\n\n（当前没有自定义助手。）"
-        return output
+        sub = await _run_agy_subcommand(["agents"])
+        if sub.failed:
+            return sub.text
+        if sub.is_empty or sub.text.strip() in ("Available agents:", "Available agents"):
+            return "**可用助手**\n\n（当前没有自定义助手。）"
+        return sub.text
 
     if cmd == "/models":
-        return await _run_agy_subcommand(["models"])
+        return (await _run_agy_subcommand(["models"])).text
 
     if cmd == "/persona":
         return handle_persona(args)
