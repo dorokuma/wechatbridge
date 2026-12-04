@@ -218,31 +218,26 @@ async def _run_llm(prompt: str) -> RunResult:
 
 
 # ---------------------------------------------------------------------------
-# Single-user reply plumbing
+# Single-user reply plumbing (extracted to wechatbridge.outbox in Commit 3)
 #
 # The bridge serves exactly ONE WeChat user. iLink only accepts replies that
 # carry a context_token handed out with an inbound message, and that token
-# expires: production showed replies sent minutes later failing with
-# {'ret': -2, 'errmsg': 'prepare failed'} and being dropped after 5 pointless
-# retries. Two invariants protect against silent reply loss:
+# expires. Two invariants protect against silent reply loss:
 #   1. ``_latest_context_token`` always holds the token of the newest inbound
 #      (authenticated) message; every user-facing send goes through
 #      ``send_to_user`` / ``send_media_to_user`` below, which prefer it.
 #   2. If iLink still rejects a send as TOKEN_INVALID and no fresher token is
 #      available, the payload is appended to a durable outbox and flushed with
 #      the next inbound message's token — never silently discarded.
+#
+# The token state lives in ``wechatbridge.outbox`` but ``main`` remains its
+# single source of truth (S10): the outbox functions read/write
+# ``main._latest_context_token`` / ``main._last_inbound_user`` via
+# ``sys.modules`` on every access, so we keep real module-level slots here.
 # ---------------------------------------------------------------------------
 
-# Newest context_token seen on any inbound message (in-process only; it is only
-# ever valid while the process holds the iLink session).
 _latest_context_token: str = ""
-
-# Addressing (not multi-user design): the wxid of the most recent inbound
-# message, used by sends not tied to a specific message (e.g. outbox flush).
 _last_inbound_user: str = ""
-
-# Serialises outbox mutation + send so two sends cannot interleave.
-_outbox_lock = asyncio.Lock()
 
 # One-shot "progress" notice copy (fire-and-forget; failures must never affect
 # the flow). The elapsed seconds and /stop hint are filled in by the watcher.
@@ -254,328 +249,26 @@ _INTERRUPT_MERGE_NOTICE = "*已合并新消息，正在重新思考…*"
 _INTERRUPT_MERGE_SILENT_S = 5.0
 
 
-def remember_context_token(token: str, from_user: str = "") -> None:
-    """Track the newest inbound context_token (single-user bridge)."""
-    global _latest_context_token, _last_inbound_user
-    if token:
-        _latest_context_token = token
-    if from_user:
-        _last_inbound_user = from_user
-
-
-def get_latest_context_token() -> str:
-    return _latest_context_token
-
-
-def reset_context_token() -> None:
-    """Forget the tracked token (tests / process teardown)."""
-    global _latest_context_token, _last_inbound_user
-    _latest_context_token = ""
-    _last_inbound_user = ""
-
-
-# ---- Persistent outbox -----------------------------------------------------
-
-_OUTBOX_TEXT = "text"
-_OUTBOX_MEDIA = "media"
-
-
-def _outbox_load() -> list:
-    """Read the outbox file; unreadable/corrupt content yields an empty list.
-
-    A corrupt outbox must not brick the bridge, but losing entries silently is
-    worse than logging, so the failure is logged at WARNING.
-    """
-    path = config.pending_reply_path
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                logger.warning("待发队列不是常规文件（视为空）: %s", path)
-                return []
-            with os.fdopen(fd, "r", encoding="utf-8") as f:
-                fd = -1
-                data = json.load(f)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-    except FileNotFoundError:
-        return []
-    except (OSError, UnicodeError, json.JSONDecodeError) as e:
-        logger.warning("待发队列读取失败（视为空）: %s", e)
-        return []
-    if not isinstance(data, list):
-        logger.warning("待发队列格式异常（视为空）: %s", type(data).__name__)
-        return []
-    items = []
-    for entry in data:
-        if not isinstance(entry, dict):
-            continue
-        kind = entry.get("kind")
-        if kind == _OUTBOX_TEXT and isinstance(entry.get("text"), str):
-            items.append({"kind": _OUTBOX_TEXT, "text": entry["text"]})
-        elif kind == _OUTBOX_MEDIA and isinstance(entry.get("path"), str):
-            items.append({"kind": _OUTBOX_MEDIA, "path": entry["path"]})
-    return items
-
-
-def _outbox_save(items: list) -> None:
-    """Atomically persist the outbox with 0600 perms (best effort)."""
-    path = config.pending_reply_path
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    try:
-        parent = os.path.dirname(os.path.abspath(path)) or "."
-        os.makedirs(parent, exist_ok=True)
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False)
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, path)
-    except OSError as e:
-        logger.warning("待发队列写入失败: %s", e)
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-
-def _outbox_append(item: dict) -> None:
-    """Append one undeliverable payload, applying the count/size caps."""
-    items = _outbox_load()
-    items.append(item)
-    max_items = max(1, int(getattr(config, "pending_reply_max_items", 30) or 30))
-    max_bytes = max(1024, int(getattr(config, "pending_reply_max_bytes", 1024 * 1024) or 1024 * 1024))
-    dropped = 0
-    while len(items) > max_items:
-        items.pop(0)
-        dropped += 1
-    while len(items) > 1 and len(json.dumps(items, ensure_ascii=False).encode("utf-8")) > max_bytes:
-        items.pop(0)
-        dropped += 1
-    if dropped:
-        logger.warning("待发队列超限，丢弃最旧的 %d 条", dropped)
-    _outbox_save(items)
-
-
-async def _deliver_now(client: ILinkClient, item: dict, context_token: str):
-    """Attempt one outbox payload with *context_token*; return a SendResult."""
-    if item.get("kind") == _OUTBOX_MEDIA:
-        return await send_media_to_user(
-            client, item["path"], context_token=context_token, queue_on_failure=False,
-        )
-    return await send_to_user(
-        client, item.get("text", ""), context_token=context_token, queue_on_failure=False,
-    )
-
-
-async def flush_pending_replies(client: ILinkClient, context_token: str = "") -> None:
-    """Try to deliver everything in the outbox with *context_token* (or the
-    newest tracked one). Delivered entries leave the queue; the rest stay.
-
-    Called right after an inbound message passes access control and before its
-    body is handled, so the user sees the backlog (text prefixed with a header
-    line, media in original order) ahead of the new reply.
-    """
-    async with _outbox_lock:
-        items = _outbox_load()
-        if not items:
-            return
-        token = context_token or _latest_context_token
-        if not token:
-            return
-        remaining: list = []
-        first_text_seen = False
-        # Pre-count deliverable entries for the merge header. Text entries and
-        # readable media are deliverable; media whose local file is missing or
-        # unreadable is skipped below and must NOT inflate the `补发 N 条` count.
-        def _media_unreadable(path: str) -> bool:
-            if not path or not os.path.exists(path):
-                return True
-            try:
-                with open(path, "rb"):
-                    return False
-            except OSError:
-                return True
-
-        valid_count = sum(
-            1 for it in items
-            if it.get("kind") != _OUTBOX_MEDIA
-            or not _media_unreadable(it.get("path", ""))
-        )
-        if valid_count > 1:
-            flush_header = f"> **补发 {valid_count} 条未送达回复**\n---\n\n"
-        else:
-            flush_header = "> **补发未送达回复**\n---\n\n"
-        for idx, item in enumerate(items):
-            if item.get("kind") == _OUTBOX_MEDIA:
-                media_path = item.get("path", "")
-                unreadable = _media_unreadable(media_path)
-                if unreadable:
-                    logger.warning("待发队列媒体文件不存在或不可读，跳过: %s", media_path)
-                    await send_to_user(
-                        client,
-                        f"待发文件已失效，已跳过：{os.path.basename(media_path) or '未知文件'}",
-                        context_token=token,
-                        queue_on_failure=False,
-                    )
-                    continue
-            payload = item
-            if item.get("kind") == _OUTBOX_TEXT and not first_text_seen:
-                first_text_seen = True
-                payload = {"kind": _OUTBOX_TEXT, "text": flush_header + item["text"]}
-            result = await _deliver_now(client, payload, token)
-            if send_succeeded(result):
-                logger.info("待发队列已冲刷第 %d/%d 条", idx + 1, len(items))
-            else:
-                # Keep this and every later entry untouched: order must not
-                # change, and the token is dead for all of them anyway.
-                remaining.extend(items[idx:])
-                break
-        _outbox_save(remaining)
-        if remaining:
-            logger.warning("待发队列仍有 %d 条未送达", len(remaining))
-
-
-async def _send_text_chunks(
-    client: ILinkClient,
-    to_user: str,
-    chunks: list[str],
-    token: str,
-):
-    """Send *chunks* sequentially; return (final_result, unsent_chunks)."""
-    for idx, chunk in enumerate(chunks):
-        result = await client.send_message(
-            to_user_id=to_user,
-            text=chunk,
-            context_token=token,
-            baseurl=client.state.baseurl,
-            bot_token=client.state.bot_token,
-        )
-        if not send_succeeded(result):
-            return result, chunks[idx:]
-    return SendResult.OK, []
-
-
-async def send_to_user(
-    client: ILinkClient,
-    text: str,
-    *,
-    context_token: str = "",
-    to_user: str = "",
-    queue_on_failure: bool = True,
-    use_latest_token: bool = True,
-):
-    """Send *text* to the (single) user, preferring the newest context_token.
-
-    Behaviour:
-      * Uses the tracked newest token when one is known.
-      * On TOKEN_INVALID, re-reads ``_latest_context_token`` and if a newer
-        token arrived while sending, retries ONCE immediately with the newest
-        token (sending only undelivered chunks).
-      * Still failing (on TOKEN_INVALID or FAILED) → the undelivered text is
-        appended to the persistent outbox (unless ``queue_on_failure`` is False)
-        so the next inbound message can flush it.
-
-    ``use_latest_token=False`` pins the send to *context_token* and disables the
-    refresh: needed for replies addressed to a sender that failed access control,
-    whose token is deliberately NOT the tracked one.
-
-    Returns the final SendResult (or FAILED when there is nothing to send).
-    """
-    token = context_token
-    newest = _latest_context_token if use_latest_token else ""
-    if newest:
-        token = newest
-    to_user = to_user or _default_reply_to(client)
-    if not to_user or not token:
-        logger.warning("无法回复用户（to_user=%s token=%s）", bool(to_user), bool(token))
-        if text and queue_on_failure and token:
-            async with _outbox_lock:
-                _outbox_append({"kind": _OUTBOX_TEXT, "text": text})
-        return SendResult.FAILED
-
-    raw_limit = getattr(config, "message_chunk_chars", 2000)
-    limit = raw_limit if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 2000
-    chunks = split_message_chunks(text, limit)
-    result, remaining = await _send_text_chunks(client, to_user, chunks, token)
-    if send_succeeded(result):
-        return result
-    if result is SendResult.TOKEN_INVALID and use_latest_token:
-        fresh = _latest_context_token
-        if fresh and fresh != token:
-            logger.info("context_token 已失效，用最新 token 重发一次")
-            result, remaining = await _send_text_chunks(client, to_user, remaining, fresh)
-            if send_succeeded(result):
-                return result
-    if queue_on_failure:
-        unsent_text = "".join(remaining)
-        if unsent_text:
-            logger.warning("回复发送失败（%s），已写入待发队列", getattr(result, "name", result))
-            async with _outbox_lock:
-                _outbox_append({"kind": _OUTBOX_TEXT, "text": unsent_text})
-    return result
-
-
-async def send_media_to_user(
-    client: ILinkClient,
-    path: str,
-    *,
-    caption: str = "",
-    context_token: str = "",
-    to_user: str = "",
-    queue_on_failure: bool = True,
-):
-    """Send one media file through the same token-refresh + outbox rules."""
-    token = context_token
-    newest = _latest_context_token
-    if newest:
-        token = newest
-    to_user = to_user or _default_reply_to(client)
-    if not to_user or not token:
-        logger.warning("无法发送文件（to_user=%s token=%s）", bool(to_user), bool(token))
-        if queue_on_failure and path:
-            async with _outbox_lock:
-                _outbox_append({"kind": _OUTBOX_MEDIA, "path": path})
-        return SendResult.FAILED
-
-    result = await client.send_media(
-        to_user_id=to_user,
-        baseurl=client.state.baseurl,
-        bot_token=client.state.bot_token,
-        context_token=token,
-        path=path,
-        caption=caption,
-    )
-    if send_succeeded(result):
-        return result
-    if result is SendResult.TOKEN_INVALID:
-        fresh = _latest_context_token
-        if fresh and fresh != token:
-            logger.info("context_token 已失效，用最新 token 重发文件一次")
-            result = await client.send_media(
-                to_user_id=to_user,
-                baseurl=client.state.baseurl,
-                bot_token=client.state.bot_token,
-                context_token=fresh,
-                path=path,
-                caption=caption,
-            )
-            if send_succeeded(result):
-                return result
-    if queue_on_failure and path:
-        logger.warning("文件发送失败（%s），已写入待发队列: %s", getattr(result, "name", result), path)
-        async with _outbox_lock:
-            _outbox_append({"kind": _OUTBOX_MEDIA, "path": path})
-    return result
-
-
-def _default_reply_to(client: ILinkClient) -> str:
-    """Addressing for sends not tied to a specific inbound message."""
-    return getattr(client, "_reply_to_user", "") or _last_inbound_user
+# ---- Outbox / token symbols re-exported from wechatbridge.outbox ---------
+from .outbox import (
+    OutboxState,
+    _default_reply_to,
+    _deliver_now,
+    _outbox_append,
+    _outbox_load,
+    _outbox_load_state,
+    _outbox_save,
+    _outbox_save_state,
+    _reset_outbox_state_for_tests,
+    _send_text_chunks,
+    flush_pending_replies,
+    get_latest_context_token,
+    remember_context_token,
+    reset_context_token,
+    send_media_to_user,
+    send_to_user,
+)
+from .outbox import _OUTBOX_MEDIA, _OUTBOX_TEXT  # noqa: F401 (test re-export)
 
 
 async def _progress_notice_watcher(

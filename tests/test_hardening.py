@@ -7435,5 +7435,134 @@ class TestV116SingleUserAndRefAndFallback(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hasattr(mm, "_log_access_control_state"))
 
 
+class TestOutboxV2StateAndDirtyFallback(unittest.IsolatedAsyncioTestCase):
+    """Commit 3: v1 list compat + sentinel v2 resume, OSError memory fallback
+    (F7 empty-queue retry), non-reentrant lock (F6) and S10 token source."""
+
+    def setUp(self):
+        from wechatbridge import main as mm
+        from wechatbridge import outbox
+        self.mm = mm
+        self.outbox = outbox
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.path = os.path.join(self._td.name, "outbox.json")
+        self._orig_token = mm._latest_context_token
+        self._orig_user = mm._last_inbound_user
+        self.addCleanup(self._restore)
+        outbox._reset_outbox_state_for_tests()
+
+    def _restore(self):
+        self.mm._latest_context_token = self._orig_token
+        self.mm._last_inbound_user = self._orig_user
+        self.outbox._reset_outbox_state_for_tests()
+
+    def _client(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "tok"
+        client._reply_to_user = "u1"
+        client.send_message = AsyncMock(return_value=SendResult.OK)
+        client.send_media = AsyncMock(return_value=SendResult.OK)
+        return client
+
+    async def test_v1_list_compat_and_sentinel_resume_no_duplicate_header(self):
+        # v1 bare-list file loads unchanged and reports no pending header.
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump([
+                {"kind": "text", "text": "first"},
+                {"kind": "text", "text": "second"},
+                {"kind": "text", "text": "third"},
+            ], f)
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path):
+            state = self.outbox._outbox_load_state()
+            self.assertEqual([i["text"] for i in state.items], ["first", "second", "third"])
+            self.assertFalse(state.flush_header_sent)
+
+            # First flush: 1st delivered, 2nd fails -> sentinel persisted.
+            with mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+                 mock.patch.object(
+                     self.mm, "_deliver_now",
+                     new=AsyncMock(side_effect=[True, False]),
+                 ) as deliver:
+                await self.mm.flush_pending_replies(self._client(), "ctx")
+            self.assertIn("补发 3 条", deliver.await_args_list[0].args[1]["text"])
+            with open(self.path, encoding="utf-8") as f:
+                raw = json.load(f)
+            self.assertEqual(raw[0]["kind"], "__flush_state__")
+            self.assertTrue(raw[0]["header_sent"])
+            self.assertEqual([i["text"] for i in raw[1:]], ["second", "third"])
+            state = self.outbox._outbox_load_state()
+            self.assertTrue(state.flush_header_sent)
+            self.assertEqual([i["text"] for i in state.items], ["second", "third"])
+
+            # Resume: no duplicate header; queue drains and state resets.
+            with mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+                 mock.patch.object(
+                     self.mm, "_deliver_now",
+                     new=AsyncMock(return_value=True),
+                 ) as deliver2:
+                await self.mm.flush_pending_replies(self._client(), "ctx")
+            for call in deliver2.await_args_list:
+                self.assertNotIn("补发", call.args[1]["text"])
+            self.assertEqual(self.outbox._outbox_load(), [])
+            self.assertFalse(self.outbox._outbox_load_state().flush_header_sent)
+
+    async def test_save_oserror_keeps_memory_and_empty_queue_retry(self):
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+             mock.patch.object(self.outbox.os, "replace", side_effect=OSError(28, "ENOSPC")):
+            self.outbox._outbox_append({"kind": "text", "text": "lost"})
+            self.assertFalse(os.path.exists(self.path))
+            self.assertEqual(self.outbox._outbox_load(), [{"kind": "text", "text": "lost"}])
+
+        # Disk recovers: successful send flushes from memory and clears the slot.
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+             mock.patch.object(self.mm, "_deliver_now", new=AsyncMock(return_value=True)):
+            await self.mm.flush_pending_replies(self._client(), "ctx")
+            self.assertEqual(self.outbox._outbox_load(), [])
+            with open(self.path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), [])
+
+        # F7: empty dirty slot (flush cleared memory but清盘 failed) must be
+        # retried even with no token, before the empty-queue early return.
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump([{"kind": "text", "text": "stale"}], f)
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.outbox.os, "replace", side_effect=OSError(28, "ENOSPC")):
+            self.outbox._outbox_save_state(self.outbox.OutboxState(items=[]))
+            self.assertIn(os.path.abspath(self.path), self.outbox._dirty_by_path)
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", ""):
+            await asyncio.wait_for(self.mm.flush_pending_replies(self._client(), ""), timeout=1.0)
+            with open(self.path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), [])
+            self.assertNotIn(os.path.abspath(self.path), self.outbox._dirty_by_path)
+
+    async def test_flush_lock_nonreentrant_no_deadlock(self):
+        # An unreadable media item makes flush call send_to_user while the
+        # outbox lock is held: nested acquisition would hang forever (F6).
+        missing = os.path.join(self._td.name, "gone.png")
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"):
+            self.outbox._outbox_append({"kind": "media", "path": missing})
+            await asyncio.wait_for(self.mm.flush_pending_replies(self._client(), "ctx"), timeout=1.0)
+            self.assertEqual(self.outbox._outbox_load(), [])
+
+    async def test_flush_empty_token_uses_main_latest_context_token(self):
+        # S10: an explicitly empty token still resolves main._latest_context_token.
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump([{"kind": "text", "text": "queued"}], f)
+        client = self._client()
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx-from-main"), \
+             mock.patch.object(self.mm, "_deliver_now", new=AsyncMock(return_value=True)) as deliver:
+            await self.mm.flush_pending_replies(client, "")
+        self.assertEqual(len(deliver.await_args_list), 1)
+        self.assertEqual(deliver.await_args_list[0].args[2], "ctx-from-main")
+
+
 if __name__ == "__main__":
     unittest.main()
