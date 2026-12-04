@@ -14,7 +14,7 @@ import httpx
 from . import __version__
 from .config import config
 from .ilink import send_succeeded
-from .runner_common import format_info, format_notice
+from .formatting import format_info, format_notice
 
 logger = logging.getLogger(__name__)
 

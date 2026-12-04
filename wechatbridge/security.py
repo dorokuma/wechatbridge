@@ -1,0 +1,791 @@
+"""L2 security: Magpie live-key scanning/redaction, credential-byte scanning
+with bounded LRU caches, sensitive-artifact/path checks, ``@path`` prompt
+sanitising, dangerous-keyword detection and child-env sanitising.
+
+Carries the two-root credential scan (``_host_home()`` + ``expanduser("~")``)
+red-line; container globals are mutated in place only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat
+import sys
+import threading
+import time
+from collections import OrderedDict
+from urllib.parse import unquote
+
+from .config import config, host_dsh_home as _ORIG_HOST_DSH_HOME
+from .result import resolve_facade_attr
+from .workspace import (
+    _WORKSPACE_MARKER,
+    _workspace_name_valid,
+    get_dsh_state_dir,
+    path_is_under,
+)
+
+import logging
+logger = logging.getLogger("wechatbridge.runner.security")
+
+
+def host_dsh_home() -> str:  # noqa: F811 - facade wrapper
+    return resolve_facade_attr(
+        "wechatbridge.runner_common", "host_dsh_home",
+        _ORIG_HOST_DSH_HOME, _ORIG_HOST_DSH_HOME,
+    )()
+
+
+_ENV_NAME_SPLIT_RE = re.compile(r"[._-]+")
+
+
+_SENSITIVE_PREFIXES = (
+    "TOKEN", "KEY", "SECRET", "PASSWORD",
+    "AWS", "GITHUB", "GITLAB", "CREDENTIAL",
+)
+
+
+_SENSITIVE_SEGMENTS = frozenset({
+    "TOKEN", "KEY", "SECRET", "PASSWORD", "PASSWD", "PASS", "PWD",
+    "AUTH", "CRED", "CREDS", "PRIVATE",
+    "CREDENTIAL", "CREDENTIALS", "APIKEY", "API_KEY",
+})
+
+
+_SENSITIVE_SUFFIXES = (
+    "_TOKEN", "_KEY", "_SECRET", "_PASSWORD", "_PASSWD",
+    "_CREDENTIAL", "_CREDENTIALS", "_APIKEY",
+)
+
+
+_SENSITIVE_ARTIFACT_FILE_NAMES = frozenset({
+    "prefs.json",
+    "prefs.json.tmp",
+    "auth.json",
+    "antigravity-oauth-token",
+    ".codex_thread_id",
+    "dsh_session_id",
+    ".dsh_session_id",
+    "dsh_memory.json",
+    "dsh_memory.jsonl",
+    ".dsh_memory.json",
+    ".dsh_memory.jsonl",
+    "grok_persona.txt",
+    "pig_persona.txt",
+    "models.json",
+    "runtime_prompt.txt",
+    "gemini.md",
+    "agents.md",
+    "agents.override.md",
+    "claude.md",
+    ".credentials.yaml",
+    "credentials.json",
+    "settings.json",
+    "ilink_state.json",
+    ".env",
+})
+
+
+_SENSITIVE_ARTIFACT_PREFIXES = (
+    ".initialized",
+    ".auth.json",
+    ".tmp_sid_",
+    ".tmp_mem_",
+    "prefs.json",
+    "auth.json",
+    "credentials",
+    "antigravity-oauth-token",
+    "dsh_session_id",
+    "dsh_memory",
+    "grok_persona",
+    "pig_persona",
+    "models.json",
+    "runtime_prompt",
+    "gemini.md",
+    "agents.md",
+    "agents.override.md",
+    "claude.md",
+    "settings.json",
+    "ilink_state.json",
+    "id_rsa",
+    "id_ed25519",
+)
+
+
+_SENSITIVE_ARTIFACT_DIR_NAMES = frozenset({
+    ".grok",
+    ".codex",
+    ".dsh",
+    ".pig",
+    ".pi",
+    ".git",
+    ".ssh",
+    ".gnupg",
+    "__pycache__",
+})
+
+
+def _host_home() -> str:
+    """Bridge process home (machine-wide), not a per-user session HOME.
+
+    Same resolution as ``grok._host_grok_dir`` / ``codex._host_codex_dir`` —
+    kept here (no import) to avoid a module cycle.
+    """
+    return os.environ.get("WECHATBRIDGE_HOST_HOME") or os.path.expanduser("~")
+
+
+def _iter_live_magpie_keys() -> list:
+    """Distinct live Magpie API key strings (config + env), empty filtered out.
+
+    Same resolution order the pig runner uses to inject the key into the
+    child process environment — the sources scanned for leak detection must
+    cover every value that could be injected.
+    """
+    keys = []
+    for k in (
+        getattr(config, "magpie_api_key", "") or "",
+        os.environ.get("WECHATBRIDGE_MAGPIE_API_KEY", "") or "",
+        os.environ.get("MAGPIE_API_KEY", "") or "",
+    ):
+        k = k.strip()
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+def _live_secret_in_bytes(data: bytes) -> bool:
+    """True if *data* contains any live Magpie API key verbatim."""
+    if not data:
+        return False
+    for k in _iter_live_magpie_keys():
+        if len(k) >= 8 and k.encode("utf-8") in data:
+            return True
+    return False
+
+
+def _live_key_in_path_names(path: str) -> bool:
+    """True if the basename or any path segment of *path* contains a live key."""
+    if not path:
+        return False
+    for part in str(path).replace("\\", "/").split("/"):
+        if part and _live_secret_in_bytes(part.encode("utf-8", "replace")):
+            return True
+    return False
+
+
+def _redact_live_key(text: str) -> str:
+    """Replace every live Magpie API key in *text* with ``[REDACTED]``.
+
+    Shared by user-facing notices and log lines: unlike pig.py's local
+    ``_redact_key`` (config > env resolution order), this scans every live
+    key source at once so no resolution-order gap can leak a key.
+    """
+    if not text:
+        return text
+    for k in _iter_live_magpie_keys():
+        if len(k) >= 8:
+            text = text.replace(k, "[REDACTED]")
+    return text
+
+
+_KEY_SCAN_CHUNK = 1024 * 1024
+
+
+def _file_contains_live_key(path: str, max_bytes: int) -> bool | None:
+    """Tri-state live-key scan: True = key found, False = scanned clean,
+    None = the file could not be read (``OSError``, e.g. EMFILE).
+
+    Distinguishing "confirmed clean" (False) from "read failed" (None) is
+    essential: the caller only promotes a clean fingerprint to
+    ``_LIVE_KEY_CLEAN_CACHE`` on False, so a transient read failure can never
+    poison the cache into declaring an unreadable artifact clean.
+
+    Streamed in chunks so very large artifacts (up to the outbound send cap)
+    are still scanned. A straddling key at a chunk boundary is caught via an
+    overlap window sized to the longest key. Uses one preallocated
+    ``bytearray`` + ``readinto`` + in-place ``find`` so a 100 MiB artifact never
+    allocates a second full-size copy; only the trailing ``overlap`` bytes are
+    copied forward between iterations.
+    """
+    keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
+    if not keys:
+        return False
+    overlap = max(len(k) for k in keys) - 1
+    buf = bytearray(overlap + _KEY_SCAN_CHUNK)
+    mv = memoryview(buf)
+    tail_len = 0
+    read_total = 0
+    try:
+        with open(path, "rb") as f:
+            while read_total < max_bytes:
+                step = min(_KEY_SCAN_CHUNK, max_bytes - read_total)
+                n = f.readinto(mv[tail_len:tail_len + step])
+                if not n:
+                    break
+                read_total += n
+                valid_len = tail_len + n
+                for k in keys:
+                    if buf.find(k, 0, valid_len) != -1:
+                        return True
+                if overlap and valid_len > overlap:
+                    buf[:overlap] = mv[valid_len - overlap:valid_len]
+                    tail_len = overlap
+                else:
+                    tail_len = valid_len if valid_len <= overlap else 0
+    except OSError:
+        return None  # read failed — never cache this as "clean"
+    finally:
+        mv.release()
+    return False
+
+
+_COARSE_CLOCK_GUARD_NS = 20_000_000
+
+
+_CRED_FILE_CACHE_MAX = 128
+
+
+_LIVE_KEY_CLEAN_CACHE_MAX = 64
+
+
+_CAND_CRED_CLEAN_CACHE_MAX = 128
+
+
+_CRED_CACHE_LOCK = threading.Lock()
+
+
+_CRED_FILE_CACHE = OrderedDict()  # sf_path -> (sig, secret_bytes)
+
+
+_LIVE_KEY_CLEAN_CACHE = OrderedDict()  # clean live-key fingerprints
+
+
+_CAND_CRED_CLEAN_CACHE = OrderedDict()  # clean candidate fingerprints
+
+
+def _stat_sig(st: os.stat_result) -> tuple:
+    """Identity+content-change signature used by all three caches."""
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _is_cache_safe_age(scan_start_ns: int, st: os.stat_result) -> bool:
+    """True only when the file is old enough to outlive coarse-clock ticks."""
+    return (scan_start_ns - max(st.st_mtime_ns, st.st_ctime_ns)) >= _COARSE_CLOCK_GUARD_NS
+
+
+def _ordered_cache_get(cache, key, max_entries):
+    """Return (hit, value) under the lock; promote on hit."""
+    with _CRED_CACHE_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+            return True, cache[key]
+    return False, None
+
+
+def _ordered_cache_put(cache, key, value, max_entries):
+    with _CRED_CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+
+
+def _existing_dsh_session_id_paths() -> list:
+    """Read-only discovery of dsh_session_id paths under the private dsh root.
+
+    Unlike ``get_dsh_private_dir()`` this never calls ``resolve_workspace_dir``
+    (which does ``os.makedirs``/``chmod`` and writes ``.workspace``) — a
+    read-only sensitive-content check must not create or mutate directories.
+    Covers the marker-selected workspace (when present) plus every non-hidden
+    direct child, so the set is never narrower than the original single
+    ``get_dsh_private_dir()/dsh_session_id`` path.
+    """
+    try:
+        base = get_dsh_state_dir()
+    except Exception:
+        return []
+    out: list = []
+    seen: set = set()
+
+    def _add(path: str) -> None:
+        if path not in seen:
+            seen.add(path)
+            out.append(path)
+
+    try:
+        if not os.path.isdir(base):
+            return []
+    except OSError:
+        return []
+    # Marker-selected workspace (resolve_workspace_dir's primary source).
+    marker = os.path.join(base, _WORKSPACE_MARKER)
+    try:
+        with open(marker, "r", encoding="utf-8") as f:
+            name = f.read(4097).strip()
+        if _workspace_name_valid(name):
+            cand = os.path.join(base, name)
+            if stat.S_ISDIR(os.lstat(cand).st_mode):
+                _add(os.path.join(cand, "dsh_session_id"))
+    except (OSError, ValueError):
+        pass
+    # Plus every non-hidden direct child directory (legacy/no-marker layouts).
+    try:
+        for entry in os.listdir(base):
+            if entry.startswith("."):
+                continue
+            cand = os.path.join(base, entry)
+            try:
+                if stat.S_ISDIR(os.lstat(cand).st_mode):
+                    _add(os.path.join(cand, "dsh_session_id"))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool:
+    """Return True if *candidate_real* contains the raw bytes of any session
+    credential / state file (defending against copy/rename to an innocent filename
+    such as ``token.copy`` or ``scratch/out.txt``).
+
+    The host dsh ``.credentials.yaml`` and host grok/codex ``auth.json`` are
+    checked even when *sess_real* is empty/missing: those child processes run
+    with the machine-wide host home (``WECHATBRIDGE_HOST_HOME`` or ``~``),
+    same UID as the bridge, and can copy those files under innocent names.
+
+    Per-session files are only consulted when *sess_real* is non-empty:
+    joining onto an empty base yields relative paths (``AGENTS.md``,
+    ``prefs.json``, …) that ``os.path.exists`` resolves against the bridge
+    process CWD, which could match unrelated files.
+
+    Inherent boundary: the whole-file copy check only blocks verbatim
+    copies, renames, or splices within the 256KiB candidate budget. The
+    live Magpie key check is separate and unbounded up to the outbound
+    send cap (streamed with chunk overlap), and also applies to the
+    candidate's file name/path segments. Encoded/transformed variants of
+    any secret are out of scope by design.
+    """
+    # A live Magpie key embedded in the artifact *file name* (or any path
+    # segment) is an outbound leak on its own — the basename travels inside
+    # the file_item payload and inside user-facing failure notices.
+    if _live_key_in_path_names(candidate_real):
+        return True
+
+    scan_start_ns = time.time_ns()
+    try:
+        st = os.lstat(candidate_real)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return False
+    except OSError:
+        return False
+    cand_sig = _stat_sig(st)
+    cache_safe = _is_cache_safe_age(scan_start_ns, st)
+
+    # In-memory env-key byte scan: under User=root the model can run
+    # ``echo $MAGPIE_API_KEY > out.txt`` — a candidate file containing the
+    # live key verbatim must be blocked even though the key never sits in
+    # a credential file on disk. Unlike the whole-file copy check below,
+    # this is NOT bounded by the 256KiB budget: artifacts up to the
+    # outbound send cap (~100MiB) are scanned in chunks with an overlap
+    # window so a key at a chunk boundary cannot slip through.
+    key_scan_cap = max(int(getattr(config, "max_outbound_file_bytes", 0) or 0), 1)
+    keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
+    keys_sha = hashlib.sha256(b"\x00".join(sorted(keys))).digest()
+    # NOTE: a live-key clean result (fresh scan OR cache hit) never short-
+    # circuits the credential comparison below — that is the 26-path scan.
+    if st.st_size <= key_scan_cap:
+        lk_key = (candidate_real, *cand_sig, key_scan_cap, keys_sha)
+        if cache_safe:
+            hit, _ = _ordered_cache_get(
+                _LIVE_KEY_CLEAN_CACHE, lk_key, _LIVE_KEY_CLEAN_CACHE_MAX
+            )
+            if hit:
+                # Cache only marks the live-key scan as clean; skip re-scan.
+                # The credential / session-state comparison below MUST still
+                # run — an early return here would bypass the 26-path credential
+                # scan for a cached-clean artifact (e.g. auth.json content
+                # copied under an innocent name).
+                pass
+            else:
+                # Disk I/O / hash scan always runs OUTSIDE the cache lock.
+                lk_dirty = _file_contains_live_key(candidate_real, key_scan_cap)
+                if lk_dirty is True:
+                    return True
+                if lk_dirty is False and cache_safe:
+                    # Only a *confirmed* full read (not an OSError) may be
+                    # cached as clean. Verify stat identity again after read.
+                    try:
+                        st2 = os.lstat(candidate_real)
+                        if _stat_sig(st2) == cand_sig:
+                            _ordered_cache_put(
+                                _LIVE_KEY_CLEAN_CACHE, lk_key, True,
+                                _LIVE_KEY_CLEAN_CACHE_MAX,
+                            )
+                    except OSError:
+                        pass
+        else:
+            # Not cache-safe: still scan, but never write the clean cache.
+            if _file_contains_live_key(candidate_real, key_scan_cap) is True:
+                return True
+
+    if st.st_size > 256 * 1024:
+        # Whole-file verbatim copy check keeps its historical 256KiB budget.
+        return False
+
+    secret_files = []
+    if sess_real:
+        secret_files += [
+            os.path.join(sess_real, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+            os.path.join(sess_real, ".gemini", "antigravity-oauth-token"),
+            os.path.join(sess_real, ".grok", "auth.json"),
+            os.path.join(sess_real, ".codex", "auth.json"),
+            os.path.join(sess_real, "prefs.json"),
+            os.path.join(sess_real, ".codex_thread_id"),
+            os.path.join(sess_real, "grok_persona.txt"),
+            os.path.join(sess_real, "pig_persona.txt"),
+            os.path.join(sess_real, ".pig", "agent", "auth.json"),
+            os.path.join(sess_real, ".pig", "agent", "models.json"),
+            os.path.join(sess_real, ".pig", "agent", "settings.json"),
+            os.path.join(sess_real, ".pig", "agent", "runtime_prompt.txt"),
+            os.path.join(sess_real, ".gemini", "GEMINI.md"),
+            os.path.join(sess_real, "GEMINI.md"),
+            os.path.join(sess_real, "AGENTS.md"),
+        ]
+        # Real dsh persistent session id lives under the bridge-private dsh
+        # state root (outside child cwd, see get_dsh_private_dir). Read-only
+        # discovery avoids resolve_workspace_dir's mkdir/chmod side effects.
+        secret_files.extend(_existing_dsh_session_id_paths())
+    # Machine-wide host credentials — independent of session dir: the dsh
+    # child reads the host DSH_HOME, and grok/codex children read the host
+    # ~/.grok / ~/.codex (same UID as the bridge).
+    host_home = _host_home()
+    secret_files.append(os.path.join(host_dsh_home(), ".credentials.yaml"))
+    secret_files.append(os.path.join(host_home, ".grok", "auth.json"))
+    secret_files.append(os.path.join(host_home, ".codex", "auth.json"))
+    # Host agy OAuth token (agy.py copies it from this exact path into each
+    # per-user session; a verbatim host copy under an innocent name must
+    # still be blocked even when the session copy never got created).
+    # agy.py resolves the source via os.path.expanduser("~") (HOME-based),
+    # which differs from host_home when WECHATBRIDGE_HOST_HOME is overridden
+    # — so cover BOTH roots, deduplicated, regardless of which env var is set.
+    token_roots = [host_home]
+    env_home = os.path.expanduser("~")
+    if env_home and env_home not in token_roots:
+        token_roots.append(env_home)
+    for token_root in token_roots:
+        secret_files.append(
+            os.path.join(
+                token_root, ".gemini", "antigravity-cli", "antigravity-oauth-token"
+            )
+        )
+        # Host pig/pi credentials live at ~/.pig/agent/auth.json (native pig)
+        # and ~/.pi/agent/auth.json (PIG_USE_PI_DIRS=1 wrapped builds); both
+        # are covered under the same dual-root scan as the agy token above.
+        secret_files.append(os.path.join(token_root, ".pig", "agent", "auth.json"))
+        secret_files.append(os.path.join(token_root, ".pi", "agent", "auth.json"))
+    # Resolve the ACTUAL existing credential set and its content digest. Any
+    # host/session credential rotation, addition or removal changes this digest
+    # and invalidates the whole-file clean cache immediately. All stat/read and
+    # sha256 work happens OUTSIDE the cache lock.
+    sf_sig_list: list = []
+    sf_read: list = []
+    for sf in secret_files:
+        try:
+            ss = os.stat(sf)
+        except OSError:
+            continue
+        if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0:
+            continue
+        sf_sig_list.append((sf, *_stat_sig(ss)))
+        sf_read.append((sf, ss))
+    if not sf_sig_list:
+        return False
+    cred_set_digest = hashlib.sha256(
+        repr(sorted(sf_sig_list)).encode("utf-8", "replace")
+    ).digest()
+
+    csc_key = (candidate_real, *cand_sig, cred_set_digest)
+    if cache_safe:
+        hit, _ = _ordered_cache_get(
+            _CAND_CRED_CLEAN_CACHE, csc_key, _CAND_CRED_CLEAN_CACHE_MAX
+        )
+        if hit:
+            return False
+
+    # Read/refresh credential bytes with a bounded per-file memory cache. Only
+    # the OrderedDict mutation is under the lock; disk I/O is outside it.
+    cred_read_failed = False
+
+    def _secret_bytes(sf: str, ss: os.stat_result) -> bytes:
+        nonlocal cred_read_failed
+        sig = _stat_sig(ss)
+        hit, val = _ordered_cache_get(_CRED_FILE_CACHE, sf, _CRED_FILE_CACHE_MAX)
+        age_ok = _is_cache_safe_age(scan_start_ns, ss)
+        if hit and val[0] == sig and age_ok:
+            return val[1]
+        try:
+            with open(sf, "rb") as f:
+                data = f.read(65536).strip()
+                # Only cache bytes that actually came from the expected inode.
+                # A failed read (OSError, e.g. EMFILE) returns b"" immediately
+                # and MUST NOT be promoted to a cached "empty secret" — that
+                # would make a transient failure look permanently clean.
+                if age_ok and _stat_sig(os.fstat(f.fileno())) == sig:
+                    _ordered_cache_put(
+                        _CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX
+                    )
+                return data
+        except OSError:
+            cred_read_failed = True  # a credential file was unreadable this pass
+            return b""  # never cache a read failure
+
+    cand_bytes: bytes | None = None
+    for sf, ss in sf_read:
+        secret_data = _secret_bytes(sf, ss)
+        if len(secret_data) < 6:
+            continue
+        if cand_bytes is None:
+            try:
+                with open(candidate_real, "rb") as cf:
+                    cand_bytes = cf.read(256 * 1024)
+            except OSError:
+                # Candidate read failed — we cannot prove it clean; bail out
+                # without writing any clean cache below.
+                return False
+        if secret_data in cand_bytes:
+            return True
+
+    if cache_safe and not cred_read_failed:
+        try:
+            st2 = os.lstat(candidate_real)
+            if _stat_sig(st2) == cand_sig:
+                _ordered_cache_put(
+                    _CAND_CRED_CLEAN_CACHE, csc_key, True,
+                    _CAND_CRED_CLEAN_CACHE_MAX,
+                )
+        except OSError:
+            pass
+    return False
+
+
+def is_sensitive_artifact_path(path: str, session_dir: str) -> bool:
+    """Return True if *path* points to a credential, internal state, or hidden
+    runtime metadata file that must never be sent back as a user artifact.
+
+    Under ``session_dir/.gemini``, only ``.gemini/antigravity-cli/scratch/`` is
+    permitted as an artifact source; everything else under ``.gemini`` (e.g.
+    ``antigravity-oauth-token``, ``GEMINI.md``, ``brain/``, ``settings.json``)
+    is rejected. All dot-files and dot-directories (except the ``.gemini`` path
+    leading to ``scratch/``) and renamed/copied session credentials are blocked.
+    """
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return True
+    base = os.path.basename(real)
+    base_lower = base.lower()
+    if base.startswith("."):
+        return True
+    if base_lower in _SENSITIVE_ARTIFACT_FILE_NAMES:
+        return True
+    if base_lower.startswith(_SENSITIVE_ARTIFACT_PREFIXES):
+        return True
+
+    norm_parts = os.path.normpath(real).split(os.sep)
+    if any(part in _SENSITIVE_ARTIFACT_DIR_NAMES for part in norm_parts[:-1]):
+        return True
+
+    sess_real = ""
+    if session_dir:
+        try:
+            sess_real = os.path.realpath(session_dir)
+        except OSError:
+            sess_real = ""
+
+    if sess_real and path_is_under(real, sess_real):
+        rel = os.path.relpath(real, sess_real)
+        rel_parts = rel.split(os.sep)
+        if rel_parts and rel_parts[0] == ".gemini":
+            scratch_root = os.path.join(sess_real, ".gemini", "antigravity-cli", "scratch")
+            if not path_is_under(real, scratch_root):
+                return True
+            scratch_rel_parts = os.path.relpath(real, scratch_root).split(os.sep)
+            if any(p.startswith(".") or p in _SENSITIVE_ARTIFACT_DIR_NAMES for p in scratch_rel_parts):
+                return True
+        else:
+            if any(p.startswith(".") or p in _SENSITIVE_ARTIFACT_DIR_NAMES for p in rel_parts[:-1]):
+                return True
+    else:
+        # Outside session_dir (e.g. an /add-dir root under .wt or ~/.local):
+        # only the explicit sensitive dir names above apply — the authorized
+        # root itself may legitimately live under a dot-dir ancestor
+        # (worktrees, XDG data dirs), which must not block its contents.
+        # ``.gemini`` is the single exception: the bridge's agy OAuth tree
+        # (~/.gemini/antigravity-cli/…) is sensitive wherever it appears,
+        # so a .gemini ancestor outside the session is still blocked.
+        if any(p == ".gemini" for p in norm_parts[:-1]):
+            return True
+
+    if _matches_session_secret_content(real, sess_real):
+        return True
+    return False
+
+
+_AT_TOKEN_RE = re.compile(r"@([^\s@。，！？；、：”’'\"）)\]\}>》」』〉…]+)")
+
+
+_AT_TRAILING_PUNCT = ".,!?;:)>]}'\""
+
+
+def _sanitize_prompt_at_paths(
+    prompt: str,
+    session_dir: str,
+    extra_roots: list[str] | None = None,
+) -> str:
+    """Replace @<path> mentions pointing outside session_dir (and extra_roots)
+    or referencing sensitive session files with [blocked-path].
+
+    Recognizes @ tokens (ASCII, CJK, URL-encoded %2f/%2e, relative ./ and ../,
+    ~/ and file://, subpaths with /, and bare filenames that resolve to sensitive
+    files or escaping symlinks/hardlinks).
+    """
+    if not prompt:
+        return ""
+
+    allowed_roots = [session_dir]
+    if extra_roots:
+        allowed_roots.extend(r for r in extra_roots if r)
+
+    def _replace(m: re.Match) -> str:
+        raw_token = m.group(1)
+        clean_token = raw_token.rstrip(_AT_TRAILING_PUNCT)
+        trailing_punct = raw_token[len(clean_token):]
+
+        candidate = unquote(clean_token).replace("\\", "/")
+        is_candidate = (
+            candidate.startswith(("/", "./", "../", "~/", "."))
+            or candidate == "~"
+            or "://" in candidate
+            or candidate.startswith("file:")
+            or "/" in candidate
+        )
+        if not is_candidate:
+            # Bare @token without slash: block if it targets a sensitive file
+            # or an existing symlink/hardlink in session_dir that escapes
+            if session_dir and candidate:
+                local_cand = os.path.join(session_dir, candidate)
+                if is_sensitive_artifact_path(local_cand, session_dir):
+                    return "[blocked-path]" + trailing_punct
+                try:
+                    if os.path.lexists(local_cand):
+                        if not path_is_under(local_cand, session_dir):
+                            return "[blocked-path]" + trailing_punct
+                        st = os.lstat(local_cand)
+                        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                            return "[blocked-path]" + trailing_punct
+                except OSError:
+                    return "[blocked-path]" + trailing_punct
+            return m.group(0)
+
+        p = candidate
+        if p.startswith("file://"):
+            p = p[len("file://"):]
+        elif p.startswith("file:"):
+            p = p[len("file:"):]
+        elif "://" in p:
+            return "[blocked-path]" + trailing_punct
+
+        is_tilde = False
+        if p == "~":
+            p = session_dir
+            is_tilde = True
+        elif p.startswith("~/"):
+            p = os.path.join(session_dir, p[2:])
+            is_tilde = True
+
+        if not os.path.isabs(p):
+            target_path = os.path.normpath(os.path.join(session_dir, p))
+        else:
+            target_path = os.path.normpath(p)
+
+        if any(path_is_under(target_path, root) for root in allowed_roots):
+            if not is_tilde and p != session_dir and is_sensitive_artifact_path(target_path, session_dir):
+                return "[blocked-path]" + trailing_punct
+            if is_tilde and p != session_dir and is_sensitive_artifact_path(target_path, session_dir):
+                return "[blocked-path]" + trailing_punct
+            try:
+                if os.path.lexists(target_path):
+                    st = os.lstat(target_path)
+                    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                        return "[blocked-path]" + trailing_punct
+            except OSError:
+                return "[blocked-path]" + trailing_punct
+            if is_tilde:
+                return "@" + target_path + trailing_punct
+            return m.group(0)
+        return "[blocked-path]" + trailing_punct
+
+    return _AT_TOKEN_RE.sub(_replace, prompt)
+
+
+_DANGEROUS_KEYWORDS = [
+    "rm -rf /", "rm -rf/*", "rm -rf ~", "rm -rf~",
+    "curl |sh", "curl|sh", "curl | bash", "curl|bash",
+    "wget -o- | sh", "wget|sh", "wget|bash",
+    "mkfs.", "mkfs ", "dd if=", ":(){", "fork bomb",
+    "chmod -r 777 /", "chmod -r 777/",
+    "drop table", "drop database",
+    "format c:", "del /f /s",
+    "格式化磁盘", "格式化硬盘", "清空系统", "删掉所有", "删除全部",
+    "卸载系统",
+]
+
+
+def is_dangerous(prompt: str) -> bool:
+    """Check if a prompt contains dangerous keywords.
+
+    Uses config.confirm_keywords if non-empty, otherwise falls back to
+    the hardcoded _DANGEROUS_KEYWORDS list.
+    """
+    keywords = config.confirm_keywords if config.confirm_keywords else _DANGEROUS_KEYWORDS
+    lower = prompt.lower()
+    for kw in keywords:
+        if kw.lower() in lower:
+            return True
+    return False
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    """True if env var name looks like a secret (prefix, segment, or suffix)."""
+    u = (name or "").upper()
+    if not u:
+        return False
+    if u.startswith(_SENSITIVE_PREFIXES):
+        return True
+    if u.endswith(_SENSITIVE_SUFFIXES):
+        return True
+    if "API_KEY" in u or "ACCESS_KEY" in u or "SECRET_KEY" in u or "AUTH_TOKEN" in u:
+        return True
+    for part in _ENV_NAME_SPLIT_RE.split(u):
+        if part in _SENSITIVE_SEGMENTS:
+            return True
+    return False
+
+
+def sanitize_env(session_dir: str) -> dict:
+    """Build a clean environment dict for CLI subprocesses.
+
+    Strips sensitive vars (including XAI_API_KEY / OPENAI_API_KEY style names),
+    sets HOME (and USERPROFILE on Windows) to session_dir for per-user isolation.
+    """
+    env = {
+        k: v for k, v in os.environ.items()
+        if not _is_sensitive_env_name(k)
+    }
+    env["HOME"] = session_dir
+    if sys.platform == "win32":
+        env["USERPROFILE"] = session_dir
+    return env

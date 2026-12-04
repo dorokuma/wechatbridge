@@ -71,7 +71,7 @@ Experimental or optional features are gated behind `WECHATBRIDGE_ENABLE_*` envir
 
 ### Prefs structure migrations
 
-User preferences (per-user, per-backend) are stored as nested dicts and normalized in `runner_common.py`'s `normalize_prefs()`. If you change the prefs structure (add/rename/remove keys), update `normalize_prefs()` so that old persisted prefs are migrated automatically on load. This avoids manual migration steps during upgrades.
+User preferences (per-user, per-backend) are stored as nested dicts and normalized in `wechatbridge/prefs.py`'s `normalize_prefs()`. If you change the prefs structure (add/rename/remove keys), update `normalize_prefs()` so that old persisted prefs are migrated automatically on load. This avoids manual migration steps during upgrades.
 
 ### Version source of truth
 

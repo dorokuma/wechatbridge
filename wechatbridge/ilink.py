@@ -22,7 +22,7 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from .config import config
-from .runner_common import split_message_chunks
+from .formatting import split_message_chunks
 
 logger = logging.getLogger("ilink")
 
