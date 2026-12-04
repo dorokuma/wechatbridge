@@ -1,0 +1,14 @@
+[Unit]
+Description=WeChatBridge persistent-memory online snapshot (all instances)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Run as the same user that owns the WeChatBridge instances so ~/.local/share
+# resolves to the correct data root. If you run the daemon as root with an
+# explicit host home, set Environment=HOME=/path/to/service/home below and
+# pass --data-root explicitly in ExecStart.
+User=wechatbridge
+ExecStart=/usr/bin/python3 %h/deploy/memory-snapshot.py --all
+Nice=10
+IOSchedulingClass=idle

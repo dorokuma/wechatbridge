@@ -5,6 +5,19 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-04
+
+### Added
+
+- **持久记忆 · 一期（本地自动关联，零外部依赖）**：新增按实例隔离的 SQLite WAL 记忆库（`memory/memory.db`，FTS5 trigram，不可用时降级 `LIKE`）与归档媒体（`memory/media/`），每轮回复后经 `submit_background` 异步入库（幂等、控制指令过滤、脱敏、16KB 截断、媒体 dHash 与 2GB LRU 淘汰）；调用后端前同步召回少量历史片段（中文/英文 trigram 关键词 + 同图 dHash，1.5s 硬截止，阈值保守，当前纪元排除，预算 2400B）；默认 `WECHATBRIDGE_MEMORY=off`，关闭时零 provider/hook/零目录、`assemble_prompt` 逐字节恒等。
+- **五后端通用斜杠指令**：新增 `/recall on|off|status|last` 与 `/memory stats|forget <关键词|#id>|wipe`（`wipe` 走二次确认、绝不调用 LLM）；关闭态两指令始终返回纯本地提示且绝不转发后端，`/help` 关闭态零变化、开启态动态注入「持久记忆」段；`/new`/`/clear` 成功时推进记忆纪元。五个后端 `.py` 与 `prompting.py`、`pyproject.toml` 零改动。
+- **备份闭环**：`deploy/memory-snapshot.py`（`VACUUM INTO` 单文件一致性快照 + `quick_check` + 0600 + 原子替换）、节点侧 systemd oneshot/timer（每日 03:15 `Persistent=true`）、hive 侧 `hive-pull-memory-backup.sh`（SSH 触发快照 → `rsync --link-dest` 仅拉快照与 `media/` → `latest` 软链 + `KEEP_N` 轮转 + `/tmp` 隔离 `PRAGMA integrity_check` 还原演练）。
+- **配置与文档**：`deploy/wechatbridge.env.example` 追加 7 个 `WECHATBRIDGE_MEMORY*`/`WECHATBRIDGE_RECALL*` 变量说明；双语 README 新增「持久记忆 / Persistent Memory」小节、指令表与环境变量表；`AGENTS.md` 新增 4 条持久记忆红线并按 `rg -n` 校准全部行号锚点。
+
+### Notes
+
+- 一期仅做关键词 trigram + 同图 dHash 识别，换说法的语义关联留待 v1.19（Gemini 多模态向量 + Flash-Lite 复核）。
+
 ## [1.17.0] - 2026-12-04
 
 ### Added

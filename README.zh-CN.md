@@ -92,8 +92,33 @@ wechatbridge
 | `/status` | 查看当前引擎/模型/模式/待发队列/工作区状态 |
 | `/stop` | 中止正在执行的任务（或取消排队消息） |
 | `/mcp`、`/agent <名称> <任务>` | 扩展工具用法说明 / 把请求改写成子助手提示 |
+| `/recall on\|off\|status\|last` | 自动召回开关 / 状态 / 最近一次召回内容（需先启用记忆） |
+| `/memory stats\|forget <关键词\|#id>\|wipe` | 记忆统计 / 删除匹配轮次 / 清空记忆（清空需二次确认） |
 
 不支持或 TUI 专用的指令，要么礼貌回绝，要么透传给 CLI。
+
+<a id="持久记忆"></a>
+
+## 持久记忆（v1.18.0）
+
+启用 `WECHATBRIDGE_MEMORY=on` 后，桥会在**实例私有、纯本地**目录 `~/.local/share/wechatbridge/<实例>/memory/memory.db`（SQLite WAL）中保存你的历史轮次，媒体归档在 `memory/media/`。每次回复前自动从历史里召回少量真正相关的内容注入提示词；回复后异步入库。全部本地完成——不调用任何外部 API，不新增第三方依赖。
+
+**一期采用中英文关键词 trigram + 同图 dHash 识别**（64 位感知哈希，Hamming ≤ 6）。刻意保守：同一件事换一种说法**可能匹配不到**。语义 / 向量关联（Gemini 多模态向量 + Flash-Lite 复核）计划在 **v1.19** 实现。
+
+- 每个实例独立存储——记忆绝不在实例之间或机器之间共享。
+- 默认关闭：`WECHATBRIDGE_MEMORY=off` 时零行为变化，不注册 provider/hook、不创建 `memory/` 目录。此时 `/recall`、`/memory` 仍返回本地「未启用」提示，绝不转发给后端 LLM。
+- `/new`、`/clear` 开启新的记忆纪元；当前纪元的轮次不会被召回。
+- 记忆内容与媒体绝不写入 INFO 日志；快照通过在线 `VACUUM INTO` 生成（见 `deploy/memory-snapshot.py` 与 `deploy/hive-pull-memory-backup.sh`）。
+
+| 环境变量 | 默认值 | 含义 |
+|---|---|---|
+| `WECHATBRIDGE_MEMORY` | `off` | 启用实例级持久记忆（`on`/`1`/`true`/`yes`） |
+| `WECHATBRIDGE_RECALL_MAX_ITEMS` | `3` | 每次注入的最多召回片段数（0–20） |
+| `WECHATBRIDGE_RECALL_BUDGET_BYTES` | `2400` | 召回块的字节预算（≤8192） |
+| `WECHATBRIDGE_RECALL_HALF_LIFE_DAYS` | `90` | 召回时间衰减的半衰期（天） |
+| `WECHATBRIDGE_RECALL_IMAGE_HAMMING` | `6` | 同图 dHash 最大 Hamming 距离（0–64） |
+| `WECHATBRIDGE_MEMORY_MEDIA_MAX_MB` | `2048` | 每实例媒体归档磁盘上限（0 = 不落盘） |
+| `WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES` | `16384` | 每轮用户输入/回复文本最多存储的 UTF-8 字节数 |
 
 <a id="更多配置与运维"></a>
 
