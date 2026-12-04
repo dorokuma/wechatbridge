@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-04
+
+### Fixed
+
+- **test_s7 坏 padding 偶发误判**：旧写法对随机密文做 XOR 翻转，约 1/256 概率偶然得到合法 PKCS7 padding，使 `assertRaises(ValueError)` 偶发失败（CI run 47266112837）；改为加密尾部确定非法的原始块（padding 长度 2 字节不匹配、0、17 三种），断言结果与随机数无关。产品解密逻辑无变化。
+
 ## [1.14.0] - 2026-12-04
 
 ### Added
