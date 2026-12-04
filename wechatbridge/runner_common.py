@@ -21,6 +21,12 @@ from collections import OrderedDict
 from urllib.parse import unquote
 
 from .config import config, host_dsh_home, is_dsh_home_explicit
+from .result import (
+    ErrorCategory,
+    RunResult,
+    RunStatus,
+    status_for_category,
+)
 
 logger = logging.getLogger("wechatbridge.runner")
 
@@ -1650,19 +1656,12 @@ def _extract_reset_hint_cn(raw: str) -> str:
     return f"约 {minutes} 分钟后重置"
 
 
-def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
-    """Classify a backend error string into a category label.
+def _classify_cli_error(raw_message: str, *, backend: str = "") -> ErrorCategory:
+    """Classify a backend error string into an :class:`ErrorCategory`.
 
-    Returns one of:
-      payload_too_large, context_too_large, invalid_argument,
-      auth, account_verify, third_party_quota, quota, resource_exhausted,
-      rate_limit, bare_429, agent_stream_interrupted, network, timeout,
-      cascade_timeout, permission, session_not_found, model_invalid,
-      command_not_found, not_found, unknown
-
-    This is a pure function (no I/O, no logging).  ``format_cli_error``
-    drives user-facing copy from the category; callers that need the
-    category directly (e.g. structured logging) can use this too.
+    ``ErrorCategory`` inherits ``str``, so all historical callers comparing
+    the result to a plain label (``== "auth"``) keep working unchanged.
+    This is a pure function (no I/O, no logging).
     """
     raw = clean_output(raw_message or "") or ""
     lower = raw.lower()
@@ -1672,21 +1671,21 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
     # Match explicit payload/body-size phrases first to avoid
     # catching a bare 413 that appears in dates or path segments.
     if _PAYLOAD_SIZE_RE.search(lower):
-        return "payload_too_large"
+        return ErrorCategory.PAYLOAD_TOO_LARGE
     # HTTP 413 with surrounding context (status/code/http prefix or JSON \"code\":413)
     if _HTTP_413_RE.search(lower) or _JSON_413_RE.search(lower):
-        return "payload_too_large"
+        return ErrorCategory.PAYLOAD_TOO_LARGE
 
     # --- 2. Context / token limit -------------------------------------------------
     if _CONTEXT_TOKEN_RE.search(lower):
-        return "context_too_large"
+        return ErrorCategory.CONTEXT_TOO_LARGE
     # INVALID_ARGUMENT or RESOURCE_EXHAUSTED combined with context/token max signals
     if _ISAE_RE.search(lower) and _CTX_KW_RE.search(lower):
-        return "context_too_large"
+        return ErrorCategory.CONTEXT_TOO_LARGE
 
     # --- 3. Generic INVALID_ARGUMENT (not payload/context) ------------------------
     if "invalid_argument" in lower:
-        return "invalid_argument"
+        return ErrorCategory.INVALID_ARGUMENT
 
     # --- 4. Auth / login ----------------------------------------------------------
     if backend == "codex":
@@ -1713,7 +1712,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
             or "unauthorized" in lower
             or "401" in lower and ("auth" in lower or "token" in lower or "login" in lower)
         ):
-            return "auth"
+            return ErrorCategory.AUTH
 
     if backend == "pig":
         if (
@@ -1726,7 +1725,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
             )
             or _WORD_401_RE.search(lower)
         ):
-            return "auth"
+            return ErrorCategory.AUTH
 
     if (
         "not signed in" in lower
@@ -1741,7 +1740,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or ("xai_api_key" in lower and ("sign" in lower or "login" in lower or "auth" in lower))
         or "api_key" in lower and ("missing" in lower or "invalid" in lower or "required" in lower)
     ):
-        return "auth"
+        return ErrorCategory.AUTH
 
     # --- 4.5 Account verification / eligibility (non-retryable) ---------------
     # Must come strictly BEFORE resource_exhausted so "Eligibility check
@@ -1751,7 +1750,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "not eligible" in lower
         or "verify your account" in lower
     ):
-        return "account_verify"
+        return ErrorCategory.ACCOUNT_VERIFY
 
     # --- 5. Third-party / account quota FIRST -------------------------------------
     # dmit's real stderr is "Third-party quota reached … Resets in 142h4m22s.
@@ -1760,7 +1759,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
     # bare_429. Hence quota checks strictly precede all three of those.
     # Must still come AFTER context_too_large and account_verify.
     if _THIRD_PARTY_QUOTA_RE.search(lower):
-        return "third_party_quota"
+        return ErrorCategory.THIRD_PARTY_QUOTA
 
     # A bare `Resets in Xs` hint is NOT by itself a long-term quota: short
     # windows (e.g. `Resets in 3s`, `Resets in 30s`) are retryable rate limits.
@@ -1798,24 +1797,24 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
             )
         )
     ):
-        return "quota"
+        return ErrorCategory.QUOTA
 
     if (
         "resource_exhausted" in lower
         or "resource exhausted" in lower
     ):
-        return "resource_exhausted"
+        return ErrorCategory.RESOURCE_EXHAUSTED
 
     if (
         "rate limit" in lower
         or "rate_limit" in lower
         or "too many requests" in lower
     ):
-        return "rate_limit"
+        return ErrorCategory.RATE_LIMIT
 
     # Bare 429 fallback — word-boundary so "1429" / "x4290" do not match.
     if _WORD_429_RE.search(lower) or _HTTP_429_RE.search(lower):
-        return "bare_429"
+        return ErrorCategory.BARE_429
 
     # --- 6. Agent stream interrupted ----------------------------------------------
     if (
@@ -1824,7 +1823,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "conversation update stream failed" in lower
         or bool(_STALLED_RE.search(lower))
     ):
-        return "agent_stream_interrupted"
+        return ErrorCategory.AGENT_STREAM_INTERRUPTED
 
     # --- 7. Network ---------------------------------------------------------------
     if (
@@ -1839,7 +1838,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "fetch failed" in lower
         or "socket hang up" in lower
     ):
-        return "network"
+        return ErrorCategory.NETWORK
 
     # Cloudflare / reverse-proxy gateway blips (pig → Magpie over CF tunnel).
     if (
@@ -1847,16 +1846,16 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "bad gateway" in lower
         or "service unavailable" in lower
     ):
-        return "network"
+        return ErrorCategory.NETWORK
 
     # --- 8. Timeout / cascade -----------------------------------------------------
     if "timeout waiting for cascade" in lower or "timeout waiting for response" in lower:
-        return "cascade_timeout"
+        return ErrorCategory.CASCADE_TIMEOUT
 
     # Magpie upstream stream idle timeout: "The backend sent nothing for
     # 570000 ms" (HTTP 504 surfaced by magpie-gemini-web waitTimer).
     if "sent nothing for" in lower:
-        return "cascade_timeout"
+        return ErrorCategory.CASCADE_TIMEOUT
 
     # Gateway timeouts (504 upstream, 524 Cloudflare origin timeout).
     if (
@@ -1864,14 +1863,14 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "gateway time-out" in lower
         or "gateway timeout" in lower
     ):
-        return "timeout"
+        return ErrorCategory.TIMEOUT
 
     if "timeout" in lower or "timed out" in lower or "deadline exceeded" in lower:
-        return "timeout"
+        return ErrorCategory.TIMEOUT
 
     # --- 9. Permission / misc specific --------------------------------------------
     if "permission" in lower and ("denied" in lower or "refuse" in lower or "rejected" in lower):
-        return "permission"
+        return ErrorCategory.PERMISSION
 
     if (
         "no session found" in lower
@@ -1882,7 +1881,7 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "session: empty file" in lower
         or "session file" in lower
     ):
-        return "session_not_found"
+        return ErrorCategory.SESSION_NOT_FOUND
 
     if "model" in lower and (
         "not found" in lower
@@ -1893,35 +1892,31 @@ def _classify_cli_error(raw_message: str, *, backend: str = "") -> str:
         or "not supported" in lower
         or "no such" in lower
     ):
-        return "model_invalid"
+        return ErrorCategory.MODEL_INVALID
 
     if "command not found" in lower or "not a command" in lower:
-        return "command_not_found"
+        return ErrorCategory.COMMAND_NOT_FOUND
 
     if "not found" in lower or "no such file" in lower or "enoent" in lower:
-        return "not_found"
+        return ErrorCategory.NOT_FOUND
 
-    return "unknown"
+    return ErrorCategory.UNKNOWN
 
 
-def format_cli_error(raw_message: str, *, backend: str = "", model: str = "") -> str:
-    """Map backend stderr/JSON error text into a short Chinese user reply.
+def _render_cli_error(
+    category: ErrorCategory,
+    raw: str,
+    *,
+    backend: str = "",
+    model: str = "",
+) -> str:
+    """Render the user-facing Chinese card for an already-classified error.
 
-    Never put English raw blobs or internal path/env names into user text.
-    Details stay in the server log only.
-
-    ``model`` is the effective model name of the current turn (passed by the
-    backend runner). It is a pure string input: no preference/disk lookup is
-    performed here, so callers that omit it keep the account-level wording.
+    Pure rendering: no I/O, no classification, no structured state.  Kept
+    separate so ``build_cli_error_result`` can classify once and reuse both
+    the card and the category without a second classification pass.
+    ``raw`` is expected pre-cleaned and non-empty (defaults to ``未知错误``).
     """
-    raw = clean_output(raw_message or "") or "未知错误"
-    category = _classify_cli_error(raw, backend=backend)
-    logger.info(
-        "format_cli_error backend=%s category=%s",
-        backend or "?",
-        category,
-    )
-
     # --- category → user-facing copy -----------------------------------------------
     if category == "auth":
         cmd = (backend or "agy").strip() or "agy"
@@ -2071,6 +2066,54 @@ def format_cli_error(raw_message: str, *, backend: str = "", model: str = "") ->
     )
 
 
+
+
+def format_cli_error(raw_message: str, *, backend: str = "", model: str = "") -> str:
+    """Map backend stderr/JSON error text into a short Chinese user reply.
+
+    Never put English raw blobs or internal path/env names into user text.
+    Details stay in the server log only.  Preserved public signature for the
+    many display-only call sites and card-format tests.
+    """
+    raw = clean_output(raw_message or "") or "未知错误"
+    category = _classify_cli_error(raw, backend=backend)
+    logger.info(
+        "format_cli_error backend=%s category=%s",
+        backend or "?",
+        category,
+    )
+    return _render_cli_error(category, raw, backend=backend, model=model)
+
+
+def build_cli_error_result(
+    raw_message: str,
+    *,
+    backend: str = "",
+    model: str = "",
+    artifacts: list | None = None,
+) -> RunResult:
+    """Classify once and build a structured error ``RunResult``.
+
+    Users get the same card as ``format_cli_error``; production control flow
+    gets a reliable ``status`` / ``error_category`` to branch on.
+    """
+    raw = clean_output(raw_message or "") or "未知错误"
+    category = _classify_cli_error(raw, backend=backend)
+    logger.info(
+        "format_cli_error backend=%s category=%s",
+        backend or "?",
+        category,
+    )
+    return RunResult(
+        text=_render_cli_error(category, raw, backend=backend, model=model),
+        artifacts=list(artifacts or []),
+        status=status_for_category(category),
+        error_category=category,
+        backend=backend,
+        raw_error=raw_message or "",
+        model=model,
+    )
+
 def format_timeout_error(timeout: int, backend: str = "") -> str:
     """User-facing timeout bubble for run_* TimeoutError branches."""
     detail = (
@@ -2078,6 +2121,17 @@ def format_timeout_error(timeout: int, backend: str = "") -> str:
         "建议将问题拆小后重试，或发送 `/new` 开启新对话。"
     )
     return format_error("处理超时", detail)
+
+
+def build_timeout_result(timeout: int, backend: str = "") -> RunResult:
+    """Structured ``RunResult`` for ``run_*`` TimeoutError branches."""
+    return RunResult(
+        text=format_timeout_error(timeout, backend),
+        artifacts=[],
+        status=RunStatus.TIMEOUT,
+        error_category=ErrorCategory.TIMEOUT,
+        backend=backend,
+    )
 
 
 def is_upstream_throttle_reply(text: str) -> bool:

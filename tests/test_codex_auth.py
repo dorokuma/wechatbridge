@@ -171,8 +171,10 @@ class CodexRunPromoteTest(unittest.IsolatedAsyncioTestCase):
                 return_value=[],
             ),
             mock.patch(
-                "wechatbridge.codex._parse_codex_output",
-                return_value=("ok", [], None, False),
+                "wechatbridge.codex._parse_codex_output_ex",
+                return_value=("ok", [], None, False, False, __import__(
+                    "wechatbridge.result", fromlist=["ErrorCategory"]
+                ).ErrorCategory.NONE),
             ),
         ]
         for p in self._patchers:
@@ -253,7 +255,7 @@ class CodexRunPromoteTest(unittest.IsolatedAsyncioTestCase):
         promote.assert_called_once_with(
             os.path.join(self.session_dir, ".codex")
         )
-        self.assertIn("models", result)
+        self.assertIn("models", result.text)
 
 
 if __name__ == "__main__":

@@ -20,11 +20,13 @@ from .runner_common import (
     get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs,
-    format_error, format_cli_error, format_timeout_error, format_model_label, is_bridge_formatted_reply, EMPTY_REPLY, validate_add_dir,
+    format_error, format_cli_error, format_timeout_error, format_model_label, EMPTY_REPLY, validate_add_dir,
+    build_cli_error_result, build_timeout_result,
     format_ok, format_warn, format_info, format_switch_ok,
     path_is_under, MAX_ADD_DIRS, is_sensitive_artifact_path, _sanitize_prompt_at_paths,
     _is_cli_binary_missing,
 )
+from .result import ErrorCategory, RunResult, RunStatus
 
 logger = logging.getLogger("grok_runner")
 
@@ -742,25 +744,29 @@ def _snapshot_grok_history_sizes(session_dir: str) -> dict:
     return out
 
 
-def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, history_offsets: dict | None = None, model: str = "") -> tuple:
-    """Parse grok JSON output into (display_text, artifacts).
+def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, history_offsets: dict | None = None, model: str = "") -> RunResult:
+    """Parse grok JSON output into a :class:`RunResult`.
 
     Handles both success JSON ({text, sessionId, ...}) and error JSON
     ({type: error, message: ...}). Falls back to plain text on parse failure.
     """
     if not stdout_text:
-        return EMPTY_REPLY, []
+        return RunResult(text=EMPTY_REPLY, status=RunStatus.EMPTY, backend="grok")
 
     try:
         data = json.loads(stdout_text)
     except json.JSONDecodeError:
-        # Non-JSON output — treat as plain text
-        return clean_output(stdout_text) or EMPTY_REPLY, []
+        cleaned = clean_output(stdout_text)
+        return RunResult(
+            text=cleaned or EMPTY_REPLY,
+            status=RunStatus.OK if cleaned else RunStatus.EMPTY,
+            backend="grok", raw_error=stdout_text if not cleaned else "",
+        )
 
     if data.get("type") == "error":
         msg = data.get("message", "unknown grok error")
         logger.warning("grok error: %s", msg)
-        return format_cli_error(msg, backend="grok", model=model), []
+        return build_cli_error_result(msg, backend="grok", model=model)
 
     display = data.get("text", "")
     session_id = data.get("sessionId", "")
@@ -793,14 +799,19 @@ def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, h
         display,
     )
 
-    return clean_output(display) or EMPTY_REPLY, artifacts
+    cleaned = clean_output(display)
+    return RunResult(
+        text=cleaned or EMPTY_REPLY, artifacts=artifacts,
+        status=RunStatus.OK if cleaned else RunStatus.EMPTY,
+        backend="grok", model=model,
+    )
 
 
 # ---------------------------------------------------------------------------
 # grok CLI execution
 # ---------------------------------------------------------------------------
 
-async def run_grok(prompt: str, timeout: int = None) -> tuple:
+async def run_grok(prompt: str, timeout: int = None) -> RunResult:
     """Execute grok CLI for a given user message.
 
     Mirrors agy.run_agy() interface.
@@ -812,10 +823,14 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
     # argv 单参数上限约 128KB（MAX_ARG_STRLEN），超长 prompt 直接拒绝，避免 E2BIG
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
         logger.warning("Prompt too large for argv")
-        return format_error(
-            "消息过长",
-            f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "消息过长",
+                f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.INPUT_INVALID,
+            backend="grok",
+        )
 
     t0 = time.time()
     session_dir = ensure_grok_dir()
@@ -828,11 +843,11 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         logger.warning(
             "grok credentials missing: no host auth.json and no XAI_API_KEY"
         )
-        return format_cli_error(
+        return build_cli_error_result(
             "Not signed in. To authenticate without a browser, run:\n"
             "  grok login --device-code",
             backend="grok",
-        ), []
+        )
 
     # Audit logging
     logger.info("[AUDIT] prompt=%.200s", prompt)
@@ -886,27 +901,24 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
-        display, artifacts = await asyncio.to_thread(
+        parsed = await asyncio.to_thread(
             _parse_grok_output, stdout_text, session_dir, t0, history_offsets, model_name
         )
+        display = parsed.text
+        artifacts = list(parsed.artifacts)
 
-        # Failure detection: 非零退出一律视为失败（与 agy 行为对齐）；
-        # 零退出但 stdout 是已格式化的错误/通知气泡（❌ 或 🔔，含限流）也算失败。
-        # 禁止仅靠 startswith("❌")——🔔 限流气泡也必须算 failed，且不得二次 format。
-        failed = process.returncode != 0 or (
-            isinstance(display, str) and is_bridge_formatted_reply(display)
-        )
+        # Failure detection now uses parsed.status (structured), never text.
+        failed = process.returncode != 0 or parsed.failed
         if process.returncode != 0:
             logger.warning(
                 "grok exited with code %s: %.200s",
                 process.returncode, stderr_text,
             )
             artifacts = []
-            # 已是 format_error|format_notice 气泡时禁止再 format_cli_error，
-            # 否则 🔔 限流文案会被洗成 ❌ 执行失败，A 防护失效。
-            if display == EMPTY_REPLY or not (isinstance(display, str) and is_bridge_formatted_reply(display)):
-                raw_err = stderr_text or ("" if display == EMPTY_REPLY else display) or "process exited abnormally"
-                display = format_cli_error(raw_err, backend="grok", model=model_name)
+            if not parsed.failed:
+                raw_err = stderr_text or ("" if parsed.is_empty else parsed.text) or "process exited abnormally"
+                parsed = build_cli_error_result(raw_err, backend="grok", model=model_name)
+                display = parsed.text
 
         # Fallback: if --continue failed because no session was found,
         # retry once without --continue (fresh session).
@@ -933,40 +945,46 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
                     )
                 except asyncio.TimeoutError:
                     await terminate_process(retry_process, graceful=True)
-                    return format_error("处理超时", f"超过 {timeout} 秒未完成，已终止本次任务。"), []
+                    return build_timeout_result(timeout, backend="grok")
                 except (asyncio.CancelledError, Exception):
                     await terminate_process(retry_process, graceful=False)
                     raise
 
                 r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                 r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
-                r_display, r_artifacts = await asyncio.to_thread(
+                r_parsed = await asyncio.to_thread(
                     _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets, model_name
                 )
-                r_failed = retry_process.returncode != 0 or (
-                    isinstance(r_display, str) and is_bridge_formatted_reply(r_display)
-                )
+                r_display = r_parsed.text
+                r_artifacts = list(r_parsed.artifacts)
+                r_failed = retry_process.returncode != 0 or r_parsed.failed
                 if retry_process.returncode != 0:
                     logger.warning(
                         "grok retry exited with code %s: %.200s",
                         retry_process.returncode, r_stderr_text,
                     )
                     r_artifacts = []
-                    if r_display == EMPTY_REPLY or not (isinstance(r_display, str) and is_bridge_formatted_reply(r_display)):
-                        raw_err = r_stderr_text or ("" if r_display == EMPTY_REPLY else r_display) or "process exited abnormally"
-                        r_display = format_cli_error(raw_err, backend="grok", model=model_name)
-                if not r_failed:
+                    if not r_parsed.failed:
+                        raw_err = r_stderr_text or ("" if r_parsed.is_empty else r_parsed.text) or "process exited abnormally"
+                        r_parsed = build_cli_error_result(raw_err, backend="grok", model=model_name)
+                        r_display = r_parsed.text
+                if r_parsed.ok:
                     mark_initialized(session_dir, backend="grok")
                 elapsed = time.time() - t0
                 logger.info(
                     "grok retry done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
                     elapsed, len(r_artifacts), len(r_display), r_failed,
                 )
-                return r_display, r_artifacts
+                return RunResult(
+                    text=r_display, artifacts=r_artifacts,
+                    status=r_parsed.status, error_category=r_parsed.error_category,
+                    backend="grok", model=model_name, elapsed_s=elapsed,
+                    continued=True,
+                )
 
         # Only mark session initialized on a real successful reply
         # (never on 🔔 限流 / ❌ 错误气泡，即使 CLI 零退出)
-        if first and not failed:
+        if first and parsed.ok and process.returncode == 0:
             mark_initialized(session_dir, backend="grok")
 
         elapsed = time.time() - t0
@@ -974,12 +992,17 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
             "grok done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
             elapsed, len(artifacts), len(display), failed,
         )
-        return display, artifacts
+        return RunResult(
+            text=display, artifacts=artifacts,
+            status=parsed.status, error_category=parsed.error_category,
+            backend="grok", model=model_name, elapsed_s=elapsed,
+            raw_error=parsed.raw_error, continued=not first,
+        )
 
     except asyncio.TimeoutError:
         logger.warning("grok execution timed out after %ss", timeout)
         await terminate_process(process, graceful=True)
-        return format_timeout_error(timeout, backend="grok"), []
+        return build_timeout_result(timeout, backend="grok")
 
     except asyncio.CancelledError:
         # 任务被取消（如重登录前排空）：必须杀掉子进程再传递取消
@@ -990,20 +1013,32 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.grok_binary_path):
             logger.error("CLI binary not found for %s: %s", "grok", e)
-            return format_cli_error("command not found", backend="grok"), []
+            return RunResult(
+                text=format_cli_error("command not found", backend="grok"),
+                status=RunStatus.ERROR, error_category=ErrorCategory.COMMAND_NOT_FOUND,
+                backend="grok",
+            )
         logger.exception("Unexpected error running grok: %s", e)
-        return format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="grok",
+        )
 
     except Exception as e:
         logger.exception("Unexpected error running grok: %s", e)
         await terminate_process(process, graceful=False)
-        return format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="grok",
+        )
 
     finally:
         # 子进程结束后立刻 harvest：CLI 可能刚用 rename 拆掉 symlink 刷新了
@@ -1011,7 +1046,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         _promote_session_auth(grok_dir)
 
 
-async def _run_grok_subcommand(subcmd_args: list) -> str:
+async def _run_grok_subcommand(subcmd_args: list) -> RunResult:
     """Run a grok subcommand (e.g., 'models', 'agent') and return cleaned output.
 
     Timeout is fixed at 30 seconds.
@@ -1039,22 +1074,23 @@ async def _run_grok_subcommand(subcmd_args: list) -> str:
 
         if process.returncode != 0:
             logger.warning("grok %s exited with code %s", " ".join(subcmd_args), process.returncode)
-            # Prefer stdout (often JSON error) then stderr
             raw = stdout_text or stderr_text or "终端指令执行失败"
             try:
                 data = json.loads(stdout_text) if stdout_text else None
             except json.JSONDecodeError:
                 data = None
             if isinstance(data, dict) and data.get("type") == "error":
-                return format_cli_error(data.get("message") or raw, backend="grok")
-            return format_cli_error(raw, backend="grok")
+                return build_cli_error_result(data.get("message") or raw, backend="grok")
+            return build_cli_error_result(raw, backend="grok")
 
-        return clean_output(stdout_text) or EMPTY_REPLY
+        cleaned = clean_output(stdout_text)
+        if not cleaned:
+            return RunResult(text=EMPTY_REPLY, status=RunStatus.EMPTY, backend="grok")
+        return RunResult(text=cleaned, status=RunStatus.OK, backend="grok")
 
     except asyncio.TimeoutError:
-        # 超时必须回收子进程，否则挂死的查询进程成为孤儿
         await terminate_process(process, graceful=True)
-        return format_error("查询超时", "查询超时，请稍后再试。")
+        return build_timeout_result(30, backend="grok")
     except asyncio.CancelledError:
         await terminate_process(process, graceful=False)
         raise
@@ -1062,18 +1098,24 @@ async def _run_grok_subcommand(subcmd_args: list) -> str:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.grok_binary_path):
             logger.error("CLI binary not found for %s: %s", "grok", e)
-            return format_cli_error("command not found", backend="grok")
+            return RunResult(
+                text=format_cli_error("command not found", backend="grok"),
+                status=RunStatus.ERROR, error_category=ErrorCategory.COMMAND_NOT_FOUND,
+                backend="grok",
+            )
         logger.exception("Subcommand error: %s", e)
-        return format_error(
-            "执行出错",
-            "命令执行失败，请稍后重试。",
+        return RunResult(
+            text=format_error("执行出错", "命令执行失败，请稍后重试。"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="grok",
         )
     except Exception as e:
         logger.exception("Subcommand error: %s", e)
         await terminate_process(process, graceful=False)
-        return format_error(
-            "执行出错",
-            "命令执行失败，请稍后重试。",
+        return RunResult(
+            text=format_error("执行出错", "命令执行失败，请稍后重试。"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="grok",
         )
 
     finally:
@@ -1113,11 +1155,11 @@ async def _cmd_model(args: str) -> str:
             f"`{model_label}`\n\n用 `/models` 查看可用模型，`/model <名称>` 切换。",
         )
 
-    output = await _run_grok_subcommand(["models"])
-    # 认 ❌/🔔 格式化错误气泡与限流通知，勿把中文错误当模型列表 parse
-    if is_bridge_formatted_reply(output):
+    sub = await _run_grok_subcommand(["models"])
+    if not sub.ok:
         return format_error('无法获取模型列表')
 
+    output = sub.text
     models = _parse_grok_models(output)
     if not models:
         # Fallback: treat non-empty lines as model names
@@ -1259,11 +1301,10 @@ async def handle_grok_slash_command(text: str) -> str | None:
         )
 
     if cmd == "/agents":
-        output = await _run_grok_subcommand(["agent"])
-        return output
+        return (await _run_grok_subcommand(["agent"])).text
 
     if cmd == "/models":
-        return await _run_grok_subcommand(["models"])
+        return (await _run_grok_subcommand(["models"])).text
 
     if cmd == "/persona":
         return handle_grok_persona(args)

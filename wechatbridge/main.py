@@ -24,13 +24,11 @@ from .ilink import SendResult, ILinkClient, send_succeeded
 from .runner_common import (
     KNOWN_BACKENDS,
     MAX_ADD_DIRS,
-    QUOTA_TITLES,
     _live_key_in_path_names,
     _redact_live_key,
     _sanitize_prompt_at_paths,
     clean_session_media,
     clear_initialized,
-    classify_upstream_failure,
     format_artifact_send_failure_notice,
     format_error,
     format_info,
@@ -43,7 +41,6 @@ from .runner_common import (
     get_session_dir,
     is_dangerous,
     is_sensitive_artifact_path,
-    is_upstream_throttle_reply,
     load_prefs,
     path_is_under,
     save_prefs,
@@ -52,6 +49,7 @@ from .runner_common import (
     validate_add_dir,
 )
 from .update_check import update_check_loop, maybe_notify_admin, format_update_hint
+from .result import ErrorCategory, RunResult, RunStatus, coerce_run_result
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -192,7 +190,7 @@ def _get_backend() -> str:
     return prefs.get("backend", config.backend)
 
 
-async def _run_llm(prompt: str) -> tuple[str, list]:
+async def _run_llm(prompt: str) -> RunResult:
     """Dispatch prompt to the active backend's run function."""
     backend = _get_backend()
     try:
@@ -212,7 +210,11 @@ async def _run_llm(prompt: str) -> tuple[str, list]:
             from .agy import run_agy
             return await run_agy(prompt)
     except (ImportError, ModuleNotFoundError) as e:
-        return format_error("缺少依赖", str(e)), []
+        return RunResult(
+            text=format_error("缺少依赖", str(e)),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend=backend,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -612,7 +614,7 @@ async def _run_llm_with_guard(
     from_user: str,
     context_token: str,
     prompt: str,
-) -> tuple[str, list]:
+) -> RunResult:
     """Run the LLM with upstream throttle retry (strategy A).
 
     ``classify_upstream_failure`` recognises the bridge-formatted 🔔 限流 /
@@ -631,27 +633,20 @@ async def _run_llm_with_guard(
         backoff = [2, 5, 12]
     # Loop bound uses the larger budget; per-kind check decides early exit.
     total_attempts = max(retry_max, quota_retry_max) + 1
-    reply: str = ""
-    artifacts: list = []
     retry_notice_sent = False
 
     for attempt in range(total_attempts):
-        reply, artifacts = await _run_llm(prompt)
-        kind = classify_upstream_failure(reply)
+        res = coerce_run_result(await _run_llm(prompt))
+        kind = res.upstream_failure_kind
         if kind is None:
-            return reply, artifacts
+            return res
 
         backend = _get_backend()
         kind_retry_max = quota_retry_max if kind == "quota" else retry_max
-        # Long-term third-party / account quota is never retryable: a 30s
-        # "正在重试" loop on an exhausted quota is pure waste. Force zero
-        # retries regardless of a (mis)configured quota_retry_max.
-        # Any bridge-formatted quota title (see QUOTA_TITLES) is never
-        # retryable — cover all of them, not just a hardcoded subset, so a new
-        # title cannot silently re-enable the wasteful retry loop.
-        if kind == "quota" and any(
-            f"**{title}**" in reply for title in QUOTA_TITLES
-        ):
+        # Long-term quota is never retryable regardless of a (mis)configured
+        # quota_retry_max. The status already encodes QUOTA (covers every
+        # quota title), so no card-text inspection is needed here.
+        if kind == "quota":
             kind_retry_max = 0
         logger.warning(
             "upstream_throttle user=%s attempt=%d/%d backend=%s kind=%s",
@@ -659,8 +654,7 @@ async def _run_llm_with_guard(
         )
 
         if attempt >= kind_retry_max:
-            # No more retries for this kind — surface the formatted reply
-            return reply, artifacts
+            return res
 
         wait = float(backoff[min(attempt, len(backoff) - 1)])
         if not retry_notice_sent and context_token and from_user:
@@ -681,7 +675,7 @@ async def _run_llm_with_guard(
         if wait > 0:
             await asyncio.sleep(wait)
 
-    return reply, artifacts
+    return res
 
 
 async def _handle_slash(
@@ -1018,7 +1012,7 @@ async def gate_and_run(
     prompt,
     *,
     display_prompt: str | None = None,
-) -> tuple[str, list] | None:
+) -> RunResult | None:
     """Check prompt with is_dangerous; if dangerous, ask for confirmation.
 
     Returns (reply, artifacts) on safe prompt, None if confirmation asked.
@@ -1975,7 +1969,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                 if result is None:
                     return
                 reply, artifacts = result
-            elif isinstance(handled, tuple):
+            elif isinstance(handled, (tuple, RunResult)):
                 # /agent 等元指令经确认门后的执行结果
                 reply, artifacts = handled
             else:

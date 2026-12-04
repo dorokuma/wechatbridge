@@ -1741,10 +1741,15 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
 
         self.client.send_message = AsyncMock(side_effect=_capture_send)
 
-    def _throttle(self, title: str = "助手通道繁忙") -> tuple[str, list]:
-        from wechatbridge.runner_common import format_notice
+    def _throttle(self, title: str = "助手通道繁忙"):
+        from wechatbridge.runner_common import format_notice, QUOTA_TITLES
+        from wechatbridge.result import RunResult, RunStatus
 
-        return format_notice(title, "上游助手通道暂时限流或繁忙，请稍等片刻再试。"), []
+        status = RunStatus.QUOTA if title in QUOTA_TITLES else RunStatus.THROTTLE
+        return RunResult(
+            text=format_notice(title, "上游助手通道暂时限流或繁忙，请稍等片刻再试。"),
+            status=status,
+        )
 
     def _ok(self, text: str = "hello") -> tuple[str, list]:
         return text, []
@@ -1850,8 +1855,9 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
             'Resets in 142h4m22s. AGY_ERROR: {"short_error":'
             '"RESOURCE_EXHAUSTED (code 429): quota"}'
         )
+        from wechatbridge.runner_common import build_cli_error_result
         quota_card = format_cli_error(raw)
-        run = AsyncMock(return_value=(quota_card, []))
+        run = AsyncMock(return_value=build_cli_error_result(raw))
         with mock.patch.object(self.main, "_run_llm", new=run), mock.patch.object(
             self.main.asyncio, "sleep", new=AsyncMock()
         ) as sleep, mock.patch.object(
@@ -1872,8 +1878,12 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_throttle_error_no_retry(self):
         from wechatbridge.runner_common import format_error
+        from wechatbridge.result import ErrorCategory, RunResult, RunStatus
 
-        err = format_error("未登录", "请联系管理员"), []
+        err = RunResult(
+            text=format_error("未登录", "请联系管理员"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.AUTH,
+        )
         with mock.patch.object(
             self.main, "_run_llm", new=AsyncMock(return_value=err)
         ) as run, mock.patch.object(
@@ -2062,7 +2072,10 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
             return True
 
         client.send_message = AsyncMock(side_effect=_cap)
-        throttle = format_notice("请求较多", "rate limit exceeded, please slow down"), []
+        from wechatbridge.runner_common import build_cli_error_result
+        throttle = build_cli_error_result(
+            "rate limit exceeded, please slow down", backend="grok"
+        )
         ok = ("recovered", [])
         run = AsyncMock(side_effect=[throttle, ok])
 
@@ -2092,7 +2105,11 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.runner_common import format_notice
         from wechatbridge import agy as agy_mod
 
-        thr = format_notice("助手通道繁忙", "上游限流")
+        from wechatbridge.result import ErrorCategory, RunResult, RunStatus
+        thr = RunResult(
+            text=format_notice("助手通道繁忙", "上游限流"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.RATE_LIMIT,
+        )
         with mock.patch.object(
             agy_mod, "_run_agy_subcommand", new=AsyncMock(return_value=thr)
         ):
@@ -2104,7 +2121,11 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.runner_common import format_notice
         from wechatbridge import grok as grok_mod
 
-        thr = format_notice("请求较多", "稍后再试")
+        from wechatbridge.result import ErrorCategory, RunResult, RunStatus
+        thr = RunResult(
+            text=format_notice("请求较多", "稍后再试"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.RATE_LIMIT,
+        )
         with mock.patch.object(
             grok_mod, "_run_grok_subcommand", new=AsyncMock(return_value=thr)
         ):
@@ -2116,7 +2137,11 @@ class TestModelCmdRejectsBellThrottle(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.runner_common import format_notice
         from wechatbridge import codex as codex_mod
 
-        thr = format_notice("助手通道繁忙", "上游限流")
+        from wechatbridge.result import ErrorCategory, RunResult, RunStatus
+        thr = RunResult(
+            text=format_notice("助手通道繁忙", "上游限流"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.RATE_LIMIT,
+        )
         with mock.patch.object(
             codex_mod, "_run_codex_subcommand", new=AsyncMock(return_value=thr)
         ):
@@ -3806,7 +3831,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(config, "agy_binary_path", "/nonexistent/agy"), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
             out = await agy_mod._run_agy_subcommand(["models"])
-        self.assertIn("助手不可用", out)
+        self.assertIn("助手不可用", out.text)
 
     # ---- FileNotFoundError 指向 session_dir/其它路径 → 不得报「未安装」 -------
 
@@ -5475,10 +5500,12 @@ class TestAccountVerifyClassification(unittest.IsolatedAsyncioTestCase):
             reply_text = format_cli_error(raw, backend="agy")
             calls = 0
 
+            from wechatbridge.runner_common import build_cli_error_result
+
             async def _fake_run(_prompt):
                 nonlocal calls
                 calls += 1
-                return reply_text, []
+                return build_cli_error_result(raw, backend="agy")
 
             client = MagicMock()
             with mock.patch.object(main_mod, "_run_llm", side_effect=_fake_run), \

@@ -48,6 +48,7 @@ from .runner_common import (
     format_error, format_ok, format_warn, format_info, format_switch_ok,
     format_cli_error,
     format_timeout_error,
+    build_cli_error_result, build_timeout_result,
     EMPTY_REPLY,
     validate_add_dir,
     _snapshot_regular_files,
@@ -56,6 +57,7 @@ from .runner_common import (
     ARTIFACT_FALLBACK_EXTENSIONS,
 )
 from .agy import extract_artifacts
+from .result import ErrorCategory, RunResult, RunStatus, status_for_category
 
 logger = logging.getLogger("pig_runner")
 
@@ -883,7 +885,8 @@ def _parse_pig_output(
         )
 
     if failed:
-        return format_cli_error(err_src, backend="pig", model=PIG_MODEL_ID), [], True, err_src
+        err_display = format_cli_error(err_src, backend="pig", model=PIG_MODEL_ID)
+        return err_display, [], True, err_src
 
     # Artifacts: text links + tool-written paths + session-dir delta scan.
     # Markdown links are pre-filtered through the exact same sensitive /
@@ -996,7 +999,7 @@ async def _spawn_pig(cmd: list, env: dict, session_dir: str):
     )
 
 
-async def run_pig(prompt: str, timeout: int = None) -> tuple:
+async def run_pig(prompt: str, timeout: int = None) -> RunResult:
     """Execute pig CLI for a given user message.
 
     Returns (cleaned_display_text, list_of_(name, abs_path)_artifacts).
@@ -1006,17 +1009,23 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
 
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
         logger.warning("Prompt too large for argv")
-        return format_error(
-            "消息过长",
-            f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "消息过长",
+                f"这条消息太长了（超过 {_MAX_ARG_BYTES // 1024}KB），请精简或分段发送。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.INPUT_INVALID,
+            backend="pig",
+        )
 
     t0 = time.time()
     session_dir = ensure_session_dir()
 
     if not _pig_has_credentials():
         logger.warning("pig credentials missing: no MAGPIE_API_KEY")
-        return format_cli_error("No API key found for magpie", backend="pig"), []
+        return build_cli_error_result(
+            "No API key found for magpie", backend="pig"
+        )
 
     logger.info("[AUDIT] prompt=%.200s", prompt)
     if is_dangerous(prompt):
@@ -1028,10 +1037,14 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
         # write must never reach the spawn path (key injection, runtime
         # prompt write, subprocess) — return the fixed error bubble.
         logger.error("pig agent dir failed verification; refusing to run")
-        return format_error(
-            "执行出错",
-            "助手环境初始化失败，请到服务器检查 `.pig` 环境后重试。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "助手环境初始化失败，请到服务器检查 `.pig` 环境后重试。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="pig",
+        )
     prefs = load_prefs()
     extra_roots = []
     for d in (prefs.get("add_dirs") or [])[:MAX_ADD_DIRS]:
@@ -1138,7 +1151,7 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
         except asyncio.TimeoutError:
             logger.warning("pig execution timed out after %ss", timeout)
             await terminate_process(process, graceful=True, pgid=_pgid_of(process))
-            return format_timeout_error(timeout, backend="pig"), []
+            return build_timeout_result(timeout, backend="pig")
 
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
@@ -1147,10 +1160,24 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
             _parse_pig_output, stdout_text, stderr_text, process.returncode,
             session_dir, snapshot_before, t0, extra_roots,
         )
+        # S6: run_pig classifies err_src (public _parse_pig_output signature
+        # stays a 4-tuple). Single classification feeds both card + category.
+        if failed:
+            cat = _classify_cli_error(err_src, backend="pig")
+            status = status_for_category(cat)
+        elif not display or display == EMPTY_REPLY:
+            cat = ErrorCategory.NONE
+            status = RunStatus.EMPTY
+        else:
+            cat = ErrorCategory.NONE
+            status = RunStatus.OK
         if process.returncode != 0 and not failed and not display:
             failed = True
             err_src = stderr_text or "process exited abnormally"
-            display = format_cli_error(err_src, backend="pig", model=PIG_MODEL_ID)
+            cat = _classify_cli_error(err_src, backend="pig")
+            status = status_for_category(cat)
+            built = build_cli_error_result(err_src, backend="pig", model=PIG_MODEL_ID)
+            display = built.text
             artifacts = []
 
         # Single self-heal retry: --continue failed because the recorded
@@ -1200,30 +1227,41 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
                         await terminate_process(
                             retry_process, graceful=True, pgid=_pgid_of(retry_process)
                         )
-                        return format_timeout_error(timeout, backend="pig"), []
+                        return build_timeout_result(timeout, backend="pig")
                     r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                     r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
-                    r_display, r_artifacts, r_failed, _ = await asyncio.to_thread(
+                    r_display, r_artifacts, r_failed, r_err_src = await asyncio.to_thread(
                         _parse_pig_output, r_stdout_text, r_stderr_text,
                         retry_process.returncode, session_dir, snapshot_before, t0, extra_roots,
                     )
                     if retry_process.returncode != 0 and not r_failed and not r_display:
                         r_failed = True
-                        r_display = format_cli_error(
-                            r_stderr_text or "process exited abnormally",
-                            backend="pig", model=PIG_MODEL_ID,
-                        )
+                        r_err_src = r_stderr_text or "process exited abnormally"
+                        r_display = build_cli_error_result(
+                            r_err_src, backend="pig", model=PIG_MODEL_ID
+                        ).text
                         r_artifacts = []
+                    if r_failed:
+                        r_cat = _classify_cli_error(r_err_src, backend="pig")
+                        r_status = status_for_category(r_cat)
+                    elif not r_display or r_display == EMPTY_REPLY:
+                        r_cat, r_status = ErrorCategory.NONE, RunStatus.EMPTY
+                    else:
+                        r_cat, r_status = ErrorCategory.NONE, RunStatus.OK
                     # Same non-empty success criterion as the normal
                     # path — an EMPTY_REPLY retry must NOT stamp the flag.
-                    if not r_failed and r_display != EMPTY_REPLY:
+                    if r_status is RunStatus.OK:
                         mark_initialized(session_dir, backend="pig")
                     elapsed = time.time() - t0
                     logger.info(
                         "pig retry done: elapsed=%.1fs artifacts=%d failed=%s",
                         elapsed, len(r_artifacts), r_failed,
                     )
-                    return r_display, r_artifacts
+                    return RunResult(
+                        text=r_display, artifacts=r_artifacts, status=r_status,
+                        error_category=r_cat, backend="pig", model=PIG_MODEL_ID,
+                        elapsed_s=elapsed, continued=True,
+                    )
                 finally:
                     # The group must be reaped even if the root already
                     # exited — a stray background child that survived its
@@ -1239,14 +1277,18 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
 
         # EMPTY_REPLY is not a successful turn — do not stamp the
         # .initialized.pig flag on an empty first response.
-        if not failed and display != EMPTY_REPLY:
+        if status is RunStatus.OK:
             mark_initialized(session_dir, backend="pig")
         elapsed = time.time() - t0
         logger.info(
             "pig done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
             elapsed, len(artifacts), len(display), failed,
         )
-        return display, artifacts
+        return RunResult(
+            text=display, artifacts=artifacts, status=status,
+            error_category=cat, backend="pig", model=PIG_MODEL_ID,
+            elapsed_s=elapsed, continued=not first,
+        )
 
     except asyncio.CancelledError:
         await terminate_process(process, graceful=False, pgid=_pgid_of(process))
@@ -1255,19 +1297,31 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
         await terminate_process(process, graceful=False, pgid=_pgid_of(process))
         if _is_cli_binary_missing(e, config.pig_binary_path):
             logger.error("CLI binary not found for pig: %s", e)
-            return format_cli_error("command not found", backend="pig"), []
+            return RunResult(
+                text=format_cli_error("command not found", backend="pig"),
+                status=RunStatus.ERROR, error_category=ErrorCategory.COMMAND_NOT_FOUND,
+                backend="pig",
+            )
         logger.exception("Unexpected error running pig: %s", e)
-        return format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="pig",
+        )
     except Exception as e:
         logger.exception("Unexpected error running pig: %s", e)
         await terminate_process(process, graceful=False, pgid=_pgid_of(process))
-        return format_error(
-            "执行出错",
-            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
-        ), []
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="pig",
+        )
     finally:
         # Group-level cleanup runs unconditionally: even when the root
         # process already exited (normal return, timeout handled above, or
