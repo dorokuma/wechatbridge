@@ -7685,27 +7685,66 @@ class TestV117RunResultDecoupling(unittest.IsolatedAsyncioTestCase):
         sleep.assert_not_awaited()
 
     async def test_run_agy_fallback_card_text_is_ok_preference_committed(self):
-        """A throttle-titled card with status=OK must NOT trigger guard retry."""
-        from wechatbridge.result import RunResult, RunStatus
+        """Real run_agy Claude-quota fallback commits OK; guard must not retry."""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.result import RunStatus
         from wechatbridge.formatting import format_error
+        from wechatbridge.runner_common import save_prefs, load_prefs
 
-        # A fallback card may still carry a limit-ish title in its body. When
-        # the backend already committed status=OK, the guard must trust the
-        # structured status and not re-run just because the text looks throttled.
-        ok = RunResult(
-            text=format_error("上游限流", "已自动切换至默认模型\n正文"),
-            status=RunStatus.OK, backend="agy",
+        # Isolate both the session workspace (prefs.json) and HOME so the real
+        # agy entry never reads/writes the host user's state.
+        env_patch = mock.patch.dict(
+            os.environ,
+            {"HOME": self.td.name, "WECHATBRIDGE_HOST_HOME": self.td.name},
+            clear=False,
         )
-        calls = {"n": 0}
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        save_prefs({"backend": "agy", "model": "claude-opus-5-5-medium",
+                    "effort": "medium"})
+
+        class _Proc:
+            def __init__(self, out, err, rc):
+                self._o, self._e = out.encode(), err.encode()
+                self.returncode, self.pid = rc, 1
+
+            async def communicate(self):
+                return self._o, self._e
+
+        quota = ("Third-party quota reached. Please switch to Gemini models. "
+                 "Resets in 142h4m22s. AGY_ERROR: RESOURCE_EXHAUSTED quota")
+        card = format_error("上游限流", "正文")
+        calls = []
+
+        async def spawn(*args, **kw):
+            calls.append(list(args))
+            return _Proc("", quota, 1) if len(calls) == 1 else _Proc(card, "", 0)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            res = await agy_mod.run_agy("hi")
+
+        # The real backend committed status=OK even though the body carries a
+        # limit-ish card title; the guard must trust the structured status.
+        self.assertIs(res.status, RunStatus.OK)
+        self.assertIsNone(res.upstream_failure_kind)
+        self.assertEqual(len(calls), 2, "exactly one default-model fallback rerun")
+        self.assertNotIn("--model", calls[1])
+        self.assertNotIn("--effort", calls[1])
+        self.assertEqual(load_prefs().get("model"), "")
+        self.assertEqual(load_prefs().get("effort"), "")
+        self.assertIn("已自动切换", res.text)
+        self.assertIn("正文", res.text)
+
+        guard_calls = {"n": 0}
 
         async def _run_llm(prompt):
-            calls["n"] += 1
-            return ok
+            guard_calls["n"] += 1
+            return res
 
         with mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_run_llm)), \
              mock.patch.object(self.mm.asyncio, "sleep", new=AsyncMock()) as sleep:
             reply, _ = await self.mm._run_llm_with_guard(self._client(), "u", "ctx", "hi")
-        self.assertEqual(calls["n"], 1)
+        self.assertEqual(guard_calls["n"], 1)
         sleep.assert_not_awaited()
         self.assertIn("正文", reply)
         self.assertIn("已自动切换", reply)
@@ -7976,40 +8015,68 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen, ["rm -rf /tmp/A"])
 
     async def test_dangerous_command_sets_pending_and_confirm_executes(self):
-        """Real gate_and_run sets pending_confirm -> reply 'y' executes target."""
+        """Real process_message: danger sets pending; 'y' runs the ORIGINAL prompt."""
+        import wechatbridge.postrun as postrun
+        import wechatbridge.prompting as prompting
+        from wechatbridge.postrun import current_turn, TurnRecord
+
         msg_danger = {"from_user_id": "u", "context_token": "c",
                       "item_list": [{"type": 1, "text_item": {"text": "rm -rf /tmp/x"}}]}
         msg_yes = {"from_user_id": "u", "context_token": "c",
                    "item_list": [{"type": 1, "text_item": {"text": "y"}}]}
 
-        executed = []
+        postrun.clear_post_run_hooks()
+        self.addCleanup(postrun.clear_post_run_hooks)
+        records = []
+        postrun.register_post_run_hook(lambda rec: records.append(rec))
 
-        async def _guard(client, u, ctx, prompt):
-            executed.append(prompt)
+        prompting.clear_context_providers()
+        self.addCleanup(prompting.clear_context_providers)
+
+        def _provider(ctx):
+            seen_contexts.append(ctx)
+            return None
+
+        seen_contexts = []
+        prompting.register_context_provider(_provider)
+
+        # Only the backend is stubbed; gate_and_run and _run_llm_with_guard are
+        # the real production paths (including seam-3 user_text / seam-1 ctx).
+        async def _llm(prompt):
             return "done", []
 
         with mock.patch.object(self.mm.config, "confirm_keywords", ["rm -rf /tmp/x"]), \
              mock.patch.object(self.mm.config, "confirm_token", "y"), \
-             mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_guard)), \
+             mock.patch.object(self.mm, "_run_llm", new=AsyncMock(side_effect=_llm)), \
              mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
              mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
+             mock.patch.object(self.mm, "send_artifacts_back", new=AsyncMock()), \
              mock.patch.object(self.mm, "load_prefs", return_value={}):
-            # First turn: real gate_and_run must set pending_confirm via is_dangerous.
-            await self.mm._process_message_body(self._client(), msg_danger)
+            # Seed a record so turn_prompt_ctx has a user_text even when the
+            # body is driven directly; real process_message replaces it.
+            tok = current_turn.set(TurnRecord())
+            self.addCleanup(current_turn.reset, tok)
+            # First turn: real gate_and_run sets pending_confirm via is_dangerous.
+            await self.mm.process_message(self._client(), msg_danger)
             self.assertIsNotNone(self.mm.pending_confirm)
             self.assertEqual(self.mm.pending_confirm.prompt, "rm -rf /tmp/x")
-            self.assertEqual(executed, [])  # not executed until confirmed
+            rec1 = records[-1]
+            self.assertIs(rec1.send_ok, True)  # confirm bubble actually sent
+            self.assertEqual(rec1.user_text, "rm -rf /tmp/x")
+            seen_contexts.clear()
             # Second turn: reply 'y' consumes pending and runs the target prompt.
-            await self.mm._process_message_body(self._client(), msg_yes)
-            self.assertEqual(executed, ["rm -rf /tmp/x"])
+            await self.mm.process_message(self._client(), msg_yes)
             self.assertIsNone(self.mm.pending_confirm)
 
+        # seam-1 PromptContext must carry the original danger prompt, not 'y'.
+        self.assertGreaterEqual(len(seen_contexts), 1)
+        self.assertEqual(seen_contexts[0].user_text, "rm -rf /tmp/x")
+
     async def test_single_image_uses_inbound_media_and_fills_turnrecord(self):
-        """Single image -> real download_and_save_media + TurnRecord fields."""
+        """Single image -> real download + real gate_and_run fills full prompt."""
         import wechatbridge.inbound_media as im
         import wechatbridge.postrun as postrun
-        from wechatbridge.result import RunResult, RunStatus
 
         data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
         msg = {"from_user_id": "u", "context_token": "c", "client_id": 42,
@@ -8020,17 +8087,17 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
                        "encrypt_query_param": "q", "aes_key": "AAAA"}}},
                ]}
         seen = []
-        rec_holder = []
-        from wechatbridge.postrun import current_turn
         postrun.clear_post_run_hooks()
         self.addCleanup(postrun.clear_post_run_hooks)
         postrun.register_post_run_hook(lambda rec: seen.append(rec))
 
-        async def _gate(client, u, ctx, prompt):
-            rec_holder.append((prompt, current_turn.get()))
+        # Real gate_and_run is allowed to run: only the backend is stubbed.
+        # The gate is what overwrites rec.user_text with the FULL composed prompt.
+        async def _guard(client, u, ctx, prompt):
             return "ok", []
 
-        with mock.patch.object(self.mm, "gate_and_run", new=AsyncMock(side_effect=_gate)), \
+        with mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock(side_effect=_guard)), \
+             mock.patch.object(self.mm.config, "confirm_keywords", []), \
              mock.patch.object(self.mm, "flush_pending_replies", new=AsyncMock()), \
              mock.patch.object(self.mm, "maybe_notify_admin", new=AsyncMock()), \
              mock.patch.object(self.mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)), \
@@ -8045,11 +8112,11 @@ class TestV117GateFixRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rec.media_items), 1)
         self.assertEqual(rec.media_items[0].sha256, hashlib.sha256(data).hexdigest())
         self.assertEqual(rec.media_items[0].source_msg_id, "client_id:42")
-        self.assertIn("引用A", rec_holder[0][0])
-        self.assertIn("@", rec_holder[0][0])
         self.assertIs(rec.send_ok, True)
-        # user_text must be fully populated on the record before gate executes.
-        self.assertIn("看图", rec.user_text)
+        # rec.user_text must be the FULL composed prompt written by the real
+        # gate_and_run, not message_flow.py's initial raw text ("看图").
+        for token in ("引用A", "看图", "@"):
+            self.assertIn(token, rec.user_text)
 
     async def test_batch_media_fills_turnrecord_fields(self):
         """Batch path -> download_media_batch used + TurnRecord fields filled."""
