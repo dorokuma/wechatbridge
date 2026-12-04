@@ -7019,6 +7019,25 @@ class TestGateFixDeterministicBugs(unittest.IsolatedAsyncioTestCase):
     notice dedup, and flush header valid count.
     """
 
+    def setUp(self):
+        from wechatbridge import main as main_mod
+        self.main = main_mod
+        # 与 TestBatchCoalesceAndInterrupt 一致：本类用例会调用 _enqueue_inbox，
+        # 若不清空并恢复，会污染 TestStatusAndFlushAndInterrupt 等后续用例。
+        self._orig_inbox = list(main_mod._inbox)
+        self._orig_arrived = main_mod._inbox_arrived
+        self._orig_pending = main_mod.pending_confirm
+        main_mod._inbox.clear()
+        main_mod._inbox_arrived = None
+        main_mod.pending_confirm = None
+        self.addCleanup(self._restore_global_state)
+
+    def _restore_global_state(self):
+        self.main._inbox.clear()
+        self.main._inbox.extend(self._orig_inbox)
+        self.main._inbox_arrived = self._orig_arrived
+        self.main.pending_confirm = self._orig_pending
+
     # ---- Must-fix 1: gate_and_run dangerous confirm must not NameError --------
 
     async def test_gate_and_run_dangerous_uses_format_warn_no_nameerror(self):
@@ -7065,16 +7084,24 @@ class TestGateFixDeterministicBugs(unittest.IsolatedAsyncioTestCase):
         from wechatbridge import grok as grok_mod
         from tests.test_hardening import _FakeGrokProc
 
-        err_text = "backend exploded with fatal error"
+        td = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        # "permission denied" maps to the "权限不足" card, which is distinct
+        # from both EMPTY_REPLY and the "未登录" early-return card — proving
+        # the real stderr reached format_cli_error.
+        err_text = "permission denied"
         async def spawn(*_a, **_k):
             return _FakeGrokProc("", err_text, rc=2)
 
-        with mock.patch.object(grok_mod.config, "session_base_dir", tempfile.mkdtemp()), \
+        with mock.patch.object(grok_mod.config, "session_base_dir", td), \
+             mock.patch.object(grok_mod, "_grok_has_credentials", return_value=True), \
+             mock.patch.object(grok_mod, "_sync_grok_auth", return_value=True), \
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
             display, arts = await grok_mod.run_grok("hi")
         # stderr must be surfaced through format_cli_error, not swallowed as EMPTY_REPLY
         self.assertTrue(display.startswith("🔴 **"), display[:120])
-        self.assertIn("执行失败", display)
+        self.assertNotEqual(display, grok_mod.EMPTY_REPLY)
+        self.assertIn("权限不足", display)
 
     # ---- Must-fix 4: structured JSON errors carry model ----------------------
 
