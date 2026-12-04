@@ -22,6 +22,7 @@ from .runner_common import (
     clean_output, load_prefs, save_prefs, is_dangerous, is_sensitive_artifact_path, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs, canonical_agy_model,
     format_error, format_cli_error, format_timeout_error, format_model_label, _classify_cli_error, is_bridge_formatted_reply, EMPTY_REPLY,
+    format_ok, format_warn, format_info, format_switch_ok,
     ANSI_RE, HTML_TAG_RE, validate_add_dir, path_is_under,
     _snapshot_regular_files, collect_session_fallback_artifacts, merge_artifact_groups,
     _is_cli_binary_missing, _parse_bare_file_uri, _strip_file_links,
@@ -398,7 +399,7 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                                 "模型响应超时",
                                 "模型响应超时，自动重试仍超时。请稍后重试或简化指令。",
                             ), []
-                        return format_cli_error(stderr_text, backend="agy"), []
+                        return format_cli_error(stderr_text, backend="agy", model=model), []
                     except (asyncio.CancelledError, Exception):
                         await terminate_process(retry_process, graceful=False)
                         raise
@@ -430,12 +431,12 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
                             "模型响应超时",
                             "模型响应超时，自动重试仍失败。请稍后重试或简化指令。",
                         ), []
-                    return format_cli_error(r_stderr_text or stderr_text, backend="agy"), []
-                return format_cli_error(stderr_text, backend="agy"), []
+                    return format_cli_error(r_stderr_text or stderr_text, backend="agy", model=model), []
+                return format_cli_error(stderr_text, backend="agy", model=model), []
             # Non-zero exit: never treat raw stdout as a normal success reply,
             # but preserve any valid non-sensitive artifacts already emitted.
             raw = stderr_text or stdout_text or display or "process exited abnormally"
-            return format_cli_error(raw, backend="agy"), artifacts
+            return format_cli_error(raw, backend="agy", model=model), artifacts
 
         # Success path only — never mark on ❌/🔔 error/throttle bubbles
         if first and display != EMPTY_REPLY and not is_bridge_formatted_reply(display):
@@ -476,11 +477,11 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
         await terminate_process(process, graceful=False)
         if _is_cli_binary_missing(e, config.agy_binary_path):
             logger.error("CLI binary not found for %s: %s", "agy", e)
-            return format_cli_error("command not found", backend="agy"), []
+            return format_cli_error("command not found", backend="agy", model=model), []
         logger.exception("Unexpected error running agy: %s", e)
         return format_error(
             "执行出错",
-            "这次没处理好，请稍后再试。若一直失败，请联系管理员。",
+            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
         ), []
 
     except Exception as e:
@@ -488,7 +489,7 @@ async def run_agy(prompt: str, timeout: int = None) -> tuple[str, list]:
         await terminate_process(process, graceful=False)
         return format_error(
             "执行出错",
-            "这次没处理好，请稍后再试。若一直失败，请联系管理员。",
+            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
         ), []
 
 
@@ -565,7 +566,7 @@ async def _run_agy_subcommand(subcmd_args: list) -> str:
 def _cmd_help() -> str:
     """Build /help response listing all supported slash commands."""
     lines = [
-        "📋 **wechatbridge 支持指令 (agy)** 📋",
+        format_info('wechatbridge 支持指令 (agy)'),
         "",
         "**模型控制**",
         "- `/model <名称>` — 切换模型（用 `/models` 查看可用列表）",
@@ -591,6 +592,7 @@ def _cmd_help() -> str:
         "**其他**",
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
+        "- `/status` — 查看当前引擎/模型/模式/队列状态",
     ]
     lines += [
         "",
@@ -623,20 +625,20 @@ def handle_persona(args: str) -> str:
         try:
             with open(gemini_path, "w", encoding="utf-8") as f:
                 f.write(rest)
-            return "✅ **人格文档已更新** ✅"
+            return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
-            return "❌ **写入人格文档失败** ❌"
+            return format_error('写入人格文档失败')
     elif subcmd and subcmd not in ("show", "clear", "reset", "set"):
         # No subcommand → treat whole args as content
         os.makedirs(gemini_dir, exist_ok=True)
         try:
             with open(gemini_path, "w", encoding="utf-8") as f:
                 f.write(args.strip())
-            return "✅ **人格文档已更新** ✅"
+            return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
-            return "❌ **写入人格文档失败** ❌"
+            return format_error('写入人格文档失败')
 
     # show
     if subcmd == "show":
@@ -650,35 +652,35 @@ def handle_persona(args: str) -> str:
             return val or "（空文档）"
         except OSError as e:
             logger.error("Failed to read persona: %s", e)
-            return "❌ **读取人格文档失败** ❌"
+            return format_error('读取人格文档失败')
 
     # clear
     if subcmd == "clear":
         if os.path.exists(gemini_path):
             try:
                 os.remove(gemini_path)
-                return "✅ **人格文档已清除** ✅"
+                return format_ok('人格文档已清除')
             except OSError as e:
                 logger.error("Failed to clear persona: %s", e)
-                return "❌ **清除人格文档失败** ❌"
-        return "ℹ️ **本就无人格文档** ℹ️"
+                return format_error('清除人格文档失败')
+        return format_info('本就无人格文档')
 
     # reset
     if subcmd == "reset":
         # agy standard persona file path, managed by agy CLI
         agents_src = os.path.expanduser("~/.gemini/GEMINI.md")
         if not os.path.exists(agents_src):
-            return "❌ **全局默认人格文档不存在** ❌"
+            return format_error('全局默认人格文档不存在')
         os.makedirs(gemini_dir, exist_ok=True)
         try:
             shutil.copy(agents_src, gemini_path)
-            return "✅ **人格已重置为全局默认** ✅"
+            return format_ok('人格已重置为全局默认')
         except OSError as e:
             logger.error("Failed to reset persona: %s", e)
-            return "❌ **重置人格文档失败** ❌"
+            return format_error('重置人格文档失败')
 
     # empty args
-    return "📋 **/persona 用法** 📋\n\n- `/persona <内容>` 设置\n- `/persona show` 查看\n- `/persona clear` 清除\n- `/persona reset` 重置默认"
+    return format_info('/persona 用法', '- `/persona <内容>` 设置\n- `/persona show` 查看\n- `/persona clear` 清除\n- `/persona reset` 重置默认')
 
 
 def _cmd_clear() -> str:
@@ -690,7 +692,7 @@ def _cmd_clear() -> str:
         prefs = load_prefs()
         if prefs.get("mode"):
             update_active_prefs(mode="")
-    return "✅ **对话已重置** ✅"
+    return format_ok('对话已重置')
 
 
 _OFF_ARGS = frozenset({"off", "0", "false", "no", "normal", "default", "reset", "clear", "agent"})
@@ -702,9 +704,9 @@ def _cmd_fast(args: str = "") -> str:
     prefs = load_prefs()
     if sub in _OFF_ARGS or (not sub and prefs.get("effort") == "low"):
         update_active_prefs(effort="")
-        return "✅ **已关闭快速模式** ✅"
+        return format_switch_ok('已关闭快速模式', 'agy', format_model_label(prefs.get('model', '')))
     update_active_prefs(effort="low")
-    return "✅ **已开启快速模式** ✅"
+    return format_switch_ok('已开启快速模式', 'agy', format_model_label(prefs.get('model', '')))
 
 
 def _cmd_planning(args: str = "") -> str:
@@ -713,9 +715,9 @@ def _cmd_planning(args: str = "") -> str:
     prefs = load_prefs()
     if sub in _OFF_ARGS or (not sub and prefs.get("mode") == "plan"):
         update_active_prefs(mode="")
-        return "✅ **已关闭规划模式** ✅"
+        return format_switch_ok('已关闭规划模式', 'agy', format_model_label(prefs.get('model', '')))
     update_active_prefs(mode="plan")
-    return "✅ **已开启规划模式** ✅"
+    return format_switch_ok('已开启规划模式', 'agy', format_model_label(prefs.get('model', '')))
 
 
 def _cmd_add_dir(args: str) -> str:
@@ -731,27 +733,25 @@ def _cmd_add_dir(args: str) -> str:
         if dirs:
             listing = "\n".join(f"- `{d}`" for d in dirs)
             return (
-                "📋 **当前工作目录** 📋\n\n"
-                f"{listing}\n\n"
-                "`/add-dir <路径>` 添加，`/add-dir clear` 清空。"
+                format_info('当前工作目录', f'{listing}\n\n`/add-dir <路径>` 添加，`/add-dir clear` 清空。')
             )
-        return "ℹ️ **/add-dir 用法** ℹ️\n\n`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。"
+        return format_info('/add-dir 用法', '`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。')
     if path.lower() == "clear":
         prefs["add_dirs"] = []
         save_prefs(prefs)
-        return "✅ **已清空工作目录** ✅"
+        return format_ok('已清空工作目录')
     ok, result = validate_add_dir(path)
     if not ok:
-        return f"❌ **目录不允许** ❌\n\n{result}"
+        return format_error('目录不允许', result)
     resolved = result
     dirs = prefs.get("add_dirs", [])
     if resolved not in dirs:
         if len(dirs) >= MAX_ADD_DIRS:
-            return f"❌ **工作目录数量已达上限 ({MAX_ADD_DIRS})** ❌"
+            return format_error(f"工作目录数量已达上限 ({MAX_ADD_DIRS})")
         dirs.append(resolved)
         prefs["add_dirs"] = dirs
         save_prefs(prefs)
-    return f"✅ **已添加工作目录** ✅\n\n```\n{resolved}\n```"
+    return format_ok('已添加工作目录', f'```\n{resolved}\n```')
 
 
 def _parse_agy_model_ids(output: str) -> list[str]:
@@ -784,16 +784,16 @@ async def _cmd_model(args: str) -> str:
     name = args.strip()
     if not name:
         prefs = load_prefs()
-        return (
-            "📋 **当前模型** 📋\n\n"
-            f"`{format_model_label(prefs.get('model', ''))}`\n\n"
-            "用 `/models` 查看可用模型，`/model <名称>` 切换。"
+        model_label = format_model_label(prefs.get("model", ""))
+        return format_info(
+            "当前模型",
+            f"`{model_label}`\n\n用 `/models` 查看可用模型，`/model <名称>` 切换。",
         )
 
     output = await _run_agy_subcommand(["models"])
     # 认 ❌/🔔 格式化错误气泡与限流通知，勿把中文错误当模型列表 parse
     if output.startswith("[error]") or is_bridge_formatted_reply(output):
-        return "❌ **无法获取模型列表** ❌"
+        return format_error('无法获取模型列表')
 
     models = _parse_agy_model_ids(output)
 
@@ -806,7 +806,7 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=name, effort="")
         else:
             update_active_prefs(model=name)
-        return f"✅ **模型已切换** ✅\n\n`{name}`"
+        return format_ok('模型已切换', f'agy / `{name}`', inline=True)
 
     # Prefix match
     prefix_matches = [m for m in models if m.startswith(name)]
@@ -817,9 +817,9 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=matched, effort="")
         else:
             update_active_prefs(model=matched)
-        return f"✅ **模型已切换** ✅\n\n`{matched}`"
+        return format_ok('模型已切换', f'agy / `{matched}`', inline=True)
 
-    return f"❌ **模型不存在** ❌\n\n`{name}`"
+    return format_error('模型不存在', f'`{name}`')
 
 
 async def handle_slash_command(text: str) -> str | None:
@@ -847,7 +847,7 @@ async def handle_slash_command(text: str) -> str | None:
     B_CMDS = frozenset({"/exit", "/quit", "/logout"})
     if cmd in B_CMDS:
         return (
-            "⛔ **该指令在微信端禁用** ⛔"
+            format_error('该指令在微信端禁用')
         )
 
     # --- C class: TUI panels (not supported on WeChat) ---
@@ -860,7 +860,7 @@ async def handle_slash_command(text: str) -> str | None:
     })
     if cmd in C_CMDS:
         return (
-            f"⚠️ **微信端不支持** ⚠️\n\n`{cmd}`"
+            format_warn('微信端不支持', f'`{cmd}`')
         )
 
     # --- A class: implemented commands ---
@@ -898,13 +898,9 @@ async def handle_slash_command(text: str) -> str | None:
     # --- MCP & Subagent ---
     if cmd == "/mcp":
         if not config.enable_mcp:
-            return "ℹ️ **该功能已禁用** ℹ️"
+            return format_info('该功能已禁用')
         return (
-            "ℹ️ **扩展工具说明** ℹ️\n\n"
-            "可以直接用自然语言让助手调用已配置的扩展工具（如代码检索等）。\n\n"
-            "示例：\n"
-            "> 用 codegraph 的 search 搜一下 ctxmode\n"
-            "> 帮我查一下这个项目里 xxx 怎么实现的"
+            format_info('扩展工具说明', '可以直接用自然语言让助手调用已配置的扩展工具（如代码检索等）。\n\n示例：\n> 用 codegraph 的 search 搜一下 ctxmode\n> 帮我查一下这个项目里 xxx 怎么实现的')
         )
 
     # /agent 已上移到 main.py 统一处理（必须经过危险确认门，不能再绕过）

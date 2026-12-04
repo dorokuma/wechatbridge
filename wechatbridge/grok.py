@@ -21,6 +21,7 @@ from .runner_common import (
     clean_output, load_prefs, save_prefs, is_dangerous, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs,
     format_error, format_cli_error, format_timeout_error, format_model_label, is_bridge_formatted_reply, EMPTY_REPLY, validate_add_dir,
+    format_ok, format_warn, format_info, format_switch_ok,
     path_is_under, MAX_ADD_DIRS, is_sensitive_artifact_path, _sanitize_prompt_at_paths,
     _is_cli_binary_missing,
 )
@@ -305,19 +306,19 @@ def handle_grok_persona(args: str) -> str:
         try:
             with open(persona_path, "w", encoding="utf-8") as f:
                 f.write(rest)
-            return "✅ **人格文档已更新** ✅"
+            return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
-            return "❌ **写入人格文档失败** ❌"
+            return format_error('写入人格文档失败')
     elif subcmd and subcmd not in ("show", "clear", "reset", "set"):
         # No subcommand → treat whole args as content
         try:
             with open(persona_path, "w", encoding="utf-8") as f:
                 f.write(args.strip())
-            return "✅ **人格文档已更新** ✅"
+            return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
-            return "❌ **写入人格文档失败** ❌"
+            return format_error('写入人格文档失败')
 
     # show
     if subcmd == "show":
@@ -331,32 +332,32 @@ def handle_grok_persona(args: str) -> str:
             return val or "（空文档）"
         except OSError as e:
             logger.error("Failed to read persona: %s", e)
-            return "❌ **读取人格文档失败** ❌"
+            return format_error('读取人格文档失败')
 
     # clear
     if subcmd == "clear":
         if os.path.exists(persona_path):
             try:
                 os.remove(persona_path)
-                return "✅ **人格文档已清除** ✅"
+                return format_ok('人格文档已清除')
             except OSError as e:
                 logger.error("Failed to clear persona: %s", e)
-                return "❌ **清除人格文档失败** ❌"
-        return "ℹ️ **本就无人格文档** ℹ️"
+                return format_error('清除人格文档失败')
+        return format_info('本就无人格文档')
 
     # reset (grok has no global default persona; same as clear)
     if subcmd == "reset":
         if os.path.exists(persona_path):
             try:
                 os.remove(persona_path)
-                return "✅ **人格已重置** ✅"
+                return format_ok('人格已重置')
             except OSError as e:
                 logger.error("Failed to reset persona: %s", e)
-                return "❌ **重置人格文档失败** ❌"
-        return "ℹ️ **本就无人格文档** ℹ️"
+                return format_error('重置人格文档失败')
+        return format_info('本就无人格文档')
 
     # empty args
-    return "📋 **/persona 用法** 📋\n\n- `/persona <内容>` 设置\n- `/persona show` 查看\n- `/persona clear` 清除\n- `/persona reset` 重置"
+    return format_info('/persona 用法', '- `/persona <内容>` 设置\n- `/persona show` 查看\n- `/persona clear` 清除\n- `/persona reset` 重置')
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +742,7 @@ def _snapshot_grok_history_sizes(session_dir: str) -> dict:
     return out
 
 
-def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, history_offsets: dict | None = None) -> tuple:
+def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, history_offsets: dict | None = None, model: str = "") -> tuple:
     """Parse grok JSON output into (display_text, artifacts).
 
     Handles both success JSON ({text, sessionId, ...}) and error JSON
@@ -759,7 +760,7 @@ def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, h
     if data.get("type") == "error":
         msg = data.get("message", "unknown grok error")
         logger.warning("grok error: %s", msg)
-        return format_cli_error(msg, backend="grok"), []
+        return format_cli_error(msg, backend="grok", model=model), []
 
     display = data.get("text", "")
     session_id = data.get("sessionId", "")
@@ -849,6 +850,8 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         )
         first = True
     prefs = load_prefs()
+    # Effective model name shown to the user if this turn hits a quota error.
+    model_name = prefs.get("model", "")
     persona_content = _read_persona(session_dir)
     safe_prompt = _sanitize_prompt_at_paths(prompt, session_dir)
     cmd = _build_grok_command(safe_prompt, prefs, first, persona_content)
@@ -884,7 +887,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         display, artifacts = await asyncio.to_thread(
-            _parse_grok_output, stdout_text, session_dir, t0, history_offsets
+            _parse_grok_output, stdout_text, session_dir, t0, history_offsets, model_name
         )
 
         # Failure detection: 非零退出一律视为失败（与 agy 行为对齐）；
@@ -901,9 +904,9 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
             artifacts = []
             # 已是 format_error|format_notice 气泡时禁止再 format_cli_error，
             # 否则 🔔 限流文案会被洗成 ❌ 执行失败，A 防护失效。
-            if not (isinstance(display, str) and is_bridge_formatted_reply(display)):
+            if display == EMPTY_REPLY or not (isinstance(display, str) and is_bridge_formatted_reply(display)):
                 raw_err = stderr_text or ("" if display == EMPTY_REPLY else display) or "process exited abnormally"
-                display = format_cli_error(raw_err, backend="grok")
+                display = format_cli_error(raw_err, backend="grok", model=model_name)
 
         # Fallback: if --continue failed because no session was found,
         # retry once without --continue (fresh session).
@@ -938,7 +941,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
                 r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                 r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
                 r_display, r_artifacts = await asyncio.to_thread(
-                    _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets
+                    _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets, model_name
                 )
                 r_failed = retry_process.returncode != 0 or (
                     isinstance(r_display, str) and is_bridge_formatted_reply(r_display)
@@ -949,9 +952,9 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
                         retry_process.returncode, r_stderr_text,
                     )
                     r_artifacts = []
-                    if not (isinstance(r_display, str) and is_bridge_formatted_reply(r_display)):
+                    if r_display == EMPTY_REPLY or not (isinstance(r_display, str) and is_bridge_formatted_reply(r_display)):
                         raw_err = r_stderr_text or ("" if r_display == EMPTY_REPLY else r_display) or "process exited abnormally"
-                        r_display = format_cli_error(raw_err, backend="grok")
+                        r_display = format_cli_error(raw_err, backend="grok", model=model_name)
                 if not r_failed:
                     mark_initialized(session_dir, backend="grok")
                 elapsed = time.time() - t0
@@ -991,7 +994,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         logger.exception("Unexpected error running grok: %s", e)
         return format_error(
             "执行出错",
-            "这次没处理好，请稍后再试。若一直失败，请联系管理员。",
+            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
         ), []
 
     except Exception as e:
@@ -999,7 +1002,7 @@ async def run_grok(prompt: str, timeout: int = None) -> tuple:
         await terminate_process(process, graceful=False)
         return format_error(
             "执行出错",
-            "这次没处理好，请稍后再试。若一直失败，请联系管理员。",
+            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
         ), []
 
     finally:
@@ -1104,16 +1107,16 @@ async def _cmd_model(args: str) -> str:
     name = args.strip()
     if not name:
         prefs = load_prefs()
-        return (
-            "📋 **当前模型** 📋\n\n"
-            f"`{format_model_label(prefs.get('model', ''))}`\n\n"
-            "用 `/models` 查看可用模型，`/model <名称>` 切换。"
+        model_label = format_model_label(prefs.get("model", ""))
+        return format_info(
+            "当前模型",
+            f"`{model_label}`\n\n用 `/models` 查看可用模型，`/model <名称>` 切换。",
         )
 
     output = await _run_grok_subcommand(["models"])
     # 认 ❌/🔔 格式化错误气泡与限流通知，勿把中文错误当模型列表 parse
     if is_bridge_formatted_reply(output):
-        return "❌ **无法获取模型列表** ❌"
+        return format_error('无法获取模型列表')
 
     models = _parse_grok_models(output)
     if not models:
@@ -1127,7 +1130,7 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=name, effort="")
         else:
             update_active_prefs(model=name)
-        return f"✅ **模型已切换** ✅\n\n`{name}`"
+        return format_ok('模型已切换', f'grok / `{name}`', inline=True)
 
     # Prefix match
     prefix_matches = [m for m in models if m.startswith(name)]
@@ -1138,15 +1141,15 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=matched, effort="")
         else:
             update_active_prefs(model=matched)
-        return f"✅ **模型已切换** ✅\n\n`{matched}`"
+        return format_ok('模型已切换', f'grok / `{matched}`', inline=True)
 
-    return f"❌ **模型不存在** ❌\n\n`{name}`"
+    return format_error('模型不存在', f'`{name}`')
 
 
 def _cmd_help() -> str:
     """Build /help response for grok backend."""
     lines = [
-        "📋 **wechatbridge 支持指令 (grok)** 📋",
+        format_info('wechatbridge 支持指令 (grok)'),
         "",
         "**模型控制**",
         "- `/model <名称>` — 切换模型（用 `/models` 查看可用列表）",
@@ -1168,6 +1171,7 @@ def _cmd_help() -> str:
         "**其他**",
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
+        "- `/status` — 查看当前引擎/模型/模式/队列状态",
     ]
     lines += [
         "",
@@ -1188,7 +1192,7 @@ async def handle_grok_slash_command(text: str) -> str | None:
     # --- B class: dangerous / rejected ---
     B_CMDS = frozenset({"/exit", "/quit", "/logout"})
     if cmd in B_CMDS:
-        return "⛔ **该指令在微信端禁用** ⛔"
+        return format_error('该指令在微信端禁用')
 
     # --- C class: TUI panels (not supported on WeChat) ---
     C_CMDS = frozenset({
@@ -1199,7 +1203,7 @@ async def handle_grok_slash_command(text: str) -> str | None:
         "/usage", "/quota", "/credits", "/skills",
     })
     if cmd in C_CMDS:
-        return f"⚠️ **微信端不支持** ⚠️\n\n`{cmd}`"
+        return format_warn('微信端不支持', f'`{cmd}`')
 
     # --- A class: implemented commands ---
     if cmd == "/help":
@@ -1211,25 +1215,25 @@ async def handle_grok_slash_command(text: str) -> str | None:
         prefs = load_prefs()
         if prefs.get("mode"):
             update_active_prefs(mode="")
-        return "✅ **对话已重置** ✅"
+        return format_ok('对话已重置')
 
     if cmd == "/fast":
         arg = args.strip().lower()
         prefs = load_prefs()
         if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear") or (not arg and prefs.get("effort") == "low"):
             update_active_prefs(effort="")
-            return "✅ **已关闭快速模式** ✅（恢复默认思考强度）"
+            return format_switch_ok('已关闭快速模式', 'grok', format_model_label(prefs.get('model', '')))
         update_active_prefs(effort="low")
-        return "✅ **已开启快速模式** ✅"
+        return format_switch_ok('已开启快速模式', 'grok', format_model_label(prefs.get('model', '')))
 
     if cmd == "/planning":
         arg = args.strip().lower()
         prefs = load_prefs()
         if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear", "agent") or (not arg and prefs.get("mode") == "plan"):
             update_active_prefs(mode="")
-            return "✅ **已退出规划模式** ✅"
+            return format_switch_ok('已退出规划模式', 'grok', format_model_label(prefs.get('model', '')))
         update_active_prefs(mode="plan")
-        return "✅ **已开启规划模式** ✅"
+        return format_switch_ok('已开启规划模式', 'grok', format_model_label(prefs.get('model', '')))
 
     if cmd == "/model":
         return await _cmd_model(args)
@@ -1242,29 +1246,26 @@ async def handle_grok_slash_command(text: str) -> str | None:
             if dirs:
                 listing = "\n".join(f"- `{d}`" for d in dirs)
                 return (
-                    "📋 **当前工作目录** 📋\n\n"
-                    f"{listing}\n\n"
-                    "`/add-dir <路径>` 添加，`/add-dir clear` 清空。"
+                    format_info('当前工作目录', f'{listing}\n\n`/add-dir <路径>` 添加，`/add-dir clear` 清空。')
                 )
-            return "ℹ️ **/add-dir 用法** ℹ️\n\n`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。"
+            return format_info('/add-dir 用法', '`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。')
         if path.lower() == "clear":
             prefs["add_dirs"] = []
             save_prefs(prefs)
-            return "✅ **已清空工作目录** ✅"
+            return format_ok('已清空工作目录')
         ok, result = validate_add_dir(path)
         if not ok:
-            return f"❌ **目录不允许** ❌\n\n{result}"
+            return format_error('目录不允许', result)
         resolved = result
         dirs = prefs.get("add_dirs", [])
         if resolved not in dirs:
             if len(dirs) >= MAX_ADD_DIRS:
-                return f"❌ **附加目录数量已达上限 ({MAX_ADD_DIRS})** ❌"
+                return format_error(f"附加目录数量已达上限 ({MAX_ADD_DIRS})")
             dirs.append(resolved)
             prefs["add_dirs"] = dirs
             save_prefs(prefs)
         return (
-            f"✅ **已记录工作目录** ✅\n\n```\n{resolved}\n```\n\n"
-            "ℹ️ 当前引擎暂不支持额外工作目录，路径已记下备用。"
+            format_ok('已记录工作目录', f'```\n{resolved}\n```\n\n当前引擎暂不支持额外工作目录，路径已记下备用。')
         )
 
     if cmd == "/agents":
@@ -1280,13 +1281,9 @@ async def handle_grok_slash_command(text: str) -> str | None:
     # --- MCP & Subagent ---
     if cmd == "/mcp":
         if not config.enable_mcp:
-            return "ℹ️ **该功能已禁用** ℹ️"
+            return format_info('该功能已禁用')
         return (
-            "ℹ️ **扩展工具说明** ℹ️\n\n"
-            "可以直接用自然语言让助手调用已配置的扩展工具。\n\n"
-            "示例：\n"
-            "> 用 codegraph 的 search 搜一下 ctxmode\n"
-            "> 帮我查一下这个项目里 xxx 怎么实现的"
+            format_info('扩展工具说明', '可以直接用自然语言让助手调用已配置的扩展工具。\n\n示例：\n> 用 codegraph 的 search 搜一下 ctxmode\n> 帮我查一下这个项目里 xxx 怎么实现的')
         )
 
     # /agent 已上移到 main.py 统一处理（必须经过危险确认门，不能再绕过）

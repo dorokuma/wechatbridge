@@ -45,7 +45,7 @@ from .runner_common import (
     _register_active_pig_session,
     _unregister_active_pig_session,
     update_active_prefs,
-    format_error,
+    format_error, format_ok, format_warn, format_info, format_switch_ok,
     format_cli_error,
     format_timeout_error,
     EMPTY_REPLY,
@@ -883,7 +883,7 @@ def _parse_pig_output(
         )
 
     if failed:
-        return format_cli_error(err_src, backend="pig"), [], True, err_src
+        return format_cli_error(err_src, backend="pig", model=PIG_MODEL_ID), [], True, err_src
 
     # Artifacts: text links + tool-written paths + session-dir delta scan.
     # Markdown links are pre-filtered through the exact same sensitive /
@@ -1030,7 +1030,7 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
         logger.error("pig agent dir failed verification; refusing to run")
         return format_error(
             "执行出错",
-            "助手环境初始化失败，请稍后再试。若一直失败，请联系管理员。",
+            "助手环境初始化失败，请到服务器检查 `.pig` 环境后重试。",
         ), []
     prefs = load_prefs()
     extra_roots = []
@@ -1150,7 +1150,7 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
         if process.returncode != 0 and not failed and not display:
             failed = True
             err_src = stderr_text or "process exited abnormally"
-            display = format_cli_error(err_src, backend="pig")
+            display = format_cli_error(err_src, backend="pig", model=PIG_MODEL_ID)
             artifacts = []
 
         # Single self-heal retry: --continue failed because the recorded
@@ -1210,7 +1210,8 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
                     if retry_process.returncode != 0 and not r_failed and not r_display:
                         r_failed = True
                         r_display = format_cli_error(
-                            r_stderr_text or "process exited abnormally", backend="pig"
+                            r_stderr_text or "process exited abnormally",
+                            backend="pig", model=PIG_MODEL_ID,
                         )
                         r_artifacts = []
                     # Same non-empty success criterion as the normal
@@ -1258,14 +1259,14 @@ async def run_pig(prompt: str, timeout: int = None) -> tuple:
         logger.exception("Unexpected error running pig: %s", e)
         return format_error(
             "执行出错",
-            "这次没处理好，请稍后再试。若一直失败，请联系管理员。",
+            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
         ), []
     except Exception as e:
         logger.exception("Unexpected error running pig: %s", e)
         await terminate_process(process, graceful=False, pgid=_pgid_of(process))
         return format_error(
             "执行出错",
-            "这次没处理好，请稍后再试。若一直失败，请联系管理员。",
+            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
         ), []
     finally:
         # Group-level cleanup runs unconditionally: even when the root
@@ -1306,10 +1307,7 @@ def _cmd_pig_models() -> str:
     prefs = load_prefs()
     thinking = _pig_thinking(prefs)
     return (
-        "📋 **可用模型 (pig)** 📋\n\n"
-        f"- `{PIG_MODEL_ID}` — Provider `magpie`，上下文 1,000,000 tokens，"
-        "最大输出 8,192 tokens，支持图文输入与 `low / medium / high` 思考档位\n\n"
-        f"当前模型: `{PIG_MODEL_ID}` ｜ 思考档位: `{thinking}`"
+        format_info('可用模型 (pig)', f'- `{PIG_MODEL_ID}` — Provider `magpie`，上下文 1,000,000 tokens，最大输出 8,192 tokens，支持图文输入与 `low / medium / high` 思考档位\n\n当前模型: `{PIG_MODEL_ID}` ｜ 思考档位: `{thinking}`')
     )
 
 
@@ -1318,9 +1316,7 @@ def _cmd_pig_model(args: str) -> str:
     prefs = load_prefs()
     if not name:
         return (
-            "📋 **当前模型** 📋\n\n"
-            f"`{PIG_MODEL_ID}`（思考档位 `{_pig_thinking(prefs)}`）\n\n"
-            f"pig 引擎仅开放这一个模型；可用 `/model {PIG_MODEL_ID}:low|medium|high` 调整思考档位。"
+            format_info('当前模型', f'`{PIG_MODEL_ID}`（思考档位 `{_pig_thinking(prefs)}`）\n\npig 引擎仅开放这一个模型；可用 `/model {PIG_MODEL_ID}:low|medium|high` 调整思考档位。')
         )
     base, thinking = _split_model_thinking_suffix(name)
     if base in ("default", "reset") or base in _PIG_MODEL_ALIASES:
@@ -1329,11 +1325,9 @@ def _cmd_pig_model(args: str) -> str:
             fields["effort"] = thinking
         update_active_prefs(**fields)
         label = PIG_MODEL_ID + (f"（思考档位 `{thinking}`）" if thinking else "")
-        return f"✅ **模型已切换** ✅\n\n`{label}`"
+        return format_ok('模型已切换', f'pig / `{label}`', inline=True)
     return (
-        "❌ **模型不可用** ❌\n\n"
-        f"`{name}`\n\n"
-        f"pig 引擎仅开放 `{PIG_MODEL_ID}`（不含 `-task` 等其它模型）。"
+        format_error('模型不可用', f'`{name}`\n\npig 引擎仅开放 `{PIG_MODEL_ID}`（不含 `-task` 等其它模型）。')
     )
 
 
@@ -1356,10 +1350,10 @@ def handle_pig_persona(args: str) -> str:
             os.chmod(tmp, 0o600)
             os.replace(tmp, persona_path)
             os.chmod(persona_path, 0o600)
-            return "✅ **人格文档已更新** ✅"
+            return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write pig persona: %s", e)
-            return "❌ **写入人格文档失败** ❌"
+            return format_error('写入人格文档失败')
 
     if subcmd == "set" and rest:
         return _write(rest)
@@ -1386,18 +1380,18 @@ def handle_pig_persona(args: str) -> str:
         if os.path.exists(persona_path):
             try:
                 os.remove(persona_path)
-                return "✅ **人格文档已清除** ✅" if subcmd == "clear" else "✅ **人格已重置** ✅"
+                return format_ok('人格文档已清除') if subcmd == "clear" else format_ok('人格已重置')
             except OSError as e:
                 logger.error("Failed to clear pig persona: %s", e)
-                return "❌ **清除人格文档失败** ❌"
-        return "ℹ️ **本就无人格文档** ℹ️"
+                return format_error('清除人格文档失败')
+        return format_info('本就无人格文档')
 
-    return "📋 **/persona 用法** 📋\n\n- `/persona <内容>` 设置\n- `/persona show` 查看\n- `/persona clear` 清除\n- `/persona reset` 重置"
+    return format_info('/persona 用法', '- `/persona <内容>` 设置\n- `/persona show` 查看\n- `/persona clear` 清除\n- `/persona reset` 重置')
 
 
 def _cmd_pig_help() -> str:
     lines = [
-        "📋 **wechatbridge 支持指令 (pig)** 📋",
+        format_info('wechatbridge 支持指令 (pig)'),
         "",
         "**模型控制**",
         f"- `/models` — 查看可用模型（仅 `{PIG_MODEL_ID}`）",
@@ -1420,6 +1414,7 @@ def _cmd_pig_help() -> str:
         "**其他**",
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
+        "- `/status` — 查看当前引擎/模型/模式/队列状态",
     ]
     lines += [
         "",
@@ -1440,7 +1435,7 @@ async def handle_pig_slash_command(text: str) -> str | None:
     # --- B class: dangerous / rejected (never touch login state in bridge) ---
     B_CMDS = frozenset({"/exit", "/quit", "/logout", "/login"})
     if cmd in B_CMDS:
-        return "⛔ **该指令在微信端禁用** ⛔"
+        return format_error('该指令在微信端禁用')
 
     # --- C class: TUI panels (not supported on WeChat) ---
     C_CMDS = frozenset({
@@ -1450,8 +1445,7 @@ async def handle_pig_slash_command(text: str) -> str | None:
     })
     if cmd in C_CMDS:
         return (
-            f"⚠️ **微信端不支持** ⚠️\n\n`{cmd}` 需要交互式终端，"
-            "可用 `/new`、`/fast`、`/model` 替代。"
+            format_warn('微信端不支持', f'`{cmd}` 需要交互式终端，可用 `/new`、`/fast`、`/model` 替代。')
         )
 
     # --- A class: implemented commands ---
@@ -1465,25 +1459,25 @@ async def handle_pig_slash_command(text: str) -> str | None:
         prefs = load_prefs()
         if prefs.get("mode") == "plan":
             update_active_prefs(mode="")
-        return "✅ **对话已重置** ✅"
+        return format_ok('对话已重置')
 
     if cmd == "/fast":
         arg = args.strip().lower()
         prefs = load_prefs()
         if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear") or (not arg and prefs.get("effort") == "low"):
             update_active_prefs(effort="")
-            return "✅ **已关闭快速模式** ✅（恢复默认 high 思考档位）"
+            return format_switch_ok('已关闭快速模式', 'pig', PIG_MODEL_ID)
         update_active_prefs(effort="low")
-        return "✅ **已开启快速模式** ✅（low 思考档位）"
+        return format_switch_ok('已开启快速模式', 'pig', PIG_MODEL_ID)
 
     if cmd == "/planning":
         arg = args.strip().lower()
         prefs = load_prefs()
         if arg in ("off", "0", "false", "no", "normal", "default", "reset", "clear", "agent") or (not arg and prefs.get("mode") == "plan"):
             update_active_prefs(mode="")
-            return "✅ **已退出规划模式** ✅"
+            return format_switch_ok('已退出规划模式', 'pig', PIG_MODEL_ID)
         update_active_prefs(mode="plan")
-        return "✅ **已开启规划模式** ✅（工具集已限制为 read,grep,find,ls）"
+        return format_switch_ok('已开启规划模式', 'pig', PIG_MODEL_ID)
 
     if cmd == "/model":
         return _cmd_pig_model(args)
@@ -1499,29 +1493,26 @@ async def handle_pig_slash_command(text: str) -> str | None:
             if dirs:
                 listing = "\n".join(f"- `{d}`" for d in dirs)
                 return (
-                    "📋 **当前工作目录** 📋\n\n"
-                    f"{listing}\n\n"
-                    "`/add-dir <路径>` 添加，`/add-dir clear` 清空。"
+                    format_info('当前工作目录', f'{listing}\n\n`/add-dir <路径>` 添加，`/add-dir clear` 清空。')
                 )
-            return "ℹ️ **/add-dir 用法** ℹ️\n\n`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。"
+            return format_info('/add-dir 用法', '`/add-dir <路径>` 添加工作目录，`/add-dir clear` 清空。')
         if path.lower() == "clear":
             prefs["add_dirs"] = []
             save_prefs(prefs)
-            return "✅ **已清空工作目录** ✅"
+            return format_ok('已清空工作目录')
         ok, result = validate_add_dir(path)
         if not ok:
-            return f"❌ **目录不允许** ❌\n\n{result}"
+            return format_error('目录不允许', result)
         resolved = result
         dirs = prefs.get("add_dirs", [])
         if resolved not in dirs:
             if len(dirs) >= MAX_ADD_DIRS:
-                return f"❌ **附加目录数量已达上限 ({MAX_ADD_DIRS})** ❌"
+                return format_error(f"附加目录数量已达上限 ({MAX_ADD_DIRS})")
             dirs.append(resolved)
             prefs["add_dirs"] = dirs
             save_prefs(prefs)
         return (
-            f"✅ **已记录工作目录** ✅\n\n```\n{resolved}\n```\n\n"
-            "pig 的工具可读写该目录内文件。"
+            format_ok('已记录工作目录', f'```\n{resolved}\n```\n\npig 的工具可读写该目录内文件。')
         )
 
     if cmd == "/persona":
@@ -1529,18 +1520,14 @@ async def handle_pig_slash_command(text: str) -> str | None:
 
     if cmd == "/agents":
         return (
-            "ℹ️ **助手说明** ℹ️\n\n"
-            "当前 pig 桥接运行于精简安全模式：仅内置文件/终端工具，"
-            "已关闭外部子助手面板；`/agent <名称> <任务>` 仍可用（经确认门转发）。"
+            format_info('助手说明', '当前 pig 桥接运行于精简安全模式：仅内置文件/终端工具，已关闭外部子助手面板；`/agent <名称> <任务>` 仍可用（经确认门转发）。')
         )
 
     if cmd == "/mcp":
         if not config.enable_mcp:
-            return "ℹ️ **该功能已禁用** ℹ️"
+            return format_info('该功能已禁用')
         return (
-            "ℹ️ **扩展工具说明** ℹ️\n\n"
-            "当前 pig 桥接运行于精简安全模式，已关闭外部 MCP 与扩展"
-            "（保障隔离与低内存）；内置 read/bash/edit/write 工具可用。"
+            format_info('扩展工具说明', '当前 pig 桥接运行于精简安全模式，已关闭外部 MCP 与扩展（保障隔离与低内存）；内置 read/bash/edit/write 工具可用。')
         )
 
     # --- D class: passthrough to pig (return None so caller runs run_pig) ---

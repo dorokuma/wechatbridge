@@ -49,6 +49,9 @@ from .runner_common import (
     ensure_session_dir,
     format_error,
     format_notice,
+    format_ok,
+    format_warn,
+    format_info,
     format_cli_error,
     format_timeout_error,
     get_dsh_private_dir,
@@ -853,7 +856,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
         logger.warning("dsh credentials missing: %s", cred_path)
         return format_error(
             "未登录",
-            "助手尚未登录或凭证失效，请联系管理员处理。",
+            "助手尚未登录或凭证失效，请到服务器运行 `dsh` 重新登录后再试。",
         ), []
 
     first = is_first_message(session_dir, backend="dsh")
@@ -876,7 +879,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
             logger.error("Failed to load or create dsh session id")
             return format_error(
                 "会话初始化失败",
-                "无法创建或读取常驻会话标识，请稍后重试或联系管理员。",
+                "无法创建或读取常驻会话标识，请检查服务器 `.workspace` 标记后重试。",
             ), []
         safe_prompt = _sanitize_prompt_at_paths(prompt, session_dir)
         cmd = _build_dsh_command(safe_prompt, task_as_env=True)
@@ -1021,7 +1024,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
         logger.exception("Unexpected error running dsh: %s", e)
         err = format_error(
             "执行出错",
-            "这次没处理好，请稍后再试。若一直失败，请联系管理员。",
+            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
         )
         if not resume_mode and notice_bubble:
             return f"{notice_bubble}\n\n{err}", []
@@ -1032,7 +1035,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> tuple[str, list]:
         await terminate_process(process, graceful=False)
         err = format_error(
             "执行出错",
-            "这次没处理好，请稍后再试。若一直失败，请联系管理员。",
+            "这次没处理好，请稍后再试；若一直失败，请到服务器检查登录态与配置。",
         )
         if not resume_mode and notice_bubble:
             return f"{notice_bubble}\n\n{err}", []
@@ -1057,7 +1060,7 @@ def _cmd_help() -> str:
             "  你最近的对话记录（默认最近 10 轮），保持连续对话与记忆",
         ]
     lines = [
-        "📋 **wechatbridge 支持指令 (dsh)** 📋",
+        format_info('wechatbridge 支持指令 (dsh)'),
         "",
         "**引擎说明**",
         *engine_note,
@@ -1071,6 +1074,7 @@ def _cmd_help() -> str:
         "**其他**",
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
+        "- `/status` — 查看当前引擎/模型/模式/队列状态",
     ]
     lines += [
         "",
@@ -1099,7 +1103,7 @@ async def handle_dsh_slash_command(text: str) -> str | None:
     # --- B class: dangerous / rejected ---
     B_CMDS = frozenset({"/exit", "/quit", "/logout"})
     if cmd in B_CMDS:
-        return "⛔ **该指令在微信端禁用** ⛔"
+        return format_error('该指令在微信端禁用')
 
     # --- C class: TUI panels (not supported on WeChat) ---
     C_CMDS = frozenset({
@@ -1110,7 +1114,7 @@ async def handle_dsh_slash_command(text: str) -> str | None:
         "/usage", "/quota", "/credits", "/skills",
     })
     if cmd in C_CMDS:
-        return f"⚠️ **微信端不支持** ⚠️\n\n`{cmd}`"
+        return format_warn('微信端不支持', f'`{cmd}`')
 
     # --- A class: implemented commands ---
     if cmd == "/help":
@@ -1120,8 +1124,8 @@ async def handle_dsh_slash_command(text: str) -> str | None:
         cleared = clear_memory()
         cleared_sid = clear_session_id()
         if cleared or cleared_sid:
-            return "✅ **对话已重置** ✅\n\n已清空记忆并开始全新会话，下次提问将不带任何历史上下文。"
-        return "ℹ️ **当前没有可清空的对话** ℹ️"
+            return format_ok('对话已重置', '已清空记忆并开始全新会话，下次提问将不带任何历史上下文。')
+        return format_info('当前没有可清空的对话')
 
     # v1: model / effort / mode / persona are not wired to dsh yet.
     # /agent and /backend are meta-commands handled in main.py.
@@ -1129,7 +1133,7 @@ async def handle_dsh_slash_command(text: str) -> str | None:
         "/model", "/models", "/fast", "/planning",
         "/add-dir", "/agents", "/persona", "/mcp",
     ):
-        return "ℹ️ **该指令当前不支持 dsh 引擎** ℹ️\n\n请用 `/backend` 切换到 agy / grok / codex。"
+        return format_info('该指令当前不支持 dsh 引擎', '请用 `/backend` 切换到 agy / grok / codex。')
 
     # --- D class: passthrough to dsh (return None so caller runs run_dsh) ---
     return None

@@ -254,7 +254,7 @@ class TestFormatCliErrorCodex(unittest.TestCase):
         out = self._fmt("Rate limit reached, please slow down", "codex")
         self.assertNotIn("**未登录**", out)
         self.assertIn("**请求较多**", out)
-        self.assertIn("🔔", out)
+        self.assertIn("🟡", out)
         self.assertNotIn("❌", out)
 
     def test_codex_model_not_found_not_login(self):
@@ -1450,7 +1450,7 @@ class TestProgressNotice(unittest.IsolatedAsyncioTestCase):
             for c in client.send_message.await_args_list
         ]
         self.assertEqual(
-            1, sum("仍在处理中" in t for t in texts),
+            1, sum("处理中（已用" in t for t in texts),
             "进度提示应恰好发一次",
         )
 
@@ -1511,7 +1511,7 @@ class TestFormatCliErrorRateQuota(unittest.TestCase):
 
     def _assert_notice(self, out: str, title: str) -> None:
         self.assertIn(f"**{title}**", out)
-        self.assertIn("🔔", out)
+        self.assertIn("🟡", out)
         self.assertNotIn("❌", out)
         self.assertNotIn("请求过于频繁", out)
 
@@ -1522,7 +1522,7 @@ class TestFormatCliErrorRateQuota(unittest.TestCase):
         )
         out = self._fmt(raw)
         self.assertIn("**账号需要验证**", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
         self.assertNotIn("🔔", out)
         self.assertIn("agy", out)
 
@@ -1542,7 +1542,7 @@ class TestFormatCliErrorRateQuota(unittest.TestCase):
 
     def test_quota_exceeded(self):
         out = self._fmt("You exceeded your current quota, please check billing")
-        self._assert_notice(out, "额度相关")
+        self._assert_notice(out, "当前账号额度已用尽")
         self.assertNotIn("助手通道繁忙", out)
 
     def test_bare_429_not_too_frequent(self):
@@ -1552,13 +1552,13 @@ class TestFormatCliErrorRateQuota(unittest.TestCase):
     def test_auth_branch_still_login(self):
         out = self._fmt("Not signed in. Please run login --device")
         self.assertIn("未登录", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
         self.assertNotIn("🔔", out)
 
     def test_timeout_branch_unchanged(self):
         out = self._fmt("Timeout waiting for cascade response")
         self.assertIn("模型响应超时", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
 
 
 class TestFormatNoticeAndThrottleDetect(unittest.TestCase):
@@ -1566,7 +1566,7 @@ class TestFormatNoticeAndThrottleDetect(unittest.TestCase):
         from wechatbridge.runner_common import format_notice
 
         out = format_notice("上游繁忙，正在重试", "第 1/2 次重试，请稍候…")
-        self.assertTrue(out.startswith("🔔"))
+        self.assertTrue(out.startswith("🟡"))
         self.assertIn("**上游繁忙，正在重试**", out)
         self.assertIn("第 1/2 次", out)
         self.assertNotIn("❌", out)
@@ -1575,7 +1575,7 @@ class TestFormatNoticeAndThrottleDetect(unittest.TestCase):
         from wechatbridge.runner_common import format_notice
 
         out = format_notice("上游冷却中")
-        self.assertEqual(out, "🔔 **上游冷却中** 🔔")
+        self.assertEqual(out, "🟡 **上游冷却中**")
 
     def test_is_upstream_throttle_reply_positive(self):
         from wechatbridge.runner_common import (
@@ -1639,7 +1639,7 @@ class TestFormatNoticeAndThrottleDetect(unittest.TestCase):
 
         self.assertTrue(is_bridge_formatted_reply(format_error("未登录", "x")))
         self.assertTrue(is_bridge_formatted_reply(format_notice("请求较多", "y")))
-        self.assertTrue(is_bridge_formatted_reply("🔔 **额度相关** 🔔"))
+        self.assertTrue(is_bridge_formatted_reply("🟡 **额度已用尽**"))
         self.assertFalse(is_bridge_formatted_reply(""))
         self.assertFalse(is_bridge_formatted_reply("普通回复"))
         self.assertFalse(is_bridge_formatted_reply("**请求较多** 没有 emoji"))
@@ -1687,7 +1687,7 @@ class TestFormatCliErrorTightening(unittest.TestCase):
             "Resource has been exhausted (e.g. check quota)."
         )
         self.assertIn("账号需要验证", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
         self.assertNotIn("🔔", out)
 
     def test_status_429_still_busy(self):
@@ -1787,7 +1787,7 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
         # A retry notice sent exactly once for this turn
         self.assertEqual(len(self.sent_texts), 1)
         self.assertIn("上游繁忙，正在重试", self.sent_texts[0])
-        self.assertIn("🔔", self.sent_texts[0])
+        self.assertIn("🟡", self.sent_texts[0])
         self.assertIn("第 1/2 次", self.sent_texts[0])
         sleep.assert_awaited()
 
@@ -1832,13 +1832,43 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
                 self.client, "user-b", "ctx", "hi"
             )
         self.assertIn("请求较多", reply)
-        self.assertIn("🔔", reply)
+        self.assertIn("🟡", reply)
         self.assertEqual(run.await_count, 3)  # 1 + 2 retries
         # A 重试提示每回合最多一次（多次重试保持静默，避免刷屏）
         self.assertEqual(len(self.sent_texts), 1)
         for t in self.sent_texts:
             self.assertIn("上游繁忙，正在重试", t)
-            self.assertIn("🔔", t)
+            self.assertIn("🟡", t)
+
+    async def test_dmit_third_party_quota_zero_retry(self):
+        """dmit real stderr -> third_party_quota card, single backend call, no retry notice."""
+        from wechatbridge import config as cfg_mod
+        from wechatbridge.runner_common import format_cli_error
+
+        raw = (
+            'Third-party quota reached. Please switch to Gemini models... '
+            'Resets in 142h4m22s. AGY_ERROR: {"short_error":'
+            '"RESOURCE_EXHAUSTED (code 429): quota"}'
+        )
+        quota_card = format_cli_error(raw)
+        run = AsyncMock(return_value=(quota_card, []))
+        with mock.patch.object(self.main, "_run_llm", new=run), mock.patch.object(
+            self.main.asyncio, "sleep", new=AsyncMock()
+        ) as sleep, mock.patch.object(
+            cfg_mod.config, "upstream_quota_retry_max", 5
+        ), mock.patch.object(
+            cfg_mod.config, "upstream_backoff", [0, 0, 0]
+        ), mock.patch.object(
+            self.main, "_get_backend", return_value="agy"
+        ):
+            reply, _ = await self.main._run_llm_with_guard(
+                self.client, "user-q", "ctx", "hi"
+            )
+        self.assertEqual(run.await_count, 1, "long-term quota must never retry")
+        sleep.assert_not_awaited()
+        self.assertEqual(self.sent_texts, [], "no '正在重试' notice for quota")
+        self.assertIn("约 5 天 22 小时后重置", reply)
+        self.assertIn("Gemini", reply)
 
     async def test_non_throttle_error_no_retry(self):
         from wechatbridge.runner_common import format_error
@@ -1875,7 +1905,7 @@ class TestRunLlmWithGuard(unittest.IsolatedAsyncioTestCase):
                 self.client, "user-quota", "ctx", "hi"
             )
         self.assertIn("额度相关", reply)
-        self.assertIn("🔔", reply)
+        self.assertIn("🟡", reply)
         # Only the first attempt — no extra retries
         self.assertEqual(run.await_count, 1)
         self.assertEqual(self.sent_texts, [])  # no A retry notices
@@ -1977,7 +2007,7 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
             display, arts = await grok_mod.run_grok("hi")
 
         self.assertEqual(arts, [])
-        self.assertTrue(display.startswith("🔔"), msg=display[:120])
+        self.assertTrue(display.startswith("🟡"), msg=display[:120])
         self.assertIn("请求较多", display)
         self.assertTrue(is_bridge_formatted_reply(display))
         self.assertTrue(is_upstream_throttle_reply(display))
@@ -2008,7 +2038,7 @@ class TestGrokThrottlePreserve(unittest.IsolatedAsyncioTestCase):
             display, arts = await grok_mod.run_grok("hi")
 
         self.assertEqual(arts, [])
-        self.assertTrue(display.startswith("🔔"), msg=display[:120])
+        self.assertTrue(display.startswith("🟡"), msg=display[:120])
         self.assertIn("请求较多", display)
         self.assertTrue(is_bridge_formatted_reply(display))
         self.assertTrue(is_upstream_throttle_reply(display))
@@ -2376,33 +2406,33 @@ class TestFormatCliErrorCategories(unittest.TestCase):
     def test_payload_too_large_title(self):
         out = self._fmt("request payload size exceeds the limit")
         self.assertIn("请求内容过大", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
         self.assertIn("/new", out)
 
     def test_context_too_large_title(self):
         out = self._fmt("context length exceeded")
         self.assertIn("会话内容过长", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
         self.assertIn("/new", out)
 
     def test_invalid_argument_title(self):
         out = self._fmt("INVALID_ARGUMENT: bad field")
         self.assertIn("请求参数无效", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
 
     def test_rate_limit_still_notice(self):
         out = self._fmt("rate limit exceeded")
-        self.assertIn("🔔", out)
+        self.assertIn("🟡", out)
         self.assertIn("请求较多", out)
 
     def test_quota_still_notice(self):
         out = self._fmt("quota exceeded")
-        self.assertIn("🔔", out)
-        self.assertIn("额度相关", out)
+        self.assertIn("🟡", out)
+        self.assertIn("额度已用尽", out)
 
     def test_auth_still_error(self):
         out = self._fmt("not signed in")
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
         self.assertIn("未登录", out)
 
     def test_network_still_error(self):
@@ -2412,7 +2442,7 @@ class TestFormatCliErrorCategories(unittest.TestCase):
     def test_agent_stream_interrupted_copy(self):
         out = self._fmt("Error: the connection to the agent was interrupted before the response finished: subscriber fell behind updates, stalled for 8s")
         self.assertIn("助手连接中断", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
         self.assertIn("/new", out)
 
     def test_timeout_still_error(self):
@@ -2501,7 +2531,7 @@ class TestFormatCliErrorLogging(unittest.TestCase):
         # invalid_argument
         self.assertEqual(_classify_cli_error("INVALID_ARGUMENT: bad field"), "invalid_argument")
         # rate_limit (resource_exhausted without context/token keyword)
-        self.assertEqual(_classify_cli_error("RESOURCE_EXHAUSTED: quota"), "resource_exhausted")
+        self.assertEqual(_classify_cli_error("RESOURCE_EXHAUSTED: quota"), "quota")
         # rate_limit (explicit)
         self.assertEqual(_classify_cli_error("rate limit exceeded"), "rate_limit")
         # bare 429
@@ -2567,23 +2597,23 @@ class TestFormatCliErrorPreservesExistingThrottle(unittest.TestCase):
     def test_eligibility_maps_to_account_verify(self):
         out = self._fmt("Eligibility check failed: RESOURCE_EXHAUSTED (code 429)")
         self.assertIn("账号需要验证", out)
-        self.assertIn("❌", out)
+        self.assertIn("🔴", out)
         self.assertNotIn("🔔", out)
 
     def test_quota_exceeded_still_quota(self):
         out = self._fmt("You exceeded your current quota")
-        self.assertIn("额度相关", out)
-        self.assertIn("🔔", out)
+        self.assertIn("额度已用尽", out)
+        self.assertIn("🟡", out)
 
     def test_rate_limit_still_busy(self):
         out = self._fmt("rate limit exceeded")
         self.assertIn("请求较多", out)
-        self.assertIn("🔔", out)
+        self.assertIn("🟡", out)
 
     def test_bare_429_still_busy(self):
         out = self._fmt("upstream returned status 429")
         self.assertIn("助手通道繁忙", out)
-        self.assertIn("🔔", out)
+        self.assertIn("🟡", out)
 
 
 class TestClearInitializedPreservesHistory(unittest.TestCase):
@@ -3005,7 +3035,7 @@ class TestAgyStreamRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(arts, [])
         self.assertIn("助手连接中断", display)
-        self.assertIn("❌", display)
+        self.assertIn("🔴", display)
         self.assertIn("/new", display)
         mock_sleep.assert_awaited_once_with(3)
 
@@ -3850,7 +3880,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
             display, artifacts = await run_coro()
         self.assertEqual(artifacts, [])
-        self.assertTrue(display.startswith("❌"), msg=display[:80])
+        self.assertTrue(display.startswith("🔴"), msg=display[:80])
         self.assertIn("助手不可用", display)
         self.assertIn("/backend", display)
 
@@ -3956,7 +3986,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
 
         for be in ("agy", "grok", "codex"):
             out = format_timeout_error(90, backend=be)
-            self.assertTrue(out.startswith("❌"), msg=be)
+            self.assertTrue(out.startswith("🔴"), msg=be)
             self.assertIn("处理超时", out)
             self.assertIn("超过 90 秒", out)
             self.assertIn("/fast", out)
@@ -3971,7 +4001,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
 
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             out = format_cli_error("totally weird backend gibberish", backend="agy")
-        self.assertTrue(out.startswith("❌"))
+        self.assertTrue(out.startswith("🔴"))
         self.assertIn("执行失败", out)
         self.assertIn("/new", out)
         self.assertIn("/backend", out)
@@ -4040,7 +4070,7 @@ class TestUxErrorAndHelp(unittest.IsolatedAsyncioTestCase):
              mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
              self.assertLogs("codex_runner", level="WARNING") as cm:
             display, _ = await codex_mod.run_codex("hi")
-        self.assertTrue(display.startswith("🔔"), msg=display[:80])
+        self.assertTrue(display.startswith("🟡"), msg=display[:80])
         self.assertTrue(
             any("structured error (rc=0)" in m for m in cm.output),
             msg=str(cm.output),
@@ -5556,8 +5586,8 @@ class TestAccountVerifyClassification(unittest.IsolatedAsyncioTestCase):
         for s in samples:
             self.assertEqual(_classify_cli_error(s, backend="agy"), "account_verify", msg=s)
             formatted = format_cli_error(s, backend="agy")
-            self.assertIn("❌ **账号需要验证** ❌", formatted)
-            self.assertIn("运行 agy", formatted)
+            self.assertIn("🔴 **账号需要验证**", formatted)
+            self.assertIn("运行 `agy`", formatted)
             self.assertFalse(is_upstream_throttle_reply(formatted), msg=s)
 
     def test_resource_exhausted_with_eligibility_word_not_misclassified(self):
@@ -5568,7 +5598,7 @@ class TestAccountVerifyClassification(unittest.IsolatedAsyncioTestCase):
                 "RESOURCE_EXHAUSTED: quota exceeded for eligibility checks",
                 backend="agy",
             ),
-            "resource_exhausted",
+            "quota",
         )
 
     async def test_non_retryable_categories_never_trigger_upstream_retry(self):
@@ -5871,8 +5901,8 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
 
-        self.assertEqual(sent[0], "当前没有正在执行的任务。")
-        self.assertEqual(sent[1], "🛑 已停止当前任务。")
+        self.assertEqual(sent[0], "⚪ **当前没有正在执行的任务**")
+        self.assertEqual(sent[1], "⚪ **已停止当前任务**")
 
     async def test_control_and_unauthorized_isolation(self):
         base = tempfile.mkdtemp()
@@ -6137,7 +6167,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(worker, return_exceptions=True)
 
         self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0], "🛑 已取消 2 条待处理消息。")
+        self.assertEqual(sent[0], "⚪ **已取消 2 条待处理消息**")
 
     async def test_batch_multi_media_notice_and_real_image_count(self):
         base = tempfile.mkdtemp()
@@ -6751,6 +6781,500 @@ class TestCGateFixRegressions(unittest.IsolatedAsyncioTestCase):
         paths = {p for _, p in arts}
         self.assertIn(os.path.realpath(pdf), paths,
                       "symlink alias must recover fresh artifact")
+
+
+class TestStyleBCardsAndQuotaFix(unittest.TestCase):
+    """v1.14.0: style-B cards + third-party quota classification."""
+
+    def test_render_primitives_style_b(self):
+        from wechatbridge.runner_common import (
+            format_error, format_notice, format_ok, format_warn, format_info,
+            is_bridge_formatted_reply,
+        )
+        e = format_error("失败", "第一行\n第二行")
+        self.assertTrue(e.startswith("🔴 **失败**\n> 第一行\n> 第二行"))
+        self.assertNotIn("❌", e)
+        n = format_notice("提醒", "细节")
+        self.assertTrue(n.startswith("🟡 **提醒**"))
+        w = format_warn("危险", "确认内容")
+        self.assertTrue(w.startswith("🟡 **危险**"))
+        i = format_info("面板", "- item\n```\ncode\n```")
+        self.assertTrue(i.startswith("⚪ **面板**\n- item"))
+        self.assertIn("```", i)  # info keeps code fence unquoted
+        inline = format_ok("已开启快速模式", "当前 `agy` / `gemini-4-neon-low`", inline=True)
+        self.assertEqual(inline, "🟢 **已开启快速模式** · 当前 `agy` / `gemini-4-neon-low`")
+        for card in (e, n, w):
+            self.assertTrue(is_bridge_formatted_reply(card), repr(card))
+        # inline 🟢 success and ⚪ info panels are outside the LLM-reply protocol
+        self.assertFalse(is_bridge_formatted_reply(inline))
+        self.assertFalse(is_bridge_formatted_reply(i))
+
+    def test_protocol_positive_negative(self):
+        from wechatbridge.runner_common import (
+            format_notice, is_bridge_formatted_reply, is_upstream_throttle_reply,
+            is_upstream_quota_reply, classify_upstream_failure,
+        )
+        self.assertTrue(is_bridge_formatted_reply("🔴 **未登录**"))
+        self.assertTrue(is_bridge_formatted_reply("🟡 **请求较多** · x"))
+        # free-text / old double-wrapped emoji must NOT be treated as cards
+        for text in (
+            "❌ something looks off...", "🔴 普通文字", "❌ **未登录** ❌",
+            "🔔 **额度相关** 🔔", "普通回复", "",
+        ):
+            self.assertFalse(is_bridge_formatted_reply(text), repr(text))
+        busy = format_notice("请求较多", "稍候")
+        self.assertTrue(is_upstream_throttle_reply(busy))
+        self.assertFalse(is_upstream_quota_reply(busy))
+        self.assertEqual(classify_upstream_failure(busy), "throttle")
+        quota = format_notice("额度已用尽", "细节")
+        self.assertTrue(is_upstream_quota_reply(quota))
+        self.assertEqual(classify_upstream_failure(quota), "quota")
+
+    def test_extract_reset_hint_cn_formats(self):
+        from wechatbridge.runner_common import _extract_reset_hint_cn
+        cases = {
+            "Resets in 142h4m22s": "约 5 天 22 小时后重置",
+            "Resets in 2d3h": "约 2 天 3 小时后重置",
+            "Resets in 45m10s": "约 45 分钟后重置",
+            "Resets in 30s": "约 1 分钟后重置",
+            "Resets in 3h5m": "约 3 小时 5 分钟后重置",
+            "no hint here": "",
+        }
+        for raw, expect in cases.items():
+            self.assertEqual(_extract_reset_hint_cn(raw), expect, raw)
+
+    def test_dmit_third_party_quota_classification_and_render(self):
+        from wechatbridge.runner_common import (
+            _classify_cli_error, format_cli_error, classify_upstream_failure,
+        )
+        raw = (
+            'Third-party quota reached. Please switch to Gemini models... '
+            'Resets in 142h4m22s. AGY_ERROR: {"short_error":'
+            '"RESOURCE_EXHAUSTED (code 429): quota"}'
+        )
+        self.assertEqual(_classify_cli_error(raw), "third_party_quota")
+        card = format_cli_error(raw)
+        # No model passed (pure function: no disk I/O) -> account-level title.
+        self.assertIn("当前账号额度已用尽", card)
+        self.assertIn("约 5 天 22 小时后重置", card)
+        self.assertIn("Gemini", card)
+        self.assertNotIn("Resets in", card)  # no raw English leak
+        self.assertEqual(classify_upstream_failure(card), "quota")
+
+    def test_generic_quota_agy_third_party_with_model(self):
+        """agy third-party quota names backend + model + reset + Gemini hint."""
+        from wechatbridge.runner_common import (
+            classify_upstream_failure, format_cli_error, is_upstream_quota_reply,
+        )
+        raw = (
+            'Third-party quota reached. Please switch to Gemini models... '
+            'Resets in 142h4m22s. AGY_ERROR: {"short_error":'
+            '"RESOURCE_EXHAUSTED (code 429): quota"}'
+        )
+        card = format_cli_error(
+            raw, backend="agy", model="claude-opus-5-5-medium"
+        )
+        self.assertIn("**当前模型额度已用尽**", card)
+        self.assertIn("`agy`", card)
+        self.assertIn("`claude-opus-5-5-medium`", card)
+        self.assertIn("约 5 天 22 小时后重置", card)
+        self.assertIn("Gemini", card)
+        self.assertNotIn("Resets in", card)
+        self.assertTrue(is_upstream_quota_reply(card))
+        self.assertEqual(classify_upstream_failure(card), "quota")
+
+    def test_generic_quota_codex_with_model(self):
+        """codex generic quota names backend + model, no third-party/Gemini copy."""
+        from wechatbridge.runner_common import (
+            classify_upstream_failure, format_cli_error,
+        )
+        card = format_cli_error(
+            "You exceeded your current quota", backend="codex", model="o3"
+        )
+        self.assertIn("当前模型额度已用尽", card)
+        self.assertIn("`codex`", card)
+        self.assertIn("`o3`", card)
+        self.assertIn("/models", card)
+        self.assertNotIn("第三方", card)
+        self.assertNotIn("Gemini", card)
+        self.assertEqual(classify_upstream_failure(card), "quota")
+
+    def test_generic_quota_dsh_without_model(self):
+        """dsh (no /models) quota hints only /backend, never /models."""
+        from wechatbridge.runner_common import (
+            classify_upstream_failure, format_cli_error,
+        )
+        card = format_cli_error("quota exceeded", backend="dsh")
+        self.assertIn("当前账号额度已用尽", card)
+        self.assertIn("`dsh`", card)
+        self.assertIn("/backend", card)
+        self.assertNotIn("/models", card)
+        self.assertEqual(classify_upstream_failure(card), "quota")
+
+
+class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
+    """v1.14.0: /status, flush merge header, graded interrupt feedback."""
+
+    async def asyncSetUp(self):
+        from wechatbridge import main as mm
+        self.mm = mm
+        self.client = MagicMock()
+        self.client.state = MagicMock()
+        self.client.state.baseurl = "https://example.test"
+        self.client.state.bot_token = "tok"
+        self.sent: list[str] = []
+
+        async def _send(**kwargs):
+            self.sent.append(kwargs.get("text") or "")
+            return True
+
+        self.client.send_message = AsyncMock(side_effect=_send)
+
+    def test_status_panel_fields_no_abs_path(self):
+        from wechatbridge import main as mm
+        out = mm._cmd_status()
+        self.assertTrue(out.startswith("⚪ **当前状态**"))
+        for field in ("引擎", "模型", "快速模式", "规划模式", "额外目录",
+                      "工作区", "待发队列", "防抖", "打断窗口", "版本"):
+            self.assertIn(field, out, field)
+        # never leak a server absolute path
+        self.assertNotIn("/root/", out)
+        self.assertNotIn("/tmp/", out)
+
+    async def test_flush_multiple_items_merged_header(self):
+        from wechatbridge import main as mm
+        base = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        path = os.path.join(base, "outbox.json")
+        items = [
+            {"kind": mm._OUTBOX_TEXT, "text": "first"},
+            {"kind": mm._OUTBOX_TEXT, "text": "second"},
+        ]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(items, f)
+        with mock.patch.object(mm.config, "pending_reply_path", path), \
+             mock.patch.object(mm, "_latest_context_token", "ctx"), \
+             mock.patch.object(mm, "_deliver_now", new=AsyncMock(return_value=True)) as deliver:
+            await mm.flush_pending_replies(self.client, "ctx")
+        first_text = deliver.await_args_list[0].args[1]["text"]
+        self.assertIn("补发 2 条未送达回复", first_text)
+        self.assertIn("first", first_text)
+
+    async def test_interrupt_feedback_graded(self):
+        from wechatbridge import main as mm
+        loop = asyncio.get_running_loop()
+        # ---- <5s: silent ----
+        task = loop.create_task(asyncio.sleep(10))
+        active = mm._ActiveRunState(
+            task=task, from_user="u1", is_coalesceable=True,
+            started_at=time.monotonic() - 1.0,  # 1s elapsed
+            batch_items=[],
+        )
+        msg = {"from_user_id": "u1", "context_token": "ctx",
+               "item_list": [{"type": 1, "text_item": {"text": "hi"}}]}
+        silent_notices: list[str] = []
+        async def _capture_silent(_client, text, **kwargs):
+            silent_notices.append(text)
+            return True
+        with mock.patch.object(mm, "_active_run", active), \
+             mock.patch.object(mm.config, "interrupt_window_s", 30.0), \
+             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
+             mock.patch.object(mm, "send_to_user", new=_capture_silent):
+            mm._enqueue_inbox(msg, client=self.client)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        self.assertEqual(silent_notices, [], "elapsed<5s must be fully silent")
+
+        # ---- >=5s: one light notice ----
+        self.sent.clear()
+        task2 = loop.create_task(asyncio.sleep(10))
+        active2 = mm._ActiveRunState(
+            task=task2, from_user="u1", is_coalesceable=True,
+            started_at=time.monotonic() - 6.0,  # 6s elapsed
+            batch_items=[],
+        )
+        sent_notices: list[str] = []
+        async def _capture_notice(_client, text, **kwargs):
+            sent_notices.append(text)
+            return True
+        with mock.patch.object(mm, "_active_run", active2), \
+             mock.patch.object(mm.config, "interrupt_window_s", 30.0), \
+             mock.patch.object(mm.config, "allowed_senders", ["*"]), \
+             mock.patch.object(mm, "send_to_user", new=_capture_notice):
+            mm._enqueue_inbox(msg, client=self.client)
+        task2.cancel()
+        await asyncio.gather(task2, return_exceptions=True)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        self.assertTrue(any("已合并新消息，正在重新思考" in t for t in sent_notices),
+                        sent_notices)
+
+
+class TestGateFixDeterministicBugs(unittest.IsolatedAsyncioTestCase):
+    """C-gate deterministic bug fixes: format_warn import, /add-dir cap,
+    grok empty-stdout stderr, structured-JSON model passthrough, quote fences,
+    short-window reset classification, bridge bubble whitelist, interrupt
+    notice dedup, and flush header valid count.
+    """
+
+    def setUp(self):
+        from wechatbridge import main as main_mod
+        self.main = main_mod
+        # 与 TestBatchCoalesceAndInterrupt 一致：本类用例会调用 _enqueue_inbox，
+        # 若不清空并恢复，会污染 TestStatusAndFlushAndInterrupt 等后续用例。
+        self._orig_inbox = list(main_mod._inbox)
+        self._orig_arrived = main_mod._inbox_arrived
+        self._orig_pending = main_mod.pending_confirm
+        main_mod._inbox.clear()
+        main_mod._inbox_arrived = None
+        main_mod.pending_confirm = None
+        self.addCleanup(self._restore_global_state)
+
+    def _restore_global_state(self):
+        self.main._inbox.clear()
+        self.main._inbox.extend(self._orig_inbox)
+        self.main._inbox_arrived = self._orig_arrived
+        self.main.pending_confirm = self._orig_pending
+
+    # ---- Must-fix 1: gate_and_run dangerous confirm must not NameError --------
+
+    async def test_gate_and_run_dangerous_uses_format_warn_no_nameerror(self):
+        from wechatbridge import main as mm
+        client = MagicMock()
+        with mock.patch.object(mm.config, "confirm_keywords", ["rm -rf /"]), \
+             mock.patch.object(mm.config, "confirm_token", "y"), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock()) as send:
+            result = await mm.gate_and_run(client, "alice", "ctx", "rm -rf /tmp/x")
+        self.assertIsNone(result, "dangerous prompt must enter confirmation flow")
+        sent = send.await_args.args[1]
+        self.assertTrue(sent.startswith("🟡 **危险操作确认**"), sent[:120])
+        self.assertIn("```", sent)
+
+    # ---- Must-fix 2: 4 backends /add-dir cap returns a real 🔴 card ----------
+
+    async def test_add_dir_cap_returns_real_card_four_backends(self):
+        from wechatbridge import agy, codex, grok, pig
+        from wechatbridge.runner_common import MAX_ADD_DIRS
+
+        cases = [
+            (agy, "handle_slash_command", agy._cmd_add_dir),
+            (codex, "handle_codex_slash_command", None),
+            (grok, "handle_grok_slash_command", None),
+            (pig, "handle_pig_slash_command", None),
+        ]
+        for mod, handler_name, _ in cases:
+            full_prefs = {"add_dirs": [f"/tmp/d{i}" for i in range(MAX_ADD_DIRS)]}
+            handler = getattr(mod, handler_name)
+            with mock.patch.object(mod, "load_prefs", return_value=full_prefs), \
+                 mock.patch.object(mod, "validate_add_dir", return_value=(True, "/tmp/newdir")), \
+                 mock.patch.object(mod, "save_prefs"):
+                out = await handler("/add-dir /tmp/newdir")
+            self.assertTrue(
+                out.startswith("🔴 **"),
+                f"{mod.__name__} cap must return a real formatted card, got: {out!r}",
+            )
+            self.assertIn(str(MAX_ADD_DIRS), out)
+            self.assertNotIn("format_error('", out)
+
+    # ---- Must-fix 3: grok empty stdout + nonzero exit uses stderr ------------
+
+    async def test_grok_empty_stdout_nonzero_uses_stderr(self):
+        from wechatbridge import grok as grok_mod
+        from tests.test_hardening import _FakeGrokProc
+
+        td = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        # "permission denied" maps to the "权限不足" card, which is distinct
+        # from both EMPTY_REPLY and the "未登录" early-return card — proving
+        # the real stderr reached format_cli_error.
+        err_text = "permission denied"
+        async def spawn(*_a, **_k):
+            return _FakeGrokProc("", err_text, rc=2)
+
+        with mock.patch.object(grok_mod.config, "session_base_dir", td), \
+             mock.patch.object(grok_mod, "_grok_has_credentials", return_value=True), \
+             mock.patch.object(grok_mod, "_sync_grok_auth", return_value=True), \
+             mock.patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            display, arts = await grok_mod.run_grok("hi")
+        # stderr must be surfaced through format_cli_error, not swallowed as EMPTY_REPLY
+        self.assertTrue(display.startswith("🔴 **"), display[:120])
+        self.assertNotEqual(display, grok_mod.EMPTY_REPLY)
+        self.assertIn("权限不足", display)
+
+    # ---- Must-fix 4: structured JSON errors carry model ----------------------
+
+    def test_parse_functions_pass_model_to_formatted_error(self):
+        from wechatbridge.codex import _parse_codex_output
+        from wechatbridge.grok import _parse_grok_output
+        from wechatbridge.pig import _parse_pig_output, PIG_MODEL_ID
+
+        # codex turn.failed/quota -> model appears in "当前模型额度已用尽" card
+        codex_stream = json.dumps({
+            "type": "turn.failed",
+            "error": {"message": "You exceeded your current quota"},
+        })
+        disp, _arts, _tid, failed = _parse_codex_output(
+            codex_stream, "/tmp", model="o3-gate"
+        )
+        self.assertTrue(failed)
+        self.assertIn("当前模型额度已用尽", disp)
+        self.assertIn("o3-gate", disp)
+
+        # grok error JSON -> model appears
+        grok_json = json.dumps({
+            "type": "error", "message": "You exceeded your current quota",
+        })
+        gdisp, _ga = _parse_grok_output(grok_json, "/tmp", model="grok-gate")
+        self.assertIn("当前模型额度已用尽", gdisp)
+        self.assertIn("grok-gate", gdisp)
+
+        # pig failed path -> PIG_MODEL_ID appears
+        pdisp, _pa, pfailed, _ = _parse_pig_output(
+            '{"type":"error","message":"You exceeded your current quota"}',
+            "You exceeded your current quota", 1, "/tmp", {}, time.time(), []
+        )
+        self.assertTrue(pfailed)
+        self.assertIn("当前模型额度已用尽", pdisp)
+        self.assertIn(PIG_MODEL_ID, pdisp)
+
+    # ---- Should-fix 5: _quote_detail preserves code fences -------------------
+
+    def test_quote_detail_preserves_code_fence(self):
+        from wechatbridge.runner_common import _quote_detail
+        detail = "说明文字\n```\nprint('hi')\n```\n结尾说明"
+        out = _quote_detail(detail)
+        lines = out.split("\n")
+        self.assertEqual(lines[0], "> 说明文字")
+        self.assertEqual(lines[1], "```")
+        self.assertEqual(lines[2], "print('hi')")
+        self.assertEqual(lines[3], "```")
+        self.assertEqual(lines[4], "> 结尾说明")
+
+    # ---- Must-fix 6: short-window reset + boundaries -------------------------
+
+    def test_short_window_reset_not_quota_and_boundaries(self):
+        from wechatbridge.runner_common import (
+            _classify_cli_error, _extract_reset_hint_cn, _extract_reset_seconds,
+        )
+        self.assertEqual(
+            _classify_cli_error("Rate limit exceeded. Resets in 3s."), "rate_limit"
+        )
+        self.assertEqual(
+            _classify_cli_error(
+                "429 Too Many Requests: rate limit exceeded. Resets in 20s."
+            ),
+            "rate_limit",
+        )
+        self.assertNotEqual(
+            _classify_cli_error("Resets in 30s"), "quota",
+            "short bare reset window must not be classified as long-term quota",
+        )
+        # long window still quota
+        self.assertEqual(
+            _classify_cli_error("Resets in 142h4m22s"), "quota"
+        )
+        # explicit quota keyword + reset -> quota regardless of length
+        self.assertEqual(
+            _classify_cli_error("quota exceeded. Resets in 30s"), "quota"
+        )
+        # pathological long digits must not crash (int() 4300-digit guard)
+        huge = "Resets in " + "9" * 5000 + "s"
+        self.assertIsInstance(_extract_reset_seconds(huge), int)
+        self.assertIsInstance(_extract_reset_hint_cn(huge), str)
+        # case-insensitive parse
+        self.assertEqual(_extract_reset_seconds("RESETS IN 2H"), 7200)
+        # non-positive / zero returns empty hint
+        self.assertEqual(_extract_reset_hint_cn("Resets in 0s"), "")
+
+    # ---- Should-fix 7: bridge bubble whitelist --------------------------------
+
+    def test_is_bridge_formatted_reply_whitelist(self):
+        from wechatbridge.runner_common import (
+            format_cli_error, format_notice, is_bridge_formatted_reply,
+        )
+        self.assertFalse(is_bridge_formatted_reply("🔴 **重点**\n正文"))
+        self.assertFalse(is_bridge_formatted_reply("🟡 **提示**\n正文"))
+        # genuine bridge cards still recognised
+        self.assertTrue(is_bridge_formatted_reply(format_notice("请求较多", "x")))
+        self.assertTrue(is_bridge_formatted_reply(
+            format_cli_error("rate limit exceeded", backend="codex")
+        ))
+
+    # ---- Should-fix 8: interrupt notice dedup (3 messages -> 1 notice) --------
+
+    async def test_three_interrupts_fire_only_one_notice(self):
+        from wechatbridge import main as mm
+        loop = asyncio.get_running_loop()
+        notices: list[str] = []
+
+        async def _capture(_client, text, **_kw):
+            notices.append(text)
+            return True
+
+        task = loop.create_task(asyncio.sleep(10))
+        active = mm._ActiveRunState(
+            task=task, from_user="u1", is_coalesceable=True,
+            started_at=time.monotonic() - 6.0, batch_items=[],
+        )
+        msg = {
+            "from_user_id": "u1", "context_token": "ctx-i",
+            "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+        }
+        orig_active = mm._active_run
+        try:
+            with mock.patch.object(mm, "_active_run", active), \
+                 mock.patch.object(mm, "pending_confirm", None), \
+                 mock.patch.object(mm.config, "interrupt_window_s", 30.0), \
+                 mock.patch.object(mm.config, "allowed_senders", ["*"]), \
+                 mock.patch.object(mm, "send_to_user", new=_capture):
+                for _ in range(3):
+                    # re-arm task so it is not done; interrupt_requested persists
+                    mm._enqueue_inbox(msg, client=MagicMock())
+            for _ in range(10):
+                await asyncio.sleep(0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            mm._active_run = orig_active
+        self.assertEqual(
+            len(notices), 1,
+            f"burst of 3 interrupts must fire at most one light notice, got {len(notices)}",
+        )
+
+    # ---- Should-fix 9: flush header excludes invalid media --------------------
+
+    async def test_flush_header_excludes_invalid_media(self):
+        from wechatbridge import main as mm
+        base = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        valid_media = os.path.join(base, "ok.png")
+        with open(valid_media, "wb") as f:
+            f.write(b"\x00")
+        missing_media = os.path.join(base, "gone.png")
+        path = os.path.join(base, "outbox.json")
+        items = [
+            {"kind": mm._OUTBOX_TEXT, "text": "one"},
+            {"kind": mm._OUTBOX_MEDIA, "path": missing_media},
+            {"kind": mm._OUTBOX_TEXT, "text": "two"},
+        ]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(items, f)
+        delivered: list[str] = []
+        async def _deliver(_client, item, _token):
+            delivered.append(item.get("text", ""))
+            return True
+        with mock.patch.object(mm.config, "pending_reply_path", path), \
+             mock.patch.object(mm, "_latest_context_token", "ctx"), \
+             mock.patch.object(mm, "_deliver_now", new=_deliver), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=True)):
+            await mm.flush_pending_replies(MagicMock(), "ctx")
+        header_text = delivered[0]
+        # 2 valid entries (two texts); invalid media must not inflate to 3
+        self.assertIn("补发 2 条未送达回复", header_text)
+        self.assertNotIn("补发 3 条", header_text)
+
 
 
 if __name__ == "__main__":

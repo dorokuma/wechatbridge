@@ -514,20 +514,20 @@ class TestRunDshIntegration(unittest.IsolatedAsyncioTestCase, _DshIntegrationBas
 
     async def test_empty_reply(self):
         display, artifacts = await self._run("hi", mode="empty")
-        self.assertEqual(display, "🔔 对话额度已用尽\n\n后端没有返回任何内容，通常是本账号的对话额度/用量已耗尽。请稍后再试或联系管理员确认额度。")
+        self.assertEqual(display, "🟡 **未收到助手回复**\n> 后端未返回内容，可能是额度耗尽或连接中断。\n> 请稍后重试，或发送 `/new` 开启新对话。")
         self.assertEqual(artifacts, [])
 
     async def test_nonzero_exit_maps_to_error_bubble(self):
         display, artifacts = await self._run("boom", mode="fail")
         self.assertEqual(artifacts, [])
-        self.assertIn("❌", display)
+        self.assertIn("🔴", display)
         # 首条失败不得打 initialized
         sd = get_session_dir()
         self.assertFalse(os.path.exists(os.path.join(sd, ".initialized.dsh")))
 
     async def test_dsh_error_maps_to_generic_failure(self):
         display, _ = await self._run("overloaded", mode="dsh_error")
-        self.assertIn("❌", display)
+        self.assertIn("🔴", display)
         self.assertIn("执行失败", display)
 
     async def test_not_logged_in_maps_to_auth_bubble(self):
@@ -1216,7 +1216,7 @@ class TestRunDshMemoryIntegration(unittest.IsolatedAsyncioTestCase, _DshIntegrat
         display, artifacts = await self._run("继续", mode="empty")
         self.assertIn("上下文安全提示", display)
         self.assertIn("历史对话记录触发安全策略", display)
-        self.assertIn("对话额度已用尽", display)
+        self.assertIn("未收到助手回复", display)
 
     async def test_run_dsh_shows_notice_on_error_reply_when_context_dropped(self):
         """When context was dropped and command exits nonzero / fails, safety notice is preserved separately from error bubble."""
@@ -1226,7 +1226,7 @@ class TestRunDshMemoryIntegration(unittest.IsolatedAsyncioTestCase, _DshIntegrat
         display, artifacts = await self._run("boom", mode="fail")
         self.assertIn("上下文安全提示", display)
         self.assertIn("历史对话记录触发安全策略", display)
-        self.assertIn("❌", display)
+        self.assertIn("🔴", display)
         self.assertIn("执行失败", display)
 
 
@@ -1508,7 +1508,7 @@ class TestRunDshResumeIntegration(unittest.IsolatedAsyncioTestCase, _DshIntegrat
 
         with _hide_yaml():
             reply, artifacts = await _run_llm("hello")
-            self.assertIn("❌", reply)
+            self.assertIn("🔴", reply)
             self.assertIn("缺少依赖", reply)
             self.assertIn("PyYAML is required by wechatbridge", reply)
             self.assertIn("pip install PyYAML", reply)
@@ -1546,7 +1546,7 @@ class TestRunDshResumeIntegration(unittest.IsolatedAsyncioTestCase, _DshIntegrat
             client.state = mock.MagicMock(baseurl="http://fake", bot_token="token")
             res = await _handle_slash(client, "/help", "ctx-token")
             self.assertIsInstance(res, str)
-            self.assertIn("❌", res)
+            self.assertIn("🔴", res)
             self.assertIn("缺少依赖", res)
             self.assertIn("PyYAML is required by wechatbridge", res)
 
@@ -1577,7 +1577,7 @@ class TestRunDshResumeIntegration(unittest.IsolatedAsyncioTestCase, _DshIntegrat
 
         with _hide_yaml():
             res = _cmd_backend("dsh")
-            self.assertIn("❌", res)
+            self.assertIn("🔴", res)
             self.assertIn("缺少依赖", res)
             self.assertIn("PyYAML is required by wechatbridge", res)
             # Backend prefs must remain unchanged
@@ -1605,7 +1605,7 @@ class TestRunDshResumeIntegration(unittest.IsolatedAsyncioTestCase, _DshIntegrat
     async def test_resume_mode_fails_fast_when_session_id_fails(self):
         with mock.patch("wechatbridge.dsh.load_or_create_session_id", return_value=""):
             display, artifacts = await self._run("hello", mode="ok")
-            self.assertIn("❌", display)
+            self.assertIn("🔴", display)
             self.assertIn("会话初始化失败", display)
             self.assertEqual(artifacts, [])
 

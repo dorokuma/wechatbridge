@@ -24,6 +24,7 @@ from .ilink import SendResult, ILinkClient, send_succeeded
 from .runner_common import (
     KNOWN_BACKENDS,
     MAX_ADD_DIRS,
+    QUOTA_TITLES,
     _live_key_in_path_names,
     _redact_live_key,
     _sanitize_prompt_at_paths,
@@ -32,9 +33,13 @@ from .runner_common import (
     classify_upstream_failure,
     format_artifact_send_failure_notice,
     format_error,
+    format_info,
     format_model_label,
+    format_notice,
+    format_ok,
     format_oversized_artifact_notice,
     format_upstream_retry_notice,
+    format_warn,
     get_session_dir,
     is_dangerous,
     is_sensitive_artifact_path,
@@ -77,6 +82,11 @@ _DRAIN_TIMEOUT_S = 90.0
 
 # 后台任务强引用集合（事件循环只持弱引用，防止任务被 GC 提前回收）
 _background_tasks: set = set()
+
+# 当前 client generation 内由 _fire_interrupt_merge_notice 创建的发送任务。
+# 与 msg_tasks 一并在 main_loop 的 finally 中排空/取消后再关闭 client，避免
+# 轻提示在 client 已关闭后才重试。
+_active_msg_tasks: set = set()
 
 # 每轮回传给用户的产物上限：超出只发前 N 个并合并提示（防单轮刷屏/滥用）。
 MAX_OUTBOUND_ARTIFACTS_PER_TURN = 10
@@ -233,13 +243,13 @@ _last_inbound_user: str = ""
 _outbox_lock = asyncio.Lock()
 
 # One-shot "progress" notice copy (fire-and-forget; failures must never affect
-# the flow).
-_PROGRESS_NOTICE_TEXT = (
-    "⏳ 任务较复杂，仍在处理中，请稍候…"
-)
+# the flow). The elapsed seconds and /stop hint are filled in by the watcher.
+_PROGRESS_NOTICE_TEXT = "*处理中（已用 {elapsed}s）· 发 `/stop` 可随时中止*"
 
-# Prefix shown when previously undeliverable replies are flushed.
-_PENDING_FLUSH_HEADER = "📮 以下是之前未送达的回复："
+# Message shown when a new message coalesces into an in-flight run that has
+# already been thinking for a while (>= 5s). Runs < 5s stay fully silent.
+_INTERRUPT_MERGE_NOTICE = "*已合并新消息，正在重新思考…*"
+_INTERRUPT_MERGE_SILENT_S = 5.0
 
 
 def remember_context_token(token: str, from_user: str = "") -> None:
@@ -377,23 +387,36 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
             return
         remaining: list = []
         first_text_seen = False
+        # Pre-count deliverable entries for the merge header. Text entries and
+        # readable media are deliverable; media whose local file is missing or
+        # unreadable is skipped below and must NOT inflate the `补发 N 条` count.
+        def _media_unreadable(path: str) -> bool:
+            if not path or not os.path.exists(path):
+                return True
+            try:
+                with open(path, "rb"):
+                    return False
+            except OSError:
+                return True
+
+        valid_count = sum(
+            1 for it in items
+            if it.get("kind") != _OUTBOX_MEDIA
+            or not _media_unreadable(it.get("path", ""))
+        )
+        if valid_count > 1:
+            flush_header = f"> **补发 {valid_count} 条未送达回复**\n---\n\n"
+        else:
+            flush_header = "> **补发未送达回复**\n---\n\n"
         for idx, item in enumerate(items):
             if item.get("kind") == _OUTBOX_MEDIA:
                 media_path = item.get("path", "")
-                unreadable = False
-                if not media_path or not os.path.exists(media_path):
-                    unreadable = True
-                else:
-                    try:
-                        with open(media_path, "rb"):
-                            pass
-                    except OSError:
-                        unreadable = True
+                unreadable = _media_unreadable(media_path)
                 if unreadable:
                     logger.warning("待发队列媒体文件不存在或不可读，跳过: %s", media_path)
                     await send_to_user(
                         client,
-                        f"⚠️ 待发文件已失效，已跳过：{os.path.basename(media_path) or '未知文件'}",
+                        f"待发文件已失效，已跳过：{os.path.basename(media_path) or '未知文件'}",
                         context_token=token,
                         queue_on_failure=False,
                     )
@@ -401,7 +424,7 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
             payload = item
             if item.get("kind") == _OUTBOX_TEXT and not first_text_seen:
                 first_text_seen = True
-                payload = {"kind": _OUTBOX_TEXT, "text": f"{_PENDING_FLUSH_HEADER}\n\n{item['text']}"}
+                payload = {"kind": _OUTBOX_TEXT, "text": flush_header + item["text"]}
             result = await _deliver_now(client, payload, token)
             if send_succeeded(result):
                 logger.info("待发队列已冲刷第 %d/%d 条", idx + 1, len(items))
@@ -573,7 +596,7 @@ async def _progress_notice_watcher(
             return
         await send_to_user(
             client,
-            _PROGRESS_NOTICE_TEXT,
+            _PROGRESS_NOTICE_TEXT.format(elapsed=int(delay)),
             context_token=context_token,
             to_user=from_user,
             queue_on_failure=False,
@@ -620,6 +643,16 @@ async def _run_llm_with_guard(
 
         backend = _get_backend()
         kind_retry_max = quota_retry_max if kind == "quota" else retry_max
+        # Long-term third-party / account quota is never retryable: a 30s
+        # "正在重试" loop on an exhausted quota is pure waste. Force zero
+        # retries regardless of a (mis)configured quota_retry_max.
+        # Any bridge-formatted quota title (see QUOTA_TITLES) is never
+        # retryable — cover all of them, not just a hardcoded subset, so a new
+        # title cannot silently re-enable the wasteful retry loop.
+        if kind == "quota" and any(
+            f"**{title}**" in reply for title in QUOTA_TITLES
+        ):
+            kind_retry_max = 0
         logger.warning(
             "upstream_throttle user=%s attempt=%d/%d backend=%s kind=%s",
             from_user, attempt + 1, kind_retry_max + 1, backend, kind,
@@ -676,10 +709,14 @@ async def _handle_slash(
     # /stop — cancel running task (handled in _serial_worker / _enqueue_inbox)
     if cmd == "/stop":
         if stopped:
-            return "🛑 已停止当前任务。"
+            return format_info("已停止当前任务")
         if stopped_queued > 0:
-            return f"🛑 已取消 {stopped_queued} 条待处理消息。"
-        return "当前没有正在执行的任务。"
+            return format_info(f"已取消 {stopped_queued} 条待处理消息")
+        return format_info("当前没有正在执行的任务")
+
+    # /status — at-a-glance status panel (no server absolute paths).
+    if cmd == "/status":
+        return _cmd_status()
 
     # /backend is a meta-command — switch CLI backend (single workspace)
     if cmd == "/backend":
@@ -691,8 +728,7 @@ async def _handle_slash(
 
     if cmd == "/version":
         return (
-            f"📦 **版本信息** 📦\n\n当前版本: `{__version__}`\n"
-            f"实例: `{config.instance}`  引擎: `{_get_backend()}`"
+            format_info('版本信息', f'当前版本: `{__version__}`\n实例: `{config.instance}`  引擎: `{_get_backend()}`')
         ) + format_update_hint()
 
     backend = _get_backend()
@@ -736,15 +772,15 @@ def _cmd_backend(args: str) -> str:
                 pass
         backend_list = " / ".join(f"`{b}`" for b in KNOWN_BACKENDS)
         return (
-            f"📋 **当前助手引擎** 📋\n\n`{current}`\n"
-            f"模型: `{model_label}`\n\n"
-            f"用法: `/backend {backend_list}`"
+            format_info('当前助手引擎', f'`{current}`\n模型: `{model_label}`\n\n用法: `/backend {backend_list}`')
         )
     if name not in KNOWN_BACKENDS:
         backend_list = " / ".join(f"`{b}`" for b in KNOWN_BACKENDS)
         return (
-            f"❌ **未知引擎** ❌\n\n支持: {backend_list}\n\n"
-            f"`/backend {'` 或 `/backend '.join(KNOWN_BACKENDS)}`"
+            format_error(
+                "未知引擎",
+                f"支持: {backend_list}\n\n" + "`/backend " + "` 或 `/backend ".join(KNOWN_BACKENDS) + "`",
+            )
         )
     # 切换前先探测依赖（如 dsh 依赖 PyYAML），依赖缺失时保持原 prefs
     if name == "dsh":
@@ -784,15 +820,60 @@ def _cmd_backend(args: str) -> str:
         elif new == "pig":
             _pig_clear_sessions(session_dir)
         return (
-            f"✅ **助手引擎已切换** ✅\n\n"
-            f"`{old}` → `{new}`\n"
-            f"模型: `{model_label}`\n\n"
-            "⚠️ 对话已重置，新引擎将开始新会话。"
+            format_ok(
+                "助手引擎已切换",
+                f"`{old}` → `{new}` · 模型 `{model_label}`",
+                inline=True,
+            )
+            + "\n\n对话已重置，新引擎将开始新会话。"
         )
     return (
-        f"📋 **当前助手引擎** 📋\n\n`{name}`（未变化）\n"
-        f"模型: `{model_label}`"
+        format_info('当前助手引擎', f'`{name}`（未变化）\n模型: `{model_label}`')
     )
+
+
+def _cmd_status() -> str:
+    """/status — render a compact status panel (never leak server paths).
+
+    Only the workspace *basename* is shown; no absolute filesystem path ever
+    leaves the server. Reads are best-effort so a broken prefs/workspace state
+    cannot take the pure-local command down.
+    """
+    prefs = load_prefs()
+    backend = prefs.get("backend", config.backend) or config.backend
+    model = format_model_label(prefs.get("model", ""))
+    if backend == "pig" and not prefs.get("model"):
+        try:
+            from .pig import PIG_MODEL_ID as _PID
+            model = _PID
+        except (ImportError, ModuleNotFoundError):
+            pass
+    fast = "开启" if prefs.get("effort") == "low" else "关闭"
+    planning = "开启" if prefs.get("mode") == "plan" else "关闭"
+    try:
+        add_dirs_n = len(prefs.get("add_dirs") or [])
+    except (TypeError, AttributeError):
+        add_dirs_n = 0
+    try:
+        workspace = os.path.basename(os.path.normpath(get_session_dir()))
+    except (OSError, ValueError):
+        workspace = "未知"
+    try:
+        backlog = len(_outbox_load())
+    except Exception:
+        backlog = 0
+    detail = (
+        f"- 引擎: `{backend}`\n"
+        f"- 模型: `{model}`\n"
+        f"- 快速模式: {fast} · 规划模式: {planning}\n"
+        f"- 额外目录: {add_dirs_n} · 工作区: `{workspace}`\n"
+        f"- 待发队列: {backlog} 条\n"
+        f"- 防抖: 文字 {config.batch_debounce_text_s}s / 媒体 {config.batch_debounce_media_s}s "
+        f"/ 上限 {config.batch_debounce_max_s}s\n"
+        f"- 打断窗口: {config.interrupt_window_s}s · 图片上限: {config.batch_max_images}\n"
+        f"- 版本: `{__version__}`"
+    )
+    return format_info("当前状态", detail)
 
 
 async def _cmd_agent(client: ILinkClient, args: str, context_token: str):
@@ -801,9 +882,9 @@ async def _cmd_agent(client: ILinkClient, args: str, context_token: str):
     必须经过 gate_and_run 的危险确认门（历史上后端各自实现时绕过了该检查）。
     """
     if not config.enable_subagent:
-        return "ℹ️ **该功能已禁用** ℹ️"
+        return format_info('该功能已禁用')
     if not args.strip():
-        return "❌ **缺少参数** ❌\n\n`/agent <名称> <任务>`"
+        return format_error('缺少参数', '`/agent <名称> <任务>`')
     agent_parts = args.split(maxsplit=1)
     agent_name = agent_parts[0]
     agent_task = agent_parts[1] if len(agent_parts) > 1 else ""
@@ -956,9 +1037,7 @@ async def gate_and_run(
         await send_to_user(
             client,
             (
-                f"⚠️ **危险操作确认** ⚠️\n\n```\n{shown}\n```\n\n"
-                f"- 回复 **{config.confirm_token}** → 执行\n"
-                f"- 回复其他 → 取消"
+                format_warn('危险操作确认', f'```\n{shown}\n```\n\n- 回复 **{config.confirm_token}** → 执行\n- 回复其他 → 取消')
             ),
             context_token=context_token,
             to_user=from_user,
@@ -1321,7 +1400,7 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
         if from_user and context_token:
             await send_to_user(
                 client,
-                format_error("工作区异常", "工作区标记异常，请联系管理员处理。"),
+                format_error("工作区异常", "工作区标记异常，请检查工作区 `.workspace` 标记后重试。"),
                 context_token=context_token,
                 to_user=from_user,
                 queue_on_failure=False,
@@ -1578,11 +1657,11 @@ async def _process_batch_body(
         return
     reply, artifacts = result
     multi_media_notice = (
-        "💡 单次消息仅处理首个附件，其余附件已忽略，请分条发送。\n\n"
+        "单次消息仅处理首个附件，其余附件已忽略，请分条发送。\n\n"
         if has_multi_media
         else ""
     )
-    err_prefix = ("⚠️ " + "；".join(errors) + "\n\n") if errors else ""
+    err_prefix = ("注意：" + "；".join(errors) + "\n\n") if errors else ""
     if _active_run is not None:
         _active_run.in_reply_phase = True
     send_res = await send_to_user(
@@ -1619,7 +1698,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
         # their own context_token (no refresh, no outbox).
         await send_to_user(
             client,
-            "⛔ **未授权用户** ⛔\n联系管理员添加白名单。",
+            format_error("未授权用户", "当前账号不在允许列表中。"),
             context_token=context_token,
             to_user=from_user,
             queue_on_failure=False,
@@ -1675,13 +1754,13 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
         elif image_media or file_media:
             # 用户发来新媒体内容：取消待确认并继续处理本条消息（不静默丢弃）
             logger.info("[AUDIT] user=%s cancelled pending by sending new media", from_user)
-            cancelled_notice = "🚫 已取消待确认的危险操作。\n\n"
+            cancelled_notice = "已取消待确认的危险操作。\n\n"
         else:
             # User explicitly cancelled: reply cancelled, return
             logger.info("[AUDIT] user=%s cancelled dangerous prompt", from_user)
             await send_to_user(
                 client,
-                "🚫 **已取消** 🚫",
+                format_info("已取消"),
                 context_token=context_token,
                 to_user=from_user,
             )
@@ -1827,7 +1906,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
             reply, artifacts = result
         else:
             # WeChat failed to transcribe the voice → ask user to type.
-            reply = "🤔 **没听清语音** 🤔\n\n请改成打字发。"
+            reply = format_error("没听清语音", "请改成打字发。")
             logger.info("语音未识别出文字 from=%s", from_user)
 
     # ---- Case 2: Text-only message (original logic) ----
@@ -1843,9 +1922,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
                 await send_to_user(
                     client,
                     (
-                        "🔔 **暂不支持该消息类型** 🔔\n\n"
-                        "目前支持发送文字、图片、语音（需开启微信语音转文字）和文档文件，"
-                        "暂不支持视频、表情包或卡片消息。"
+                        format_notice('暂不支持该消息类型', '目前支持发送文字、图片、语音（需开启微信语音转文字）和文档文件，暂不支持视频、表情包或卡片消息。')
                     ),
                     context_token=context_token,
                     to_user=from_user,
@@ -1890,7 +1967,7 @@ async def _process_message_body(client: ILinkClient, msg: dict) -> None:
     multi_media_notice = ""
     if media_count > 1:
         multi_media_notice = (
-            "💡 单次消息仅处理首个附件，其余附件已忽略，请分条发送。\n\n"
+            "单次消息仅处理首个附件，其余附件已忽略，请分条发送。\n\n"
         )
         logger.info("多附件消息 from=%s count=%d", from_user, media_count)
 
@@ -2055,19 +2132,20 @@ async def main_loop() -> None:
             logger.info("收到退出信号")
             raise
         finally:
-            # 先排空/取消在途消息任务，再关连接，避免任务拿死 client 静默失败
-            if msg_tasks:
-                snapshot = set(msg_tasks)
+            # 先排空/取消在途消息任务（含轻提示发送任务），再关连接，避免任务拿死 client 静默失败
+            drain_set = set(msg_tasks) | set(_active_msg_tasks)
+            if drain_set:
                 logger.info(
                     "等待 %d 个在途消息任务完成（最长 %.0fs）...",
-                    len(snapshot), _DRAIN_TIMEOUT_S,
+                    len(drain_set), _DRAIN_TIMEOUT_S,
                 )
-                _, still_pending = await asyncio.wait(snapshot, timeout=_DRAIN_TIMEOUT_S)
+                _, still_pending = await asyncio.wait(drain_set, timeout=_DRAIN_TIMEOUT_S)
                 if still_pending:
                     logger.warning("强制取消 %d 个未完成的在途任务", len(still_pending))
                     for t in still_pending:
                         t.cancel()
                     await asyncio.gather(*still_pending, return_exceptions=True)
+            _active_msg_tasks.clear()
             await client.close()
 
         # Decide whether to re-login or exit
@@ -2242,7 +2320,7 @@ async def _await_inbox(pre_batch: list | None = None) -> tuple:
                     break
                 max_imgs = max(1, int(config.batch_max_images))
                 if nxt_info.image_count > 0 and img_count > 0 and (img_count + nxt_info.image_count) > max_imgs:
-                    split_notice = f"💡 单批图片已达上限（最多 {max_imgs} 张），已自动分批处理。"
+                    split_notice = f"单批图片已达上限（最多 {max_imgs} 张），已自动分批处理。"
                     break
                 _inbox.popleft()
                 batch.append((nxt_msg, _nxt_waiter))
@@ -2299,8 +2377,12 @@ async def _await_inbox(pre_batch: list | None = None) -> tuple:
         raise
 
 
-def _enqueue_inbox(msg: dict, waiter=None) -> None:
-    """Hand *(msg, waiter)* to the serial worker (called from the poll loop)."""
+def _enqueue_inbox(msg: dict, waiter=None, client=None) -> None:
+    """Hand *(msg, waiter)* to the serial worker (called from the poll loop).
+
+    ``client`` is optional and only used to fire the graded interrupt notice
+    (a fire-and-forget send that must never block or fail the enqueue).
+    """
     global _inbox_arrived
     _inbox.append((msg, waiter))
 
@@ -2319,11 +2401,45 @@ def _enqueue_inbox(msg: dict, waiter=None) -> None:
             and config.interrupt_window_s > 0
             and (time.monotonic() - active.started_at) <= config.interrupt_window_s
         ):
+            # Graded feedback: fire at most one ultra-light notice per active
+            # run. `not active.interrupt_requested` is checked BEFORE setting
+            # the flag so a burst of interrupt messages only notifies once.
+            elapsed = time.monotonic() - active.started_at
+            if (
+                not active.interrupt_requested
+                and elapsed >= _INTERRUPT_MERGE_SILENT_S
+                and client is not None
+            ):
+                _fire_interrupt_merge_notice(client, msg)
             active.interrupt_requested = True
             active.task.cancel()
 
     if _inbox_arrived is not None:
         _inbox_arrived.set()
+
+
+def _fire_interrupt_merge_notice(client, msg: dict) -> None:
+    """Fire-and-forget light merge notice; never blocks or raises."""
+    try:
+        token = msg.get("context_token", "") or _latest_context_token
+        to_user = msg.get("from_user_id", "") or _last_inbound_user
+        if not token or not to_user:
+            return
+        task = asyncio.create_task(
+            send_to_user(
+                client,
+                _INTERRUPT_MERGE_NOTICE,
+                context_token=token,
+                to_user=to_user,
+                queue_on_failure=False,
+            )
+        )
+        # Track in the current generation so main_loop drains/cancels it before
+        # closing the client (no retry on an already-closed connection).
+        _active_msg_tasks.add(task)
+        task.add_done_callback(_active_msg_tasks.discard)
+    except Exception as e:
+        logger.debug("合并提示发送失败: %s", e)
 
 
 def _inbox_size() -> int:
@@ -2427,7 +2543,7 @@ async def _enqueue_and_wait(client: ILinkClient, msg: dict) -> None:
     releases us so the poll loop cannot hang.
     """
     waiter = asyncio.get_running_loop().create_future()
-    _enqueue_inbox(msg, waiter)
+    _enqueue_inbox(msg, waiter, client=client)
     await waiter
 
 
