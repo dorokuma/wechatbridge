@@ -122,6 +122,22 @@ wechatbridge
 | `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_MINUTES` | `30` | 排除当前纪元最近 M 分钟内的轮次不参与召回（0 = 关闭） |
 | `WECHATBRIDGE_MEMORY_MEDIA_MAX_MB` | `2048` | 每实例媒体归档磁盘上限（0 = 不落盘） |
 | `WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES` | `16384` | 每轮用户输入/回复文本最多存储的 UTF-8 字节数 |
+| `WECHATBRIDGE_EMBED_PROVIDER` | `none` | 向量 provider：`none`（纯本地）/ `gemini` / `openai-compatible` |
+| `WECHATBRIDGE_EMBED_MODEL` | `gemini-embedding-2` | 向量模型 id |
+| `WECHATBRIDGE_EMBED_DIM` | `768` | 向量维度（1–4096） |
+| `WECHATBRIDGE_GEMINI_API_KEY` | _空_ | Gemini key，仅请求头鉴权（`x-goog-api-key`）；写入 0600 `.env`，绝不入 URL/日志 |
+| `WECHATBRIDGE_GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | Gemini REST 基址 |
+| `WECHATBRIDGE_OPENAI_EMBED_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI 兼容向量端点（纯文本） |
+| `WECHATBRIDGE_OPENAI_EMBED_MODEL` | `nomic-embed-text` | OpenAI 兼容向量模型 |
+| `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | _空_ | Bearer key（空 = 不带 Authorization 头，供本地 Ollama） |
+| `WECHATBRIDGE_RECALL_RERANK` | `off` | 模糊区 LLM 复核开关 |
+| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-flash-lite-latest` | 复核模型 id |
+| `WECHATBRIDGE_RECALL_TIMEOUT_S` | `3.0` | 召回 provider 超时秒数（0.5–30） |
+| `WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT` | `500000` | 当日向量+复核 token 上限（0 = 不限） |
+| `WECHATBRIDGE_EMBED_CACHE_MAX_ROWS` | `20000` | 内存向量矩阵缓存软上限 |
+| `WECHATBRIDGE_RECALL_VEC_TEXT_LOW/HIGH` | `0.58/0.75` | 文本↔文本余弦阈值 |
+| `WECHATBRIDGE_RECALL_VEC_IMAGE_LOW/HIGH` | `0.62/0.78` | 图↔图余弦阈值 |
+| `WECHATBRIDGE_RECALL_VEC_CROSS_LOW/HIGH` | `0.33/0.40` | 跨模态余弦阈值 |
 
 <a id="更多配置与运维"></a>
 

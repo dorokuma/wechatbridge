@@ -93,22 +93,26 @@ Send these in WeChat; most are answered by the bridge itself — `/model`, `/mod
 | `/stop` | Abort the running task (or cancel queued messages) |
 | `/mcp`, `/agent <name> <task>` | Extension-tool usage hint / rewrite your request into a subagent prompt |
 | `/recall on\|off\|status\|last` | Toggle/check automatic memory recall; `last` shows the top-5 recall candidates with admission/rejection diagnostics (memory must be enabled) |
-| `/memory stats\|forget <keyword\|#id>\|wipe` | Memory stats / delete matching turns / wipe all memory (wipe needs confirmation) |
+| `/memory stats\|forget <keyword\|#id>\|wipe\|reindex [stop]` | Memory stats / delete matching turns / wipe all memory / recompute vector index (wipe needs confirmation) |
 
 Unsupported or TUI-only commands either get a polite refusal or are passed through to the CLI.
 
 <a id="persistent-memory"></a>
 
-## Persistent Memory (v1.18.1)
+## Persistent Memory (v1.19.0)
 
-When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** memory of your turns in `~/.local/share/wechatbridge/<instance>/memory/memory.db` (SQLite WAL) plus archived media under `memory/media/`. Before each reply it automatically recalls a few genuinely relevant past turns and injects a small, conservative snippet into the prompt; after each reply the turn is ingested asynchronously. Everything runs locally — no external API, no new dependencies.
+When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** memory of your turns in `~/.local/share/wechatbridge/<instance>/memory/memory.db` (SQLite WAL) plus archived media under `memory/media/`. Before each reply it automatically recalls a few genuinely relevant past turns and injects a small, conservative snippet into the prompt; after each reply the turn is ingested asynchronously.
 
-**Phase 1 matches by Chinese/English keyword trigrams and same-image dHash** (64-bit perceptual hash, Hamming ≤ 6). It is deliberately conservative: rephrasing the same idea with different words may **not** match. Semantic / vector similarity (Gemini multimodal embeddings + Flash-Lite review) is planned for **v1.19**.
+**Phase 1 (v1.18.x)** matches by Chinese/English keyword trigrams and same-image dHash (Hamming ≤ 6). **Phase 2 (v1.19.0)** adds pluggable multimodal vector recall: rephrasing the same idea, searching an image by text or text by an image, and optional fuzzy-zone LLM review. Three candidate sources (keyword / dHash / vector cosine) are fused with RRF; thresholds are per-modality (text↔text, image↔image, image↔text). Any vector/review failure or timeout degrades to the keyword/dHash result already locked in and never blocks your message.
 
-- Each instance has its own store — memories are never shared across instances or machines.
+> **Privacy notice:** with the default `WECHATBRIDGE_EMBED_PROVIDER=none`, memory runs **entirely locally** — text and images never leave your machine. If you explicitly set `WECHATBRIDGE_EMBED_PROVIDER=gemini`, **redacted** conversation text and non-sensitive images **are sent to the Google Gemini API** (paid tier) for embedding and optional fuzzy-zone review. Only enable this if you consent to that data transfer.
+
+- Each instance has its own store — memories are never shared across instances or machines. The `memory.db` schema migrates forward from `user_version=1` (v1.18.x) to `2` in place with no data loss.
 - Disabled by default: with `WECHATBRIDGE_MEMORY=off` there is zero behaviour change, no provider/hook registration and no `memory/` directory created. `/recall` and `/memory` still return a local "not enabled" card and are never forwarded to the backend LLM.
+- Optional numpy acceleration: install `pipx inject wechatbridge-cli numpy` (or `pip install 'wechatbridge-cli[memory]'`). Without numpy a bounded pure-Python cosine path is used, so the default install stays lightweight and CI never times out.
+- `/memory reindex [stop]` recomputes vectors for missing / model-mismatched entries in the background (rate-limited, interruptible); progress and today's token usage appear in `/memory stats`.
 - Recall excludes **only** the most recent 10 turns **or** 30 minutes **within the current epoch** (backend likely still holds them). Older same-epoch history, and every turn before `/new`/`/clear`, is fully recallable — automatic recall works even without ever running `/new`.
-- Chinese recall uses overlapping trigrams with query-character coverage admission (≥4 covered chars and ≥34% coverage); time decay only orders results, it never blocks an old but highly relevant match. `/recall last` lists the top-5 candidates (including rejected ones with reasons) for calibration.
+- Recalled media is staged into `<session_dir>/recall/` (0700, per-turn overwrite, 7-day cleanup, `@path`-sanitised) so all five backends (agy / grok / codex / dsh / pig) can read it; image-capable backends get an `@recall/...` attachment, dsh gets a text-only description.
 - Memory contents and media never enter INFO logs; snapshots are taken online via `VACUUM INTO` (see `deploy/memory-snapshot.py` and `deploy/hive-pull-memory-backup.sh`).
 
 | Environment variable | Default | Meaning |
@@ -122,6 +126,22 @@ When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** m
 | `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_MINUTES` | `30` | Exclude current-epoch turns from the last M minutes from recall (0 = disable) |
 | `WECHATBRIDGE_MEMORY_MEDIA_MAX_MB` | `2048` | Archived-media disk cap per instance (0 = no disk copies) |
 | `WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES` | `16384` | Max UTF-8 bytes of user/reply text stored per turn |
+| `WECHATBRIDGE_EMBED_PROVIDER` | `none` | Vector provider: `none` (fully local) / `gemini` / `openai-compatible` |
+| `WECHATBRIDGE_EMBED_MODEL` | `gemini-embedding-2` | Embedding model id |
+| `WECHATBRIDGE_EMBED_DIM` | `768` | Embedding dimension (1–4096) |
+| `WECHATBRIDGE_GEMINI_API_KEY` | _empty_ | Gemini key, header auth only (`x-goog-api-key`); set in a 0600 `.env`, never in a URL/log |
+| `WECHATBRIDGE_GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | Gemini REST base URL |
+| `WECHATBRIDGE_OPENAI_EMBED_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible embedding endpoint (text-only) |
+| `WECHATBRIDGE_OPENAI_EMBED_MODEL` | `nomic-embed-text` | OpenAI-compatible embedding model |
+| `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | _empty_ | Bearer key (empty = no header, for local Ollama) |
+| `WECHATBRIDGE_RECALL_RERANK` | `off` | Fuzzy-zone LLM review on/off |
+| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-flash-lite-latest` | Review model id |
+| `WECHATBRIDGE_RECALL_TIMEOUT_S` | `3.0` | Recall provider deadline in seconds (0.5–30) |
+| `WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT` | `500000` | Daily embed+review token cap (0 = unlimited) |
+| `WECHATBRIDGE_EMBED_CACHE_MAX_ROWS` | `20000` | In-memory vector matrix cache soft cap |
+| `WECHATBRIDGE_RECALL_VEC_TEXT_LOW/HIGH` | `0.58/0.75` | Text↔text cosine thresholds |
+| `WECHATBRIDGE_RECALL_VEC_IMAGE_LOW/HIGH` | `0.62/0.78` | Image↔image cosine thresholds |
+| `WECHATBRIDGE_RECALL_VEC_CROSS_LOW/HIGH` | `0.33/0.40` | Cross-modal cosine thresholds |
 
 <a id="more-details"></a>
 

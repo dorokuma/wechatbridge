@@ -11075,7 +11075,8 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
         img = Image.new("RGB", (32, 32), (220, 30, 30))
         src = os.path.join(self.td.name, "red.png")
         img.save(src, "PNG")
-        sha = hashlib.sha256(open(src, "rb").read()).hexdigest()
+        with open(src, "rb") as _sf:
+            sha = hashlib.sha256(_sf.read()).hexdigest()
         rel = self.ms.archive_media(src, self.media_root, sha)
         tid = self._conn().execute(
             "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",

@@ -5,6 +5,26 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-05
+
+### Added
+
+- **持久记忆 · 二期：多模态向量召回 + 按需复核**：在 v1.18.1 关键词 trigram + dHash 之上新增可插拔向量召回（`WECHATBRIDGE_EMBED_PROVIDER`：`none` / `gemini` / `openai-compatible`，默认 `none` 时行为与 v1.18.1 完全一致）。Gemini 使用 `gemini-embedding-2` 图文同空间向量，鉴权仅走 `x-goog-api-key` 请求头；换说法的同义句、以图搜文、以文搜图可自动关联。三路候选（关键词 / dHash / 向量余弦）经 RRF 融合，三档阈值按模态分开（文本↔文本、图↔图、图↔文），模糊区可选用 `gemini-flash-lite-latest` 单次批量复核（`WECHATBRIDGE_RECALL_RERANK`，默认 `off`）。任何向量/复核失败或超时均退化为已锁存的关键词 / dHash 结果，绝不阻塞主消息。
+- **`[memory]` 可选依赖**：新增 extra `wechatbridge-cli[memory]`（`numpy>=1.24`）。有 numpy 时走全矩阵点积并按需缓存、增量更新；无 numpy 时对关键词 / dHash / 最新向量候选做有界纯 Python 余弦，保证默认 CI 不超时。可用 `pipx inject wechatbridge-cli numpy` 安装。
+- **`/memory reindex [stop]`**：后台限速、可中断地为缺失或模型不一致的条目补算向量（文本轮次 + 非敏感图片），进度在 `/memory stats` 展示；存量历史用 `run_reindex_sync()` 一次性补算，不在进程启动时自动打外网。
+- **召回媒体会话暂存**：被召回的历史媒体以原子流式复制暂存到 `<session_dir>/recall/`（非点目录、0700、每轮覆盖、mtime 回拨、7 天清理、纳入 `@path` 清洗），五后端（agy / grok / codex / dsh / pig）均可读取，附图后端用 `@recall/...`，dsh 纯文本降级；零改动五个后端运行器。
+- **日限护栏**：`WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT`（默认 500000，0 不限额）当日超额后自动退化为 v1.18.1 召回并每日仅告警一次，`/memory stats` 展示当日用量。
+
+### Changed
+
+- **数据库前向迁移 `user_version 1 → 2`**：新增 `idx_embeddings_model_dim_type` 复合索引，v1.18.x 生产库原地无损升级（历史轮次 / 媒体 / FTS 全部保留），全版本统一 FTS 影子表自愈；`ver > 2` 只读前向兼容。遗忘 / 清空同步清理向量行与内存缓存。
+- **记忆 provider 超时可配置**：`WECHATBRIDGE_RECALL_TIMEOUT_S`（默认 3.0s，内部硬截止）与按 provider 的 3.5s 外层保护；`none` 时仍保持 2.0s，sqlite busy_timeout 窗口不回退。
+- 双语 README、`deploy/wechatbridge.env.example` 同步新增环境变量表、`[memory]` 安装方式与隐私说明。
+
+### Privacy
+
+- 默认 `WECHATBRIDGE_EMBED_PROVIDER=none` 时**完全本地运行**，文本与图片不离开本机。显式设为 `gemini` 后，经 `security.redact_sensitive_text` 脱敏后的对话文本与非敏感图片将发送至 **Google Gemini API**（付费层）用于向量化与可选模糊区复核。
+
 ## [1.18.1] - 2026-12-05
 
 ### Fixed
