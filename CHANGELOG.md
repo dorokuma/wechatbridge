@@ -13,6 +13,7 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 - **中文召回几乎不可命中**：旧逻辑用非重叠切片（对词语位置极度敏感）、`hits >= 2` 门槛且把时间衰减乘进准入分（30 天前的边缘命中被压到阈值以下）。改为停用片段空格切分 + 重叠 trigram（步长 1）+ 查询字符位置并集覆盖准入（`covered_chars >= 4` 且 `coverage_ratio >= 0.34`，BM25 仅排序不参与准入）；时间衰减彻底解耦为纯排序因子 `final_score = base_score × (0.7 + 0.3 × decay)`，高相关度的远期记忆不再被时间压死。
 - **`/recall last` 无法校准**：现记录最近一次召回的前 5 个候选（含已注入与全部被拒项），含轮次 id/日期/原因/覆盖字符数/覆盖率/最终分/是否准入/拒绝原因（`excluded_recent`/`below_coverage`/`below_threshold`/`deadline`/`empty_budget`/`no_query_terms` 等），零用户文本；INFO 日志仍只记整数计数。
 - **入库时钟接缝**：`_post_run_hook` 同步快照时间戳、`_ingest_turn_sync` 消费该快照，消除后台入库排队造成的近期窗口时序漂移。
+- **Python 3.10 上 `current_turn` 清理报错（同 1.17.1 根因）**：`test_new_clears_epoch_boundary` 在 async 测试内 `current_turn.set()` 后用 `addCleanup(current_turn.reset, tok)` 还原；Python 3.10 的 `IsolatedAsyncioTestCase` 在不同 Context 中执行 cleanup 回调，reset 抛 `ValueError: ... was created in a different Context`（CI run 47384363762，710 个测试中 1 个 error，3.11/3.12 通过）。改为在测试任务内以 try/finally 同 Context reset。
 
 ### Added
 

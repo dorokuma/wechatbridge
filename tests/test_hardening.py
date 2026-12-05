@@ -9485,12 +9485,18 @@ class TestV118MemorySlashAndE2ECommit3(unittest.IsolatedAsyncioTestCase):
     async def test_new_clears_epoch_boundary(self):
         from wechatbridge.postrun import TurnRecord, current_turn
         rec = TurnRecord()
+        # Reset in a finally inside this task: on Python 3.10,
+        # IsolatedAsyncioTestCase runs addCleanup callbacks in a
+        # different Context, so resetting this token there raises
+        # ValueError ("was created in a different Context").
         tok = current_turn.set(rec)
-        self.addCleanup(current_turn.reset, tok)
-        with mock.patch.object(self.mm, "_get_backend", return_value="agy"), \
-             mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock()):
-            await self.sm._handle_slash(self._client(), "/new", "c")
-        self.assertTrue(rec.epoch_boundary)
+        try:
+            with mock.patch.object(self.mm, "_get_backend", return_value="agy"), \
+                 mock.patch.object(self.mm, "_run_llm_with_guard", new=AsyncMock()):
+                await self.sm._handle_slash(self._client(), "/new", "c")
+            self.assertTrue(rec.epoch_boundary)
+        finally:
+            current_turn.reset(tok)
 
     async def test_dual_instance_isolation(self):
         from wechatbridge.prompting import PromptContext
