@@ -9972,17 +9972,152 @@ class TestV1181RecallFixes(unittest.IsolatedAsyncioTestCase):
         self._fill_recent(10)
         _, snap2 = self._recall(q)
         self.assertGreater(self._diag(snap2)["final_score"], old_score)
-        # High-relevance 365d old beats low-relevance 3d old when both admitted.
+        # High-relevance 365d old and low-relevance 3d old are BOTH admitted;
+        # decay only orders them (newer low-coverage outranks older high one).
         self._clear()
-        self._insert(hist, "回复", epoch=1, ts=old)
-        self._insert("路由器啊", "回复", epoch=1, ts=time.time() - 3 * 86400)
+        old_id = self._insert(hist, "回复", epoch=1, ts=old)
+        recent_id = self._insert(
+            "路由器配不错", "回复", epoch=1, ts=time.time() - 3 * 86400)
         self._fill_recent(10)
         blk3, snap3 = self._recall(q)
         self.assertIsNotNone(blk3)
-        self.assertIn("回复", blk3.text)
-        finals = [c["final_score"] for c in snap3["candidates"] if c["admitted"]]
-        self.assertTrue(finals)
-        self.assertGreaterEqual(max(finals), old_score)
+        admitted = [c["id"] for c in snap3["candidates"] if c["admitted"]]
+        self.assertEqual(len(admitted), 2, snap3)
+        self.assertEqual(admitted, [recent_id, old_id])
+
+    def test_is_diag_recent_hit_does_not_poison_older_qualified_history(self):
+        """Reviewer #1 / oracle S1: a same-topic turn >M old but inside the
+        last K turns must not poison a genuinely qualified older turn."""
+        q = "路由器配置又出问题了"
+        hist = "帮我看看这个路由器配置有没有问题，wan口拨号失败"
+        self._clear()
+        now = time.time()
+        old_id = self._insert(hist, "回复", epoch=1, ts=now - 100000)
+        near_id = self._insert("路由器配置话题0", "回复", epoch=1, ts=now - 7200)
+        # 9 newer fillers -> the near turn is the 10th (inside K=10), the old
+        # turn is 11th (outside K) and older than M=30 min.
+        self._fill_recent(9, base_ts=now - 30)
+        # LIKE path orders by ts DESC, so the near (excluded) row is seen
+        # BEFORE the old (qualified) row — the exact poisoning order.
+        blk, snap = self._recall(q, fts=False)
+        self.assertIsNotNone(blk, snap)
+        admitted = {c["id"] for c in snap["candidates"] if c["admitted"]}
+        self.assertIn(old_id, admitted, snap)
+        self.assertNotIn(near_id, admitted, snap)
+
+    def test_k_bound_pushdown_prevents_limit32_starvation_and_both_off(self):
+        """Oracle M1 / reviewer #2: K bound pushed into scalar SQL so recent
+        in-window hits cannot starve old history under LIMIT 32; K=0,M=0 off."""
+        from wechatbridge.prompting import PromptContext
+        self._clear()
+        now = time.time()
+        for i in range(50):
+            self._insert("路由器配置", "回复", epoch=1, ts=now - 1000 + i)
+        old_ids = [
+            self._insert(f"路由器配置话题{i}", "回复", epoch=1,
+                         ts=now - 100000 - i)
+            for i in range(10)
+        ]
+        with mock.patch.object(self.rec.config, "recall_exclude_recent_turns", 50), \
+             mock.patch.object(self.rec.config, "recall_exclude_recent_minutes", 0), \
+             mock.patch.object(self.ms, "fts_trigram_available", lambda: True):
+            blk = self.rec.memory_context_provider(
+                PromptContext(user_text="路由器配置", backend="agy"))
+            snap = self.rec.get_last_recall()
+        self.assertIsNotNone(blk, snap)
+        admitted = {c["id"] for c in snap["candidates"] if c["admitted"]}
+        self.assertTrue(set(old_ids) & admitted, snap)  # old history not starved
+        self.assertFalse(set(range(1, 51)) & admitted, snap)  # recent all excluded
+        # K=0, M=0: no exclusion window at all -> every history qualified.
+        self._clear()
+        oid = self._insert("路由器配置", "回复", epoch=1, ts=now - 86400)
+        win = self.rec._build_window(self._conn(), 1, 0, 0, now)
+        self.assertEqual(win["qualified"], "")
+        self.assertEqual(win["excluded"], "")
+        with mock.patch.object(self.rec.config, "recall_exclude_recent_turns", 0), \
+             mock.patch.object(self.rec.config, "recall_exclude_recent_minutes", 0):
+            _, snap2 = self._recall("路由器配置", fts=True)
+        self.assertIn(oid, {c["id"] for c in snap2["candidates"] if c["admitted"]})
+
+    def test_analyze_query_tier_cap_no_zero_division(self):
+        """Oracle M2: 24 tier-4 ASCII terms fill the cap; a later non-empty
+        lower tier must not divide by remaining=0."""
+        q = " ".join(f"aa{i:02d}bb" for i in range(24)) + " 路由器配置"
+        eff, terms, spans = self.rec._analyze_query(q)
+        self.assertLessEqual(len(terms), 24)
+        # The provider path must isolate cleanly (never error:ZeroDivisionError).
+        self._clear()
+        self._insert("路由器配置", "回复", epoch=1, ts=time.time() - 7200)
+        self._fill_recent(10)
+        _, snap = self._recall(q, fts=True)
+        self.assertNotIn("error", snap["reason"], snap)
+
+    def test_rejected_image_does_not_lift_admitted_text_score(self):
+        """Reviewer #3: a rejected image (below threshold, high img_base)
+        merged onto an admitted text hit must not inflate its ordering score."""
+        from wechatbridge.prompting import PromptContext
+        from wechatbridge.media import MediaItem
+        from PIL import Image
+        img = Image.new("RGB", (32, 32), (200, 30, 40))
+        src = os.path.join(self.td.name, "img.png")
+        img.save(src)
+        conn = self._conn()
+        now = time.time()
+        tid = self._insert("路由器配置", "回复", epoch=1, ts=now - 7200)
+        conn.execute(
+            "INSERT INTO media(sha256,kind,dhash,rel_path,size,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("imgsha", "image", "0" * 16, "", 1, now, now),
+        )
+        conn.execute("INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid, "imgsha"))
+        self._fill_recent(10)
+        inbound = MediaItem(kind="image", local_path=src, sha256="different")
+        q = "路由器配置"
+        # hamming_cap=0 forces dist=1 to be REJECTED (below_threshold) while
+        # img_base=0.9844 stays far above the admitted text score (~0.87).
+        # On the buggy code max() lifts the text score to 0.9844.
+        with mock.patch.object(self.rec.config, "recall_image_hamming", 0), \
+             mock.patch.object(self.ms, "hamming_hex", lambda a, b: 1), \
+             mock.patch.object(self.ms, "fts_trigram_available", lambda: True):
+            _, snap1 = self._recall(q, fts=True)
+            base_score = next(
+                c["final_score"] for c in snap1["candidates"] if c["id"] == tid)
+            self.rec.memory_context_provider(
+                PromptContext(user_text=q, backend="agy", media_items=[inbound]))
+            snap2 = self.rec.get_last_recall()
+        merged = next(c["final_score"] for c in snap2["candidates"] if c["id"] == tid)
+        self.assertEqual(merged, base_score)
+        self.assertTrue(all(c["final_score"] < 0.95 for c in snap2["candidates"]))
+
+    def test_max_items_and_tail_deadline_diagnostics_consistent(self):
+        """Reviewer #4 / oracle S2: reason=max_items at the top level, and a
+        deadline that expires after formatting marks all candidates deadline."""
+        from wechatbridge.prompting import PromptContext
+        self._clear()
+        self._insert("路由器配置", "回复", epoch=1, ts=time.time() - 7200)
+        self._fill_recent(10)
+        with mock.patch.object(self.rec.config, "recall_max_items", 0):
+            blk, snap = self._recall("路由器配置", fts=True)
+        self.assertIsNone(blk)
+        self.assertEqual(snap["reason"], "max_items")
+        # Deadline expiring right after _format_block -> candidates marked.
+        orig_format = self.rec._format_block
+
+        def expire_on_format(cands, deadline):
+            result = orig_format(cands, deadline)
+            deadline.end = 0.0
+            return result
+
+        with mock.patch.object(self.rec, "_format_block", side_effect=expire_on_format), \
+             mock.patch.object(self.ms, "fts_trigram_available", lambda: True):
+            blk2 = self.rec.memory_context_provider(
+                PromptContext(user_text="路由器配置", backend="agy"))
+            snap2 = self.rec.get_last_recall()
+        self.assertIsNone(blk2)
+        self.assertEqual(snap2["reason"], "deadline")
+        self.assertTrue(snap2["candidates"])
+        self.assertTrue(all(not c["admitted"] for c in snap2["candidates"]))
+        self.assertTrue(all(c["reject_reason"] == "deadline" for c in snap2["candidates"]))
 
     async def test_e2e_fake_agy_without_new_recalls_after_recent_window(self):
         """§2 case 10a: real process_message + fake agy, NEVER send /new."""

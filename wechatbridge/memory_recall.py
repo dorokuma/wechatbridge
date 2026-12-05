@@ -179,6 +179,8 @@ def _analyze_query(text: str) -> tuple[int, list[str], list[tuple[str, tuple[int
         selected: list[tuple[int, str, tuple[int, ...], int]] = []
         remaining = _MAX_QUERY_TERMS
         for tier in (4, 3, 2, 1):
+            if remaining <= 0:  # earlier tiers already filled the 24-term cap
+                break
             bucket = [c for c in candidates if c[3] == tier]
             if not bucket:
                 continue
@@ -255,11 +257,11 @@ def _build_window(conn: sqlite3.Connection, epoch: int, excl_turns: int,
     """Build scalar-parameter SQL predicates for qualified / excluded pools.
 
     The current-epoch recent window is ``within the last K turns OR within M
-    minutes``. The M-minute bound is pushed into SQL (one scalar cutoff); the
-    K-turn bound is applied in memory via the exact recent-id set, which is
-    both cheaper and exact (SQL ``ts DESC`` ties cannot silently drop a turn).
-    Every predicate uses only scalar parameters, so large K cannot expand the
-    statement or starve same-epoch history outside the window.
+    minutes``. Both bounds are pushed into SQL as pure scalars (no
+    ``NOT IN (?, ...)`` expansion): ``recent_rows`` is the ``ts DESC, id DESC
+    LIMIT K`` prefix, so its last row is the K-th newest turn and gives an
+    exact ``(ts, id)`` tuple bound. This keeps the LIMIT 32 candidate pool from
+    being starved by recent in-window hits (oracle M1 / reviewer #2).
     """
     cutoff = now - excl_minutes * 60.0
     recent_rows: list[tuple] = []
@@ -271,24 +273,50 @@ def _build_window(conn: sqlite3.Connection, epoch: int, excl_turns: int,
         ).fetchall()
     recent_ids = {int(r[0]) for r in recent_rows}
 
-    if excl_minutes > 0:
-        qualified = "(epoch < ? OR ts < ?)"
-        qargs = [epoch, cutoff]
-        excluded = "(epoch >= ? AND ts >= ?)"
-        eargs = [epoch, cutoff]
-    else:
-        # With no time bound the recent set is exactly the top-K ids; SQL
-        # cannot express that with scalar params, so fetch all candidates and
-        # filter in memory (still bounded by LIMIT in _text_candidates).
+    has_k = excl_turns > 0
+    has_m = excl_minutes > 0
+    if not has_k and not has_m:
+        # No exclusion window: every history is qualified; no diagnostic pool.
         qualified, qargs = "", []
         excluded, eargs = "", []
+    elif has_k and len(recent_rows) < excl_turns:
+        # Fewer than K current-epoch turns exist: the whole current epoch is
+        # inside the window, only prior epochs can qualify.
+        qualified, qargs = "(t.epoch < ?)", [epoch]
+        excluded, eargs = "(t.epoch >= ?)", [epoch]
+    else:
+        # Current-epoch qualified condition = older than BOTH active bounds.
+        # has_k here means the K-th newest turn exists (recent_rows[-1]);
+        # has_m means a minute cutoff exists.
+        if has_m and has_k:
+            k_id, k_ts = int(recent_rows[-1][0]), float(recent_rows[-1][1])
+            if cutoff <= k_ts:
+                # Minute bound is at least as old as the K bound.
+                cur_q, cur_qa = "t.ts < ?", [cutoff]
+            else:
+                cur_q, cur_qa = (
+                    "(t.ts < ? OR (t.ts = ? AND t.id < ?))",
+                    [k_ts, k_ts, k_id],
+                )
+        elif has_m:
+            cur_q, cur_qa = "t.ts < ?", [cutoff]
+        else:  # has_k only
+            k_id, k_ts = int(recent_rows[-1][0]), float(recent_rows[-1][1])
+            cur_q, cur_qa = (
+                "(t.ts < ? OR (t.ts = ? AND t.id < ?))",
+                [k_ts, k_ts, k_id],
+            )
+        qualified = "(t.epoch < ? OR " + cur_q + ")"
+        qargs = [epoch] + cur_qa
+        excluded = "(t.epoch >= ? AND NOT (" + cur_q + "))"
+        eargs = [epoch] + cur_qa
 
     def _is_excluded_recent(tid: int, ts: float, ep: int) -> bool:
         if ep < epoch:
             return False
-        if tid in recent_ids:
+        if has_k and tid in recent_ids:
             return True
-        if excl_minutes > 0 and (now - ts) <= excl_minutes * 60.0:
+        if has_m and ts >= cutoff:  # inclusive, mirrors SQL ts < cutoff
             return True
         return False
 
@@ -361,7 +389,7 @@ def _text_candidates(conn: sqlite3.Connection, terms: list[str],
         for t in terms:
             escaped = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             like_parts.append(
-                "(user_text LIKE ? ESCAPE '\\' OR reply_text LIKE ? ESCAPE '\\')"
+                "(t.user_text LIKE ? ESCAPE '\\' OR t.reply_text LIKE ? ESCAPE '\\')"
             )
             like_args.extend([f"%{escaped}%", f"%{escaped}%"])
         where = "(" + " OR ".join(like_parts) + ")"
@@ -372,8 +400,8 @@ def _text_candidates(conn: sqlite3.Connection, terms: list[str],
         args.append(limit)
         try:
             return conn.execute(
-                "SELECT id, ts, epoch, user_text, reply_text, 0.0 FROM turns "
-                "WHERE " + where + " ORDER BY " + like_order + " LIMIT ?",
+                "SELECT t.id, t.ts, t.epoch, t.user_text, t.reply_text, 0.0 "
+                "FROM turns t WHERE " + where + " ORDER BY t.ts DESC LIMIT ?",
                 args,
             ).fetchall()
         except sqlite3.Error:
@@ -404,15 +432,16 @@ def _text_candidates(conn: sqlite3.Connection, terms: list[str],
             # last K current-epoch turns) is demoted into the diagnostic pool
             # instead of being dropped, so /recall last can explain it.
             excluded_recent = win["is_excluded"](tid, ts, ep)
-            if not is_diag and excluded_recent:
-                is_diag = True
+            # Per-row flag only: never overwrite the pool-level is_diag, or a
+            # single recent hit would poison every later qualified old row.
+            row_is_diag = is_diag or excluded_recent
             combined = f"{user_text}\n{reply_text}".lower()
             covered = _compute_char_coverage(span_terms, combined)
             ratio = covered / total_effective if total_effective > 0 else 0.0
             rank = (abs(float(raw)) / b_max) if b_max > 0 else 0.0
             char_bonus = min(1.0, covered / 8.0)
             base = min(1.0, 0.55 * ratio + 0.35 * char_bonus + 0.10 * rank)
-            if is_diag:
+            if row_is_diag:
                 admitted, reject = False, "excluded_recent"
             else:
                 admitted = covered >= _MIN_COVERED_CHARS and ratio >= min_coverage
@@ -429,6 +458,10 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, win: dict,
     """Find historical images via exact sha / dHash with recent-window gating."""
     out: list[dict] = []
     hamming_cap = int(getattr(config, "recall_image_hamming", 6))
+    # Bound the all-media scan: ORDER BY t.ts DESC + LIMIT keeps the newest
+    # 2000 linked rows, so exact-sha / low-dHash matches cannot be starved by
+    # an unbounded join on very large libraries (oracle S3).
+    img_limit = 2000
     for item in ctx.media_items:
         if dl.expired():
             break
@@ -445,7 +478,10 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, win: dict,
             "SELECT m.sha256, m.dhash, m.rel_path, t.id, t.ts, t.epoch, "
             "t.user_text, t.reply_text "
             "FROM media m JOIN turn_media tm ON tm.sha256 = m.sha256 "
-            "JOIN turns t ON t.id = tm.turn_id ORDER BY t.ts DESC"
+            "JOIN turns t ON t.id = tm.turn_id "
+            "WHERE (m.sha256 = ? OR m.dhash != '') "
+            "ORDER BY t.ts DESC LIMIT ?",
+            (sha, img_limit),
         ).fetchall()
         for msha, dhash, rel_path, tid, ts, tep, user_text, reply_text in rows:
             if dl.expired():
@@ -453,7 +489,7 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, win: dict,
             dist = 0 if (sha and sha == msha) else (
                 store.hamming_hex(inbound_hash, dhash) if inbound_hash and dhash else 65
             )
-            if dist > 16:
+            if dist > max(16, hamming_cap):
                 continue
             if dist <= hamming_cap:
                 excluded = win["is_excluded"](tid, ts, tep)
@@ -605,7 +641,11 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
                 float(prev.get("coverage_ratio", 0.0)),
                 float(c.get("coverage_ratio", 0.0)),
             )
-            prev["final_score"] = max(prev["final_score"], c["final_score"])
+            # Merge ordering score by admission state (reviewer #3): a rejected
+            # image's high img_base must not lift an already-admitted text hit;
+            # only take max when both sides share the same admission state.
+            if prev["admitted"] == c["admitted"]:
+                prev["final_score"] = max(prev["final_score"], c["final_score"])
             prev["score"] = prev["final_score"]
 
         evaluated = list(cands.values())
@@ -620,7 +660,18 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             c["reject_reason"] = "max_items"
 
         block_text = _format_block(selected, dl)
-        injected = [c for c in selected if c["admitted"]]
+        # Final deadline check BEFORE snapshotting diagnostics: if time ran
+        # out (possibly after _format_block), every still-admitted candidate
+        # must be marked `deadline` so /recall last never shows "admitted"
+        # alongside a top-level `deadline` reason (reviewer #4 / oracle S2).
+        if dl.expired():
+            for c in selected:
+                if c["admitted"]:
+                    c["admitted"] = False
+                    c["reject_reason"] = "deadline"
+            injected = []
+        else:
+            injected = [c for c in selected if c["admitted"]]
 
         top = sorted(
             evaluated,
@@ -644,14 +695,13 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
                 _last_recall["reason"] = "excluded_recent"
             elif "below_coverage" in rejects:
                 _last_recall["reason"] = "below_coverage"
+            elif "max_items" in rejects:
+                _last_recall["reason"] = "max_items"
             else:
                 _last_recall["reason"] = "below_threshold"
             return None
         if not block_text:
             _last_recall["reason"] = "empty_budget"
-            return None
-        if dl.expired():
-            _last_recall["reason"] = "deadline"
             return None
 
         _last_recall["injected"] = True
