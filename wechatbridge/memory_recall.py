@@ -459,8 +459,11 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, win: dict,
     out: list[dict] = []
     hamming_cap = int(getattr(config, "recall_image_hamming", 6))
     # Bound the all-media scan: ORDER BY t.ts DESC + LIMIT keeps the newest
-    # 2000 linked rows, so exact-sha / low-dHash matches cannot be starved by
-    # an unbounded join on very large libraries (oracle S3).
+    # 2000 linked rows, so low-dHash matches cannot be starved by an unbounded
+    # join on very large libraries (oracle S3). An EXACT sha256 lookup is a
+    # separate primary-key probe and must never be subject to that scan limit:
+    # otherwise a re-sent old image (>2000 newer linked rows) is silently
+    # dropped from recall (reviewer N1). Merge both result sets below.
     img_limit = 2000
     for item in ctx.media_items:
         if dl.expired():
@@ -474,15 +477,42 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, win: dict,
         )
         if not sha and not inbound_hash:
             continue
-        rows = conn.execute(
+        select_sql = (
             "SELECT m.sha256, m.dhash, m.rel_path, t.id, t.ts, t.epoch, "
             "t.user_text, t.reply_text "
             "FROM media m JOIN turn_media tm ON tm.sha256 = m.sha256 "
             "JOIN turns t ON t.id = tm.turn_id "
-            "WHERE (m.sha256 = ? OR m.dhash != '') "
-            "ORDER BY t.ts DESC LIMIT ?",
-            (sha, img_limit),
+        )
+        rows: list[tuple] = []
+        seen: set[tuple] = set()
+        if sha:
+            # Exact primary-key hit, independent of img_limit — never
+            # starved by newer rows even in very large libraries.
+            exact = conn.execute(
+                select_sql +
+                "WHERE m.sha256 = ? ORDER BY t.ts DESC LIMIT 32",
+                (sha,),
+            ).fetchall()
+            for row in exact:
+                rows.append(row)
+                seen.add((int(row[3]), row[0]))
+        # Approximate dHash scan, bounded and excluding rows already returned
+        # by the exact probe (dedup on (turn_id, sha256)).
+        if sha:
+            approx_where = "WHERE m.dhash != '' AND m.sha256 != ? "
+            approx_args: list = [sha, img_limit]
+        else:
+            approx_where = "WHERE m.dhash != '' "
+            approx_args = [img_limit]
+        approx = conn.execute(
+            select_sql + approx_where + "ORDER BY t.ts DESC LIMIT ?",
+            approx_args,
         ).fetchall()
+        for row in approx:
+            key = (int(row[3]), row[0])
+            if key not in seen:
+                rows.append(row)
+                seen.add(key)
         for msha, dhash, rel_path, tid, ts, tep, user_text, reply_text in rows:
             if dl.expired():
                 break
@@ -619,6 +649,9 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
                 cands[c["id"]] = c
                 continue
             # Dual hit: raise final score but never decay twice (reviewer #8a).
+            # Snapshot the pre-merge admission state before it is overwritten
+            # below, so score merging can compare like-for-like (D1).
+            prev_admitted = prev["admitted"]
             admitted = prev["admitted"] or c["admitted"]
             reasons = [
                 r for r, ok in ((prev["reason"], prev["admitted"]),
@@ -641,11 +674,14 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
                 float(prev.get("coverage_ratio", 0.0)),
                 float(c.get("coverage_ratio", 0.0)),
             )
-            # Merge ordering score by admission state (reviewer #3): a rejected
-            # image's high img_base must not lift an already-admitted text hit;
-            # only take max when both sides share the same admission state.
-            if prev["admitted"] == c["admitted"]:
+            # Merge ordering score by the ORIGINAL admission states (D1): a
+            # rejected image's high img_base must not lift an already-admitted
+            # text hit. When states differ, an admitted side wins outright so
+            # its score is never diluted by a rejected companion.
+            if prev_admitted == c["admitted"]:
                 prev["final_score"] = max(prev["final_score"], c["final_score"])
+            elif c["admitted"]:
+                prev["final_score"] = c["final_score"]
             prev["score"] = prev["final_score"]
 
         evaluated = list(cands.values())
@@ -664,7 +700,9 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
         # out (possibly after _format_block), every still-admitted candidate
         # must be marked `deadline` so /recall last never shows "admitted"
         # alongside a top-level `deadline` reason (reviewer #4 / oracle S2).
-        if dl.expired():
+        # Sample once so the branch below and the reason resolution agree (D2).
+        timed_out = dl.expired()
+        if timed_out:
             for c in selected:
                 if c["admitted"]:
                     c["admitted"] = False
@@ -683,10 +721,14 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
 
         if not injected:
             rejects = {c["reject_reason"] for c in evaluated if c["reject_reason"]}
-            if "empty_budget" in rejects:
-                _last_recall["reason"] = "empty_budget"
-            elif dl.expired() or "deadline" in rejects:
+            # Strict reverse-stage priority (D2): deadline is terminal, then
+            # the later a pipeline stage rejected, the higher its precedence.
+            if timed_out or "deadline" in rejects:
                 _last_recall["reason"] = "deadline"
+            elif "empty_budget" in rejects:
+                _last_recall["reason"] = "empty_budget"
+            elif "max_items" in rejects:
+                _last_recall["reason"] = "max_items"
             elif not terms and not any(
                 getattr(m, "kind", "") == "image" for m in ctx.media_items
             ):
@@ -695,8 +737,6 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
                 _last_recall["reason"] = "excluded_recent"
             elif "below_coverage" in rejects:
                 _last_recall["reason"] = "below_coverage"
-            elif "max_items" in rejects:
-                _last_recall["reason"] = "max_items"
             else:
                 _last_recall["reason"] = "below_threshold"
             return None

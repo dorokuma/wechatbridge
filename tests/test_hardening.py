@@ -10088,6 +10088,44 @@ class TestV1181RecallFixes(unittest.IsolatedAsyncioTestCase):
         merged = next(c["final_score"] for c in snap2["candidates"] if c["id"] == tid)
         self.assertEqual(merged, base_score)
         self.assertTrue(all(c["final_score"] < 0.95 for c in snap2["candidates"]))
+        # Symmetric branch (D1): a rejected text (below_coverage) merged onto
+        # an admitted image (dist=hamming_cap) must not lift the image score.
+        self._clear()
+        conn.execute("DELETE FROM turn_media")
+        conn.execute("DELETE FROM media")
+        tid2 = self._insert("路由器配置", "回复", epoch=1, ts=now - 7200)
+        conn.execute(
+            "INSERT INTO media(sha256,kind,dhash,rel_path,size,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("imgsha", "image", "f" * 16, "", 1, now, now),
+        )
+        conn.execute("INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid2, "imgsha"))
+        self._fill_recent(10)
+        q_low = "路由器配置"
+        # Raise min coverage so the text hit is REJECTED (below_coverage) at a
+        # high score (0.869), while the image is ADMITTED at dist=20 (0.687).
+        with mock.patch.object(self.ms, "fts_trigram_available", lambda: True), \
+             mock.patch.object(self.rec, "_MIN_COVERAGE_RATIO", 1.5):
+            self.rec.memory_context_provider(
+                PromptContext(user_text=q_low, backend="agy"))
+            snap_t = self.rec.get_last_recall()
+        text_row = next(c for c in snap_t["candidates"] if c["id"] == tid2)
+        self.assertFalse(text_row["admitted"])
+        self.assertEqual(text_row["reject_reason"], "below_coverage")
+        with mock.patch.object(self.rec.config, "recall_image_hamming", 20), \
+             mock.patch.object(self.ms, "hamming_hex", lambda a, b: 20), \
+             mock.patch.object(self.ms, "fts_trigram_available", lambda: True), \
+             mock.patch.object(self.rec, "_MIN_COVERAGE_RATIO", 1.5):
+            self.rec.memory_context_provider(
+                PromptContext(user_text=q_low, backend="agy", media_items=[inbound]))
+            snap_i = self.rec.get_last_recall()
+        img_row = next(c for c in snap_i["candidates"] if c["id"] == tid2)
+        # D1: the rejected text's higher score must NOT lift the admitted
+        # image. Before the fix the pre-overwrite state was lost, so max()
+        # wrongly raised the image to the text's 0.869.
+        self.assertTrue(img_row["admitted"], snap_i)
+        self.assertEqual(img_row["final_score"], 0.687, snap_i)
+        self.assertLess(img_row["final_score"], text_row["final_score"])
 
     def test_max_items_and_tail_deadline_diagnostics_consistent(self):
         """Reviewer #4 / oracle S2: reason=max_items at the top level, and a
@@ -10100,7 +10138,23 @@ class TestV1181RecallFixes(unittest.IsolatedAsyncioTestCase):
             blk, snap = self._recall("路由器配置", fts=True)
         self.assertIsNone(blk)
         self.assertEqual(snap["reason"], "max_items")
+        # Recent same-topic distractor must not steal the top-level reason:
+        # max_items (later stage) outranks excluded_recent (D2).
+        self._clear()
+        self._insert("路由器配置又出问题了", "回复", epoch=1, ts=time.time() - 60)
+        self._insert("路由器配置", "回复", epoch=1, ts=time.time() - 7200)
+        self._fill_recent(10)  # pushes the old hit out of the recent window
+        with mock.patch.object(self.rec.config, "recall_max_items", 0), \
+             mock.patch.object(self.ms, "fts_trigram_available", lambda: True):
+            blk_n, snap_n = self._recall("路由器配置", fts=True)
+        self.assertIsNone(blk_n)
+        self.assertEqual(snap_n["reason"], "max_items", snap_n)
+        self.assertIn("excluded_recent",
+                      {c["reject_reason"] for c in snap_n["candidates"]})
         # Deadline expiring right after _format_block -> candidates marked.
+        self._clear()
+        self._insert("路由器配置", "回复", epoch=1, ts=time.time() - 7200)
+        self._fill_recent(10)
         orig_format = self.rec._format_block
 
         def expire_on_format(cands, deadline):
@@ -10118,6 +10172,79 @@ class TestV1181RecallFixes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(snap2["candidates"])
         self.assertTrue(all(not c["admitted"] for c in snap2["candidates"]))
         self.assertTrue(all(c["reject_reason"] == "deadline" for c in snap2["candidates"]))
+
+    def test_exact_sha256_not_starved_by_scan_limit(self):
+        """N1: an exact-sha re-send of an old image must be found even when
+        more than ``img_limit`` newer linked rows exist. The exact probe is
+        independent of the bounded dHash scan (mock the scan limit to 3)."""
+        from PIL import Image
+        from wechatbridge.media import MediaItem
+        from wechatbridge.prompting import PromptContext
+        now = time.time()
+
+        def _mkimg(color, name):
+            path = os.path.join(self.td.name, name)
+            Image.new("RGB", (32, 32), color).save(path)
+            return path
+
+        old_img = _mkimg((10, 10, 10), "old.png")
+        old_sha = self.ms.sha256_file(old_img)
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (now - 100000, 1, "旧图", "回复"),
+        )
+        old_tid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO media(sha256,kind,dhash,rel_path,size,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (old_sha, "image", self.ms.compute_image_dhash(old_img), "", 1, now, now),
+        )
+        conn.execute(
+            "INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (old_tid, old_sha))
+        for i in range(4):  # 4 newer random images; scan limit is 3
+            path = _mkimg((200 + i * 10, 30, 40), f"new{i}.png")
+            sha = self.ms.sha256_file(path)
+            conn.execute(
+                "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                (now - 100 + i, 1, f"新图{i}", "回复"),
+            )
+            tid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO media(sha256,kind,dhash,rel_path,size,first_seen,last_used) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (sha, "image", self.ms.compute_image_dhash(path), "", 1, now, now),
+            )
+            conn.execute(
+                "INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid, sha))
+        self._fill_recent(10)
+        inbound = MediaItem(kind="image", local_path=old_img, sha256=old_sha)
+
+        class _LimitedConn:
+            """Shrink only the dHash scan LIMIT; exact-sha probe untouched."""
+            def __init__(self, real):
+                self._real = real
+
+            def execute(self, sql, args=()):
+                if "LIMIT ?" in sql and "m.dhash != ''" in sql:
+                    args = tuple(args[:-1]) + (3,)
+                return self._real.execute(sql, args)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        limited = _LimitedConn(conn)
+        with mock.patch.object(self.ms, "get_connection", lambda *a, **k: limited), \
+             mock.patch.object(self.rec.config, "recall_image_hamming", 6):
+            blk = self.rec.memory_context_provider(
+                PromptContext(user_text="", backend="agy", media_items=[inbound]))
+            snap = self.rec.get_last_recall()
+        self.assertIsNotNone(blk, snap)
+        found = next(
+            (c for c in snap["candidates"] if c["id"] == old_tid), None)
+        self.assertIsNotNone(found, snap)
+        self.assertTrue(found["admitted"], snap)
+        self.assertEqual(found["reason"], "同一张图片", snap)
 
     async def test_e2e_fake_agy_without_new_recalls_after_recent_window(self):
         """§2 case 10a: real process_message + fake agy, NEVER send /new."""
