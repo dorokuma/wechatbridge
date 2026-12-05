@@ -10472,6 +10472,95 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
             for oid in py_scores:
                 self.assertLess(abs(cache_hits[oid] - py_scores[oid]), 1e-5)
 
+    def test_bounded_load_keeps_newest_rows_and_preload_upserts(self):
+        """Falsifier should-fix #2: a bounded cache must keep the NEWEST rows
+        (not the oldest prefix), and rows upserted before the first load must
+        survive truncation instead of being cut off.
+        """
+        db = os.path.join(self.td.name, "newest.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        dim = 4
+        model = "newest-model"
+        key = (os.path.abspath(db), "turn", model, dim)
+
+        def seed(oid, vec, created):
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+                "VALUES('turn',?,?,?,?,?)",
+                (oid, model, dim, self.me.pack_f32(vec, dim), created),
+            )
+
+        seed("old", [1.0, 0.0, 0.0, 0.0], 1)
+        seed("mid", [0.0, 1.0, 0.0, 0.0], 2)
+        seed("new", [0.0, 0.0, 1.0, 0.0], 3)
+        # (a) newest max_rows=2 rows are kept; the oldest is evicted.
+        cache = self.mv.VectorIndexCache(max_rows=2)
+        hits = dict(cache.search_top_k(key, [0.0, 0.0, 1.0, 0.0], k=10, conn=conn))
+        self.assertIn("new", hits)
+        self.assertNotIn("old", hits)
+        # (b) an id upserted BEFORE the first search survives truncation.
+        cache2 = self.mv.VectorIndexCache(max_rows=2)
+        cache2.upsert_embedding(key, "fresh", [0.0, 0.0, 0.0, 1.0])
+        hits2 = dict(cache2.search_top_k(key, [0.0, 0.0, 0.0, 1.0], k=10, conn=conn))
+        self.assertIn("fresh", hits2, "preloaded upsert must not be truncated away")
+        self.assertGreater(hits2["fresh"], 0.99)
+
+    def test_stale_snapshot_does_not_override_concurrent_upsert(self):
+        """Falsifier should-fix #3: if the same id is upserted with a newer
+        vector while _load_from_db's fetchall is in flight, the preloaded
+        upsert must win over the stale DB BLOB.
+        """
+        db = os.path.join(self.td.name, "race.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        dim = 4
+        model = "race-model"
+        key = (os.path.abspath(db), "turn", model, dim)
+        conn.execute(
+            "INSERT OR REPLACE INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+            "VALUES('turn','id1',?,?,?,10)",
+            (model, dim, self.me.pack_f32([1.0, 0.0, 0.0, 0.0], dim)),
+        )
+        cache = self.mv.VectorIndexCache(max_rows=64)
+        me_mod = self.me
+
+        class CursorProxy:
+            def __init__(self, cur, on_fetch):
+                self._cur, self._on_fetch = cur, on_fetch
+
+            def fetchall(self):
+                rows = self._cur.fetchall()
+                self._on_fetch()
+                return rows
+
+            def fetchone(self):
+                return self._cur.fetchone()
+
+        class ConnProxy:
+            def __init__(self):
+                self.did = False
+
+            def execute(self, sql, *args, **kwargs):
+                cur = conn.execute(sql, *args, **kwargs)
+                if "ORDER BY created DESC" in sql and not self.did:
+                    self.did = True
+
+                    def on_fetch():
+                        conn.execute(
+                            "UPDATE embeddings SET vec=? WHERE owner_id='id1'",
+                            (me_mod.pack_f32([0.0, 1.0, 0.0, 0.0], dim),),
+                        )
+                        cache.upsert_embedding(key, "id1", [0.0, 1.0, 0.0, 0.0])
+
+                    return CursorProxy(cur, on_fetch)
+                return cur
+
+        proxy = ConnProxy()
+        hits = dict(cache.search_top_k(key, [0.0, 1.0, 0.0, 0.0], k=10, conn=proxy))
+        self.assertGreater(hits.get("id1", 0.0), 0.99,
+                           "the concurrent upsert's newer vector must win")
+
     def test_upsert_then_search_sees_db_history_and_incremental_rows(self):
         """reviewer #2: upsert-before-first-search must NOT skip _load_from_db,
         and incremental upserts must not corrupt the numpy-free vectors."""
@@ -10839,6 +10928,106 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
         # No double decay: both rows have identical ts, so their single decay
         # factor is identical; the difference comes purely from RRF fusion.
 
+    def test_unadmitted_fuzzy_vector_does_not_lift_weak_keywords(self):
+        """Falsifier fatal #1: unadmitted fuzzy vectors must NOT enter RRF.
+
+        With rerank off and the default recall_max_items=3, three weak
+        keyword hits each carrying a cosine=0.64 fuzzy (unadmitted) vector
+        must not score 1.0 and squeeze a stronger pure-keyword hit out of the
+        injected block.
+        """
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        # One high-coverage pure-keyword hit (no vector) + three weak hits
+        # each carrying a fuzzy-zone vector.
+        strong = self._insert("路由器配置又出问题了完全一致", "精确回复")
+        weak = [
+            self._insert("路由器配置甲", "弱回复甲"),
+            self._insert("路由器配置乙", "弱回复乙"),
+            self._insert("路由器配置丙", "弱回复丙"),
+        ]
+        for tid in weak:
+            self._seed_embedding("turn", tid, [1.0] + [0.0] * 7)
+        self._fill_recent(10)
+        self._enable_vector(0.64, rerank=False)
+        blk = self.rec.memory_context_provider(
+            self.PromptContext(user_text="路由器配置又出问题了完全一致", backend="agy"))
+        self.assertIsNotNone(blk)
+        self.assertIn("精确回复", blk.text, "strong keyword hit must survive top-3")
+        snap = self.rec.get_last_recall()
+        strong_row = next(c for c in snap["candidates"] if c["turn_id"] == strong)
+        self.assertTrue(strong_row["admitted"], strong_row)
+
+    def test_tail_deadline_restores_truncated_keyword_not_vector(self):
+        """Falsifier should-fix #1: a locked-in keyword squeezed out of the
+        truncated selected set by a higher-scoring vector must be restored
+        when that vector is dropped for a late deadline.
+        """
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        kw = self._insert(
+            "唯一关键词路由器配置又出问题了", "关键词回复",
+            ts=time.time() - 400 * 86400,  # much older
+        )
+        vec = self._insert("完全无关的高分向量句子", "向量回复")
+        self._seed_embedding("turn", vec, [1.0] + [0.0] * 7)
+        self._fill_recent(10)
+        self._enable_vector(0.90, rerank=False)
+        # Trip the deadline only AFTER vector candidates have been collected,
+        # and shrink recall_max_items to 1 so the vector occupies the sole slot.
+        real_candidates = self.rec._vector_candidates
+        real_expired = self.rec._Deadline.expired
+        state = {"expired": False}
+
+        def cond_expired(dl):
+            return state["expired"] or real_expired(dl)
+
+        def candidates_then_expire(*a, **k):
+            result = real_candidates(*a, **k)
+            state["expired"] = True
+            return result
+
+        with mock.patch.object(self.rec.config, "recall_max_items", 1, create=True), \
+             mock.patch.object(self.rec, "_vector_candidates", side_effect=candidates_then_expire), \
+             mock.patch.object(self.rec._Deadline, "expired", cond_expired):
+            blk = self.rec.memory_context_provider(
+                self.PromptContext(user_text="唯一关键词路由器配置又出问题了", backend="agy"))
+        self.assertIsNotNone(blk, "locked-in keyword must be restored, not lost to deadline")
+        self.assertIn("关键词回复", blk.text)
+        snap = self.rec.get_last_recall()
+        kw_row = next(c for c in snap["candidates"] if c["turn_id"] == kw)
+        self.assertTrue(kw_row["admitted"], kw_row)
+
+    def test_no_numpy_vector_hits_use_bounded_owner_filtered_scan(self):
+        """Reviewer should-fix #3: no-numpy _vector_hits must go through the
+        bounded (limit=512) python_candidates with owner_type filtering.
+        """
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        tid = self._insert("目标句", "回复")
+        self._seed_embedding("turn", tid, [1.0] + [0.0] * 7)
+        win = {"is_excluded": lambda tid_, ts, ep: False}
+        calls = []
+        real_pc = self.mv.python_candidates
+
+        def spy(conn, model, dim, explicit_ids=None, limit=512, owner_type=None):
+            calls.append((owner_type, limit))
+            return real_pc(conn, model, dim, explicit_ids, limit, owner_type)
+
+        out, fuzzy = {}, []
+        with mock.patch.object(self.mv, "_get_np", lambda: None), \
+             mock.patch.object(self.mv, "python_candidates", side_effect=spy):
+            self.rec._vector_hits(
+                self._conn(), [1.0] + [0.0] * 7, "turn", "fake-model", 8,
+                win, time.time(), 90.0, "text_text", time.monotonic() + 5.0,
+                fuzzy, out,
+            )
+        self.assertTrue(calls, "_vector_hits must call python_candidates on no-numpy path")
+        self.assertTrue(all(ot == "turn" and lim == 512 for ot, lim in calls), calls)
+        self.assertIn(tid, out)
+
     def test_keyword_locked_in_survives_vector_timeout(self):
         """O-4: vector failure keeps the keyword result (never empty)."""
         self._insert("路由器配置又出问题了", "回复")
@@ -11115,6 +11304,40 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             conn.execute("SELECT COUNT(*) FROM embeddings WHERE owner_type='turn'").fetchone()[0], 0
         )
+
+    def test_non_image_attachment_never_embeds_image(self):
+        """Reviewer should-fix #2: a kind='file' attachment must archive +
+        record in turn_media as usual, but must never call embed_image.
+        """
+        from wechatbridge.media import MediaItem
+        # Create a small file artifact to attach as kind='file'.
+        fp = os.path.join(self.td.name, "notes.txt")
+        with open(fp, "wb") as f:
+            f.write(b"just some notes\n")
+        calls = {"image": 0}
+
+        class SpyEmbedder:
+            model_id = "wave3-model"
+            dim = 4
+            supports_image = True
+
+            def embed_text(self, texts, timeout_s=None):
+                return [[0.25, 0.25, 0.25, 0.25] for _ in texts]
+
+            def embed_image(self, path, mime, timeout_s=None):
+                calls["image"] += 1
+                return [0.25, 0.25, 0.25, 0.25]
+
+        item = MediaItem(kind="file", local_path=fp, mime="text/plain")
+        with mock.patch.object(self.me, "get_embedder", lambda: SpyEmbedder()):
+            self.mem._ingest_turn_sync(self._payload(media=(item,)))
+        conn = self._conn()
+        # The file is still archived and linked; only embed_image is skipped.
+        self.assertGreaterEqual(
+            conn.execute("SELECT COUNT(*) FROM media WHERE kind='file'").fetchone()[0], 1)
+        self.assertGreaterEqual(
+            conn.execute("SELECT COUNT(*) FROM turn_media").fetchone()[0], 1)
+        self.assertEqual(calls["image"], 0, "non-image attachments must not call embed_image")
 
     def test_reindex_stop_interrupts(self):
         """/memory reindex stop signals the active job, and start obeys gate."""
@@ -11462,35 +11685,64 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
                 "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
                 (time.time() - 5 + i * 0.01, 1, f"近期噪声{i}", "回"),
             )
-        # text->image: an inbound TEXT query embeds to a vector whose cosine
-        # against the ARCHIVED MEDIA vector is 0.81. Cross threshold is 0.40
-        # (high) so the media-linked turn is admitted via owner_type='media'.
-        self._seed_cross_vec("media", sha, 0.81)
+        # text->image: the query has ZERO word overlap with the historical
+        # sentence ("一张纯红色的图片"), so the keyword path cannot admit it.
+        # cosine 0.42 lands in [0.40, 0.58): only the cross-modal vector path
+        # (high=0.40) can directly admit the media-linked turn. This guards
+        # against the old false-green where "红色的图片" was a 100% substring.
+        self._seed_cross_vec("media", sha, 0.42)
         self.rec.invalidate_vector_state()
-        self._enable_vector_wave3(0.81)
+        self._enable_vector_wave3(0.42)
         with mock.patch.object(self.rec.config, "memory_enabled", True), \
              mock.patch.object(self.rec.config, "recall_min_coverage", 0.99, create=True), \
              mock.patch.object(self.rec.config, "recall_vec_cross_high", 0.40, create=True), \
              mock.patch.object(self.rec.config, "recall_vec_cross_low", 0.33, create=True), \
              mock.patch.object(self.rec, "get_session_dir", lambda: self.session):
             blk = self.rec.memory_context_provider(
-                PromptContext(user_text="红色的图片", backend="agy"))
+                PromptContext(user_text="夕阳暖色调", backend="agy"))
         self.assertIsNotNone(blk, "text->image cross-modal recall must hit")
         self.assertIn("可能相关的历史", blk.text)
+        snap = self.rec.get_last_recall()
+        self.assertTrue(any(
+            c.get("modality") == "cross" and c.get("admitted") is True
+            for c in snap["candidates"]
+        ), "text->image must be admitted via the cross-modal vector path: %r" % (
+            snap["candidates"],))
 
-        # image->text: an INBOUND image embeds to the query vector, whose
-        # cosine against a TURN vector is 0.81 -> direct admit via 'turn'.
+        # image->text: an INBOUND image whose dHash is >6 from the archived
+        # image (so dHash cannot admit it), embedding to cosine 0.42 against a
+        # TURN vector -> admitted solely via the cross-modal vector path.
         self.rec.invalidate_vector_state()
         self._conn().execute("DELETE FROM embeddings")
-        self._seed_cross_vec("turn", tid, 0.81)
-        self._enable_vector_wave3(0.81)
-        inbound = MediaItem(kind="image", local_path=src, sha256=sha)
+        self._seed_cross_vec("turn", tid, 0.42)
+        self._enable_vector_wave3(0.42)
+        # A non-uniform checkerboard gives a dHash far from a solid-color image.
+        inbound_img = Image.new("RGB", (32, 32), (255, 255, 255))
+        px = inbound_img.load()
+        for yy in range(32):
+            for xx in range(32):
+                px[xx, yy] = (0, 0, 0) if (xx // 4 + yy // 4) % 2 else (255, 255, 255)
+        inbound_src = os.path.join(self.td.name, "checker.png")
+        inbound_img.save(inbound_src, "PNG")
+        self.assertGreater(
+            self.ms.hamming_hex(
+                self.ms.compute_image_dhash(inbound_src),
+                self.ms.compute_image_dhash(src)), 6,
+            "inbound image must be visually distinct from the archived one",
+        )
+        inbound = MediaItem(kind="image", local_path=inbound_src, sha256="inbound-green")
         with mock.patch.object(self.rec.config, "memory_enabled", True), \
              mock.patch.object(self.rec, "get_session_dir", lambda: self.session):
             blk_img = self.rec.memory_context_provider(
                 PromptContext(user_text="", backend="agy", media_items=[inbound]))
         self.assertIsNotNone(blk_img, "image->text cross-modal recall must hit")
         self.assertIn("可能相关的历史", blk_img.text)
+        snap_img = self.rec.get_last_recall()
+        self.assertTrue(any(
+            c.get("modality") == "cross" and c.get("admitted") is True
+            for c in snap_img["candidates"]
+        ), "image->text must be admitted via the cross-modal vector path: %r" % (
+            snap_img["candidates"],))
 
         # Failure degradation: broken embedder -> keyword path still works.
         self._conn().execute(
@@ -11537,6 +11789,67 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
         ]
         for p in patches:
             p.start(); self.addCleanup(p.stop)
+
+
+class TestV1190ImageInlineFd(unittest.TestCase):
+    """Falsifier should-fix #4: _image_inline_data fd ownership."""
+
+    def setUp(self):
+        from wechatbridge import memory_embed as me
+        self.me = me
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+
+    def test_non_regular_file_does_not_leak_fd(self):
+        path = os.path.join(self.td.name, "a_dir")
+        os.makedirs(path)
+        before = set(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            self.assertIsNone(self.me._image_inline_data(path, "image/jpeg"))
+        after = set(os.listdir("/proc/self/fd"))
+        self.assertEqual(
+            len(after), len(before),
+            "non-regular files must not leak descriptors: %s -> %s" % (
+                sorted(before), sorted(after)),
+        )
+
+    def test_read_error_does_not_double_close_fd(self):
+        path = os.path.join(self.td.name, "img.png")
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n")
+        real_close = os.close
+        opened = []
+        close_calls = []
+        me_mod = self.me
+
+        class FakeFile:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                # fdopen(closefd=True) closes the fd when the with-body exits.
+                me_mod.os.close(opened[0])
+                return False
+
+            def read(self, n):
+                raise OSError("read boom")
+
+        def fake_fdopen(fd, mode, closefd=True):
+            opened.append(fd)
+            return FakeFile()
+
+        def counting_close(fd):
+            close_calls.append(fd)
+            return real_close(fd)
+
+        with mock.patch.object(me_mod.os, "fdopen", fake_fdopen), \
+             mock.patch.object(me_mod.os, "close", counting_close):
+            self.assertIsNone(self.me._image_inline_data(path, "image/png"))
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(
+            close_calls.count(opened[0]), 1,
+            "fd %d must be closed exactly once, got %r" % (opened[0], close_calls),
+        )
 
 
 if __name__ == "__main__":

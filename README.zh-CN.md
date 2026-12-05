@@ -115,10 +115,6 @@ wechatbridge
 - 召回媒体被暂存到 `<session_dir>/recall/`（0700、每轮覆盖、7 天清理、经 `@path` 清洗），供全部五个后端（agy / grok / codex / dsh / pig）读取；支持图片的后端收到 `@recall/...` 附件，dsh 只收到文字描述。
 - 中文召回采用重叠 trigram + 查询字符覆盖准入（覆盖 ≥4 字且覆盖率 ≥34%）；时间衰减只影响排序，绝不让陈旧但高度相关的记忆被埋没。`/recall last` 展示前 5 个候选（含被拒项及原因）供校准。
 - 记忆内容与媒体绝不写入 INFO 日志；快照通过在线 `VACUUM INTO` 生成（见 `deploy/memory-snapshot.py` 与 `deploy/hive-pull-memory-backup.sh`）。
-- 默认关闭：`WECHATBRIDGE_MEMORY=off` 时零行为变化，不注册 provider/hook、不创建 `memory/` 目录。此时 `/recall`、`/memory` 仍返回本地「未启用」提示，绝不转发给后端 LLM。
-- 召回**仅排除当前纪元最近 10 轮或 30 分钟内的轮次**（后端大概率仍持有上下文）；更早的同纪元历史以及 `/new`、`/clear` 之前的全部旧纪元历史均可召回——即使从未执行 `/new`，自动召回也能正常工作。
-- 中文召回采用重叠 trigram + 查询字符覆盖准入（覆盖 ≥4 字且覆盖率 ≥34%）；时间衰减只影响排序，绝不让陈旧但高度相关的记忆被埋没。`/recall last` 展示前 5 个候选（含被拒项及原因）供校准。
-- 记忆内容与媒体绝不写入 INFO 日志；快照通过在线 `VACUUM INTO` 生成（见 `deploy/memory-snapshot.py` 与 `deploy/hive-pull-memory-backup.sh`）。
 
 | 环境变量 | 默认值 | 含义 |
 |---|---|---|

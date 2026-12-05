@@ -664,7 +664,17 @@ def _vector_hits(
     if cache is None:
         cache = vector.VectorIndexCache()
         _vector_state.cache = cache
-    hits = cache.search_top_k(key, q_vec, k=16, conn=conn)
+    if vector._get_np() is None:
+        # numpy-free production path: bounded SQL scan (newest 512 rows of
+        # this owner type) + pure-Python cosine. Never load the whole 20000-row
+        # cache matrix and loop over it in Python (reviewer finding 3).
+        c_ids, c_blobs = vector.python_candidates(
+            conn, model, dim, owner_type=owner_type, limit=512,
+        )
+        hits = vector.python_cosine_top_k(q_vec, c_ids, c_blobs, dim, k=16)
+    else:
+        # numpy path keeps the matrix cache + lock-free matmul unchanged.
+        hits = cache.search_top_k(key, q_vec, k=16, conn=conn)
     low, high = _modality_thresholds(modality)
     for owner_id, cosine in hits:
         if time.monotonic() >= sub_deadline:
@@ -1238,7 +1248,12 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
                         prev["modality"] = vc["modality"]
                     if vc.get("rerank"):
                         prev["rerank"] = vc["rerank"]
-                    if vc.get("_rrf"):
+                    # Only an ADMITTED vector source may enter RRF. A fuzzy
+                    # vector left unadmitted (rerank off/NO/timeout) must not
+                    # lift a weak keyword hit above a stronger pure-keyword
+                    # result and squeeze it out of the default top-3. The
+                    # vector's other diagnostics are still retained above.
+                    if vc_admitted and vc.get("_rrf"):
                         prev.setdefault("_rrf", {}).update(vc["_rrf"])
                 # Three-way RRF re-scores ONLY when the vector path is active;
                 # the 'none' path above keeps its exact v1.18.1 scores.
@@ -1265,9 +1280,12 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
         # Keyword/dHash candidates locked in BEFORE vector/rerank/staging are
         # protected from a deadline that expires during those optional steps
         # (oracle O-5): only NEW vector-only candidates may be dropped.
+        # The protected set is taken from the PRE-TRUNCATION candidate pool:
+        # deriving it from `selected` alone loses any locked-in keyword hit
+        # that a higher-scoring vector squeezed out of the top-max_items slot.
         protected = frozenset(
-            c["id"] for c in selected
-            if c["id"] in keyword_admitted_ids and c["admitted"]
+            c["id"] for c in evaluated
+            if c["id"] in keyword_admitted_ids
         ) if vector_on else frozenset()
         for c in selected:
             c["_protected"] = c["id"] in protected
@@ -1279,12 +1297,35 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
         # Protected keyword/dHash hits are the exception (oracle O-5).
         # Sample once so the branch below and the reason resolution agree (D2).
         timed_out = dl.expired()
+        injected = [c for c in selected if c["admitted"]]
         if timed_out:
+            # Drop newly-admitted (vector-only) survivors; a locked-in hit
+            # survives even if it was truncated out of `selected` by a vector
+            # that has just been dropped for the deadline. Restore those
+            # truncated keyword/dHash hits from the pre-truncation pool so a
+            # stale vector can never turn a keyword recall into an empty block.
             for c in selected:
-                if c["admitted"] and c["id"] not in protected:
+                if c["id"] not in protected:
                     c["admitted"] = False
                     c["reject_reason"] = "deadline"
-            injected = [c for c in selected if c["admitted"] and c["id"] in protected]
+                    c["_protected"] = False
+            injected = [c for c in selected if c["admitted"]]
+            if vector_on:
+                restored = sorted(
+                    (c for c in evaluated
+                     if c["id"] in protected and not c["admitted"]),
+                    key=lambda x: (x["final_score"], x["ts"]), reverse=True,
+                )[:max_items]
+                for c in restored:
+                    c["admitted"] = True
+                    c["reject_reason"] = None
+                    c["_protected"] = True
+                if restored:
+                    injected = sorted(
+                        injected + restored,
+                        key=lambda x: (x["final_score"], x["ts"]), reverse=True,
+                    )[:max_items]
+                    block_text = _format_block(injected, dl)
         else:
             injected = [c for c in selected if c["admitted"]]
 

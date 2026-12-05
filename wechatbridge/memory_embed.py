@@ -154,18 +154,21 @@ def _image_inline_data(path: str, mime: str, max_side: int = _THUMB_MAX_SIDE):
         # SAME fd guarantees the bytes we read come from the checked regular
         # file. fdopen closes the descriptor even on early return / exception.
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd_owned = True
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 return None
             with os.fdopen(fd, "rb", closefd=True) as f:
+                # fdopen took ownership of fd; the `with` closes it even when
+                # read() raises, so the outer finally must NOT close it again.
+                fd_owned = False
                 data = f.read(_GEMINI_IMAGE_HARD_MAX_BYTES + 1)
-        except Exception:
-            try:
+        finally:
+            if fd_owned:
+                # Non-regular-file early return / fstat or fdopen failure: the
+                # descriptor was never handed to fdopen, so close it here.
                 os.close(fd)
-            except OSError:
-                pass
-            raise
         if len(data) > _GEMINI_IMAGE_HARD_MAX_BYTES:
             return None
         native = mime.lower() in ("image/jpeg", "image/png")

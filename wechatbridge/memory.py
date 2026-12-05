@@ -288,9 +288,9 @@ def _ingest_turn_vectors_sync(
     """
     if _vector_stopped() or getattr(config, "embed_provider", "none") == "none":
         return 0
-    # Only IMAGE media may be sent to embed_image: a PDF/text artifact passed
-    # here would just produce a Pillow warning and a wasted request (reviewer #5).
-    media_items = tuple(m for m in media_items if getattr(m, "kind", "") == "image")
+    # NOTE: image-only filtering happens on the archived-media lookup below
+    # (``AND kind = 'image'``); ordinary files still archive + turn_media as
+    # usual and are simply never sent to embed_image (reviewer #2).
     embedder = embed.get_embedder()
     model, dim = embedder.model_id, embedder.dim
     if not model or dim <= 0:
@@ -331,7 +331,8 @@ def _ingest_turn_vectors_sync(
                 break
             try:
                 row = conn.execute(
-                    "SELECT rel_path, mime FROM media WHERE sha256 = ?", (sha,)
+                    "SELECT rel_path, mime FROM media "
+                    "WHERE sha256 = ? AND kind = 'image'", (sha,)
                 ).fetchone()
                 if not row or not row[0]:
                     continue

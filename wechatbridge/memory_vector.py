@@ -93,12 +93,19 @@ class VectorIndexCache:
     def _load_from_db(self, key: tuple, conn=None) -> None:
         db_path, owner_type, model, dim = key
         conn = conn or store.get_connection(db_path)
+        # Keep the NEWEST `max_rows` rows (bounded load must not keep the
+        # oldest prefix: that makes recently-written vectors permanently
+        # unreachable for the life of the process). The extra fetch slack lets
+        # us drop rows displaced by pre-load upserts without cutting off a
+        # just-upserted id (oracle finding 2).
+        fetch_limit = max(self.max_rows * 2, self.max_rows + 64)
         rows = conn.execute(
             "SELECT owner_id, vec FROM embeddings "
-            "WHERE owner_type = ? AND model = ? AND dim = ? ORDER BY created ASC",
-            (owner_type, model, int(dim)),
+            "WHERE owner_type = ? AND model = ? AND dim = ? ORDER BY created DESC LIMIT ?",
+            (owner_type, model, int(dim), int(fetch_limit)),
         ).fetchall()
         np = _get_np()
+        # rows arrive newest-first; keep that order so truncation keeps newest.
         ids: list[str] = []
         vecs: list[list[float]] = []
         for owner_id, blob in rows:
@@ -109,18 +116,34 @@ class VectorIndexCache:
             vecs.append(unit)
         entry = self._entry(key)
         with entry["lock"]:
-            # Preserve rows upserted into this entry BEFORE the first load
-            # (the in-flight ingest race). They may not yet be visible in this
-            # read snapshot, so merge any whose id is absent from the db rows.
+            # Pre-load upserts are authoritative: a SELECT may return a stale
+            # BLOB for an id that was updated (and upserted) while fetchall was
+            # in flight. Overwrite the snapshot entry for any such id so the
+            # newer in-memory vector wins (oracle finding 3). Pre-loaded ids
+            # are ALSO placed first so truncation evicts the oldest DB rows,
+            # never a just-upserted row (oracle finding 2).
             pre_ids = list(entry.get("ids", []))
             pre_vecs = list(entry.get("_pyvecs", []))
-            seen = dict(zip(ids, vecs))
+            db_ids, db_vecs = ids, vecs
+            ids, vecs = [], []
+            seen: set[str] = set()
             for oid, vec in zip(pre_ids, pre_vecs):
-                if oid not in seen:
-                    ids.append(oid)
-                    vecs.append(vec)
-                    seen[oid] = vec
+                if oid in seen:
+                    continue
+                seen.add(oid)
+                ids.append(oid)
+                vecs.append(vec)
+            for oid, vec in zip(db_ids, db_vecs):
+                if oid in seen:
+                    # Stale DB snapshot for an id whose newer vector was
+                    # upserted before load: keep the upserted value.
+                    continue
+                seen.add(oid)
+                ids.append(oid)
+                vecs.append(vec)
             limit = min(len(vecs), self.max_rows)
+            ids = ids[:limit]
+            vecs = vecs[:limit]
             if np is not None:
                 matrix = np.zeros((max(1, limit), int(dim)), dtype=np.float32)
                 if vecs:
@@ -129,12 +152,12 @@ class VectorIndexCache:
                 matrix = None
             entry["matrix"] = matrix
             entry["size"] = limit
-            entry["ids"] = ids[:limit]
+            entry["ids"] = ids
             entry["alive"] = [True] * limit
             entry["_loaded"] = True
             # Keep unit vectors alongside ids for the numpy-free dot-product
             # path (``search_top_k`` reads this snapshot under the lock).
-            entry["_pyvecs"] = vecs[:limit]
+            entry["_pyvecs"] = vecs
 
     def search_top_k(self, key: tuple, q_vec: list[float], k: int = 16, conn=None) -> list[tuple[str, float]]:
         """Return ``[(owner_id, cosine)]`` for the top-k rows of a key."""
@@ -231,13 +254,24 @@ def python_cosine_top_k(
 
 
 def python_candidates(
-    conn, model: str, dim: int, explicit_ids: list[str] | None = None, limit: int = 512
+    conn, model: str, dim: int, explicit_ids: list[str] | None = None,
+    limit: int = 512, owner_type: str | None = None,
 ) -> tuple[list[str], list[bytes]]:
-    """Gather ``explicit_ids UNION newest 512`` same-model vectors from SQLite."""
+    """Gather ``explicit_ids UNION newest `limit``` same-model vectors.
+
+    When ``owner_type`` is given, both the bounded scan and the explicit-id
+    lookups are restricted to that owner type so turn and media vectors never
+    leak into one another's candidate pool.
+    """
+    where = "WHERE model = ? AND dim = ?"
+    args: list = [model, int(dim)]
+    if owner_type:
+        where += " AND owner_type = ?"
+        args.append(owner_type)
     rows = conn.execute(
-        "SELECT owner_id, vec FROM embeddings "
-        "WHERE model = ? AND dim = ? ORDER BY created DESC LIMIT ?",
-        (model, int(dim), int(limit)),
+        "SELECT owner_id, vec FROM embeddings " + where +
+        " ORDER BY created DESC LIMIT ?",
+        tuple(args) + (int(limit),),
     ).fetchall()
     ids: list[str] = []
     blobs: list[bytes] = []
@@ -252,9 +286,14 @@ def python_candidates(
         key = str(oid)
         if key in seen:
             continue
+        explicit_where = "owner_id = ? AND model = ? AND dim = ?"
+        explicit_args: list = [key, model, int(dim)]
+        if owner_type:
+            explicit_where += " AND owner_type = ?"
+            explicit_args.append(owner_type)
         row = conn.execute(
-            "SELECT vec FROM embeddings WHERE owner_id = ? AND model = ? AND dim = ? LIMIT 1",
-            (key, model, int(dim)),
+            "SELECT vec FROM embeddings WHERE " + explicit_where + " LIMIT 1",
+            tuple(explicit_args),
         ).fetchone()
         if row:
             ids.append(key)
