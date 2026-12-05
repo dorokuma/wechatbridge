@@ -18,6 +18,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 
 from . import memory_embed as embed
 from . import memory_store as store
@@ -52,6 +53,10 @@ class VectorIndexCache:
         # alive_mask, invalidate and the snapshot copy; matmul runs outside.
         self._entries: dict[tuple, dict] = {}
         self._guard = threading.Lock()
+        # Register for process-wide invalidation / incremental upsert so the
+        # async ingest path can reach a cache created by the recall provider.
+        with _all_caches_lock:
+            _all_caches.add(self)
 
     def _entry(self, key: tuple, create: bool = True) -> dict | None:
         with self._guard:
@@ -107,6 +112,7 @@ class VectorIndexCache:
             entry["size"] = limit
             entry["ids"] = ids[:limit]
             entry["alive"] = [True] * limit
+            entry["_loaded"] = True
             # Keep unit vectors alongside ids for the numpy-free dot-product
             # path (``search_top_k`` reads this snapshot under the lock).
             entry["_pyvecs"] = vecs[:limit]
@@ -114,7 +120,11 @@ class VectorIndexCache:
     def search_top_k(self, key: tuple, q_vec: list[float], k: int = 16, conn=None) -> list[tuple[str, float]]:
         """Return ``[(owner_id, cosine)]`` for the top-k rows of a key."""
         entry = self._entry(key)
-        if entry["matrix"] is None and entry["size"] == 0:
+        # A cache entry may have been created by an incremental upsert BEFORE
+        # the first recall; it is only a partial view until loaded from db.
+        with entry["lock"]:
+            loaded = bool(entry.get("_loaded", entry["size"] > 0 or entry["matrix"] is not None))
+        if not loaded:
             self._load_from_db(key, conn=conn)
         np = _get_np()
         if np is not None:
@@ -231,8 +241,39 @@ def python_candidates(
 
 
 # ---------------------------------------------------------------------------
+# Process-wide cache registry (module-level invalidate / incremental upsert)
+# ---------------------------------------------------------------------------
+_all_caches_lock = threading.Lock()
+_all_caches: "weakref.WeakSet[VectorIndexCache]" = weakref.WeakSet()
+
+
+def invalidate_cache(db_path: str | None = None) -> None:
+    """Drop every live cache (optionally only those for one db).
+
+    Called after forget / wipe / teardown so deleted rows can never survive in
+    an in-memory matrix (persistent-memory red line 1 & 3).
+    """
+    with _all_caches_lock:
+        caches = list(_all_caches)
+    for cache in caches:
+        cache.invalidate_cache(db_path=db_path)
+
+
+def upsert_embedding(key: tuple, owner_id: str, vec: list[float]) -> None:
+    """Incrementally push one vector into every registered cache for ``key``."""
+    with _all_caches_lock:
+        caches = list(_all_caches)
+    for cache in caches:
+        cache.upsert_embedding(key, owner_id, vec)
+
+
+# ---------------------------------------------------------------------------
 # Reindex controller: one row per transaction, rate-limited, interruptible
 # ---------------------------------------------------------------------------
+# Set by memory.teardown_memory() before stopping jobs; the async ingest
+# worker checks it via memory._vector_stopped() before starting any embed I/O.
+_shutdown = False
+
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 
@@ -241,18 +282,30 @@ def _db_key(db_path: str) -> str:
     return os.path.abspath(db_path)
 
 
-def stop_all_reindex_jobs(timeout_s: float = 5.0) -> None:
-    """Signal every job to stop and JOIN each thread before connections close."""
+def stop_all_reindex_jobs(timeout_s: float = 5.0, timeout: float | None = None) -> bool:
+    """Signal every job to stop and JOIN each thread before connections close.
+
+    Returns True only when every in-flight job thread actually exited inside
+    the join window. ``teardown_memory`` closes SQLite connections ONLY when
+    this is True (oracle O-3); a still-running thread is left to the OS.
+    ``timeout`` is accepted as an alias of ``timeout_s``.
+    """
+    if timeout is not None:
+        timeout_s = float(timeout)
     with _jobs_lock:
         jobs = list(_jobs.values())
     for job in jobs:
         job["stop"].set()
+    all_stopped = True
     for job in jobs:
         thread = job.get("thread")
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             # Never close connections while a job still holds one; on timeout
             # we simply leave the in-flight thread to the OS at process exit.
             thread.join(timeout=timeout_s)
+            if thread.is_alive():
+                all_stopped = False
+    return all_stopped
 
 
 def stop_reindex(db_path: str | None = None) -> dict:

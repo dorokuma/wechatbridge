@@ -193,6 +193,7 @@ def _inject_memory_help(res):
         "**持久记忆**\n"
         "- `/recall on|off|status|last` — 自动召回开关 / 状态 / 最近一次召回\n"
         "- `/memory stats` — 查看本实例记忆统计\n"
+        "- `/memory reindex [stop]` — 补算向量索引（可中断）\n"
         "- `/memory forget <关键词|#id>` — 删除匹配的历史记忆\n"
         "- `/memory wipe` — 清空本实例全部记忆（需二次确认）\n\n"
     )
@@ -209,6 +210,7 @@ def _fmt_recall_status(s: dict) -> str:
         f"最多注入：{s.get('max_items', 3)} 条 / 预算 {s.get('budget_bytes', 2400)} 字节\n"
         f"半衰期：{s.get('half_life_days', 90)} 天 / 图片 Hamming ≤ {s.get('image_hamming', 6)}"
     )
+    detail += _vector_status_lines(s)
     return format_info("自动召回状态", detail)
 
 
@@ -231,11 +233,40 @@ def _fmt_last_recall(snap: dict) -> str:
         rej = c.get("reject_reason", "")
         verdict = "准入" if admitted else f"拒绝({rej or 'rejected'})"
         date_prefix = f"{date} · " if date else ""
+        diagnostic = ""
+        if c.get("cosine") is not None:
+            diagnostic += f" · 余弦 {float(c['cosine']):.3f}"
+        if c.get("modality"):
+            diagnostic += f" · 模态 {c['modality']}"
+        if c.get("rerank"):
+            diagnostic += f" · 复核 {c['rerank']}"
         lines.append(
             f"#{tid} · {date_prefix}{c_reason} · 覆盖 {cov_chars}字({cov_ratio:.0%}) "
-            f"· 得分 {fscore:.3f} · {verdict}"
+            f"· 得分 {fscore:.3f} · {verdict}{diagnostic}"
         )
     return format_info("最近一次召回", "\n".join(lines))
+
+
+def _vector_status_lines(s: dict) -> str:
+    """Append v1.19 vector / reindex / budget / diagnostic lines when present."""
+    if not any(k in s for k in ("embed_provider", "embed_model", "embed_dim")):
+        return ""  # none path: byte-for-byte unchanged
+    lines = [
+        f"向量模型：{s.get('embed_model', '') or '无'}（{s.get('embed_provider', 'none')}，"
+        f"{s.get('embed_dim', 0)} 维）",
+        f"索引覆盖：轮次 {s.get('indexed_turns', 0)} / 图片 {s.get('indexed_media', 0)}",
+    ]
+    if s.get("reindex_total", 0) or s.get("reindex_running"):
+        lines.append(
+            f"索引补算：{s.get('reindex_processed', 0)}/{s.get('reindex_total', 0)}"
+            f"{'（进行中）' if s.get('reindex_running') else ''}"
+        )
+    limit = int(s.get("tokens_limit", 0) or 0)
+    if limit:
+        lines.append(f"当日用量：{s.get('tokens_used', 0)}/{limit} token")
+    if s.get("rerank_enabled") is not None:
+        lines.append(f"复核：{'开' if s.get('rerank_enabled') else '关'}")
+    return "\n" + "\n".join(lines)
 
 
 def _fmt_memory_stats(s: dict) -> str:
@@ -246,6 +277,7 @@ def _fmt_memory_stats(s: dict) -> str:
         f"数据库大小：{s.get('db_bytes', 0) // 1024} KiB\n"
         f"自动召回：{s.get('recall_enabled', 'on')}"
     )
+    detail += _vector_status_lines(s)
     return format_info("持久记忆统计", detail)
 
 
@@ -285,11 +317,25 @@ async def _cmd_memory(client, args: str, context_token: str):
 
 
 async def _cmd_memory_inner(client, args: str, context_token: str, cfg):
-    from .memory import memory_forget, memory_stats
+    from .memory import memory_forget, memory_reindex, memory_stats
 
     parts = args.strip().split(maxsplit=1)
     sub = parts[0].lower() if parts else ""
     rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if sub == "reindex":
+        stop = rest.strip().lower() in ("stop", "cancel")
+        status = await asyncio.to_thread(memory_reindex, stop)
+        if stop:
+            return format_ok("索引补算已请求中断", "后台补算将在当前条目完成后停止。")
+        if status.get("already_running"):
+            return format_info("索引补算进行中", "补算任务已在运行，请稍后用 `/memory stats` 查看进度。")
+        if not status.get("running") and status.get("total", 0) == 0:
+            return format_info(
+                "索引补算",
+                "当前未启用向量索引（或无需补算）。设置 `WECHATBRIDGE_EMBED_PROVIDER` 后才会计算向量。",
+            )
+        return format_ok("索引补算已启动", "后台正在为缺失或模型不一致的条目补算向量，用 `/memory stats` 查看进度。")
 
     if sub == "wipe":
         pending_cls = _main_attr("PendingConfirm")

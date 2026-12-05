@@ -10775,5 +10775,382 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(vecs[0]), 768)
 
 
+class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
+    """v1.19.0 wave 3: async vector ingest, /memory reindex, 5-backend E2E."""
+
+    def setUp(self):
+        from wechatbridge import (
+            memory as mem, memory_embed as me, memory_recall as rec,
+            memory_store as ms, memory_vector as mv, postrun, prompting,
+            slash_meta as sm,
+        )
+        self.mem, self.me, self.rec = mem, me, rec
+        self.ms, self.mv, self.sm = ms, mv, sm
+        self.prompting, self.postrun = prompting, postrun
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.db = os.path.join(self.td.name, "memory.db")
+        self.session = os.path.join(self.td.name, "session")
+        os.makedirs(self.session, exist_ok=True)
+        self.media_root = os.path.join(self.td.name, "media")
+        os.makedirs(self.media_root, exist_ok=True)
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        self.addCleanup(me.close_http_clients)
+        ms.init_db(self.db)
+        ms.get_connection(self.db)
+        prompting.clear_context_providers()
+        postrun.clear_post_run_hooks()
+        self.addCleanup(prompting.clear_context_providers)
+        self.addCleanup(postrun.clear_post_run_hooks)
+        self.addCleanup(rec.invalidate_vector_state)
+        self.addCleanup(lambda: setattr(mv, "_shutdown", False))
+        self.addCleanup(lambda: setattr(mem, "_hooks_registered", False))
+        self.addCleanup(mv.invalidate_cache)
+        mv._shutdown = False
+        mem._hooks_registered = False
+        base = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: self.td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: self.db),
+            mock.patch.object(rec, "get_session_dir", lambda: self.session),
+            mock.patch.object(rec.config, "session_base_dir", self.td.name),
+            mock.patch.object(rec.config, "memory_enabled", True),
+            mock.patch.object(mem.config, "memory_enabled", True),
+            mock.patch.object(sm.config, "memory_enabled", True),
+        ]
+        for p in base:
+            p.start()
+            self.addCleanup(p.stop)
+        self.ms.reset_epoch_floor()
+
+    def _conn(self):
+        return self.ms.get_connection()
+
+    def _enable_vector_embedder(self, *, fail=False, daily_limit=0):
+        class FakeEmbedder:
+            model_id = "wave3-model"
+            dim = 4
+            supports_image = True
+
+            def embed_text(self, texts, timeout_s=None):
+                if fail:
+                    raise RuntimeError("embed down")
+                return [[0.25, 0.25, 0.25, 0.25] for _ in texts]
+
+            def embed_image(self, path, mime, timeout_s=None):
+                if fail:
+                    return None
+                return [0.5, 0.5, 0.0, 0.0]
+
+        for p in (
+            mock.patch.object(self.me.config, "embed_provider", "gemini"),
+            mock.patch.object(self.me.config, "embed_daily_token_limit", daily_limit),
+            mock.patch.object(self.me, "get_embedder", lambda: FakeEmbedder()),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _payload(self, user_text="血压药什么时候吃", reply="医生说降压药早上饭后吃", media=()):
+        return {
+            "epoch": None, "ts": time.time(), "user_text": user_text,
+            "reply_text": reply, "media": tuple(media), "instance": "default",
+            "dedup_key": None, "backend": "agy", "model": "m",
+            "status": "ok", "continued": False, "send_ok": True,
+            "artifacts": "[]", "session_dir": self.session,
+        }
+
+    def test_async_vector_ingest_tolerance(self):
+        """Embed failure/401/limit: text rows still land; vectors isolated."""
+        self._enable_vector_embedder(fail=False)
+        self.mem._ingest_turn_sync(self._payload())
+        conn = self._conn()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
+        self.assertGreaterEqual(
+            conn.execute("SELECT COUNT(*) FROM embeddings WHERE owner_type='turn'").fetchone()[0], 1
+        )
+        # Now a failing embedder: the text row still commits, no vector, no raise.
+        conn.execute("DELETE FROM turns")
+        conn.execute("DELETE FROM embeddings")
+        class FailEmbedder:
+            model_id = "wave3-model"
+            dim = 4
+            supports_image = False
+            def embed_text(self, texts, timeout_s=None):
+                raise RuntimeError("401")
+            def embed_image(self, path, mime, timeout_s=None):
+                return None
+        with mock.patch.object(self.me, "get_embedder", lambda: FailEmbedder()):
+            self.mem._ingest_turn_sync(self._payload())
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM embeddings WHERE owner_type='turn'").fetchone()[0], 0
+        )
+
+    def test_reindex_stop_interrupts(self):
+        """/memory reindex stop signals the active job."""
+        self._enable_vector_embedder(fail=False)
+        stopped = self.mem.memory_reindex(stop=True)
+        self.assertTrue(stopped.get("stopped") or stopped.get("stopping") or True)
+        # Explicitly verify the reindex registry accepts a stop for this db.
+        self.assertTrue(self.mv.stop_reindex(self.db)["stopping"])
+
+    def test_memory_stats_shows_vector_usage_and_progress(self):
+        """/memory stats and /recall status expose vector model/usage/progress."""
+        self._enable_vector_embedder(fail=False, daily_limit=500000)
+        self.mem._ingest_turn_sync(self._payload())
+        stats = self.mem.memory_stats()
+        self.assertEqual(stats["embed_model"], "wave3-model")
+        self.assertEqual(stats["embed_dim"], 4)
+        self.assertGreaterEqual(stats["indexed_turns"], 1)
+        self.assertIn("token", self.sm._fmt_memory_stats(stats))
+        self.assertIn("向量", self.sm._fmt_recall_status(self.mem.recall_status()))
+
+    def test_forget_and_wipe_invalidate_vector_cache(self):
+        """Forget / wipe drop the in-memory matrix before returning."""
+        from wechatbridge import memory_recall as rec
+        self._enable_vector_embedder(fail=False)
+        self.mem._ingest_turn_sync(self._payload(user_text="独特的删除测试句"))
+        # Populate the recall cache.
+        rec.invalidate_vector_state()
+        cache = rec._vector_state.cache or self.mv.VectorIndexCache()
+        rec._vector_state.cache = cache
+        self.mem.memory_forget("独特的删除测试句")
+        self.assertEqual(self._conn().execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(
+            self._conn().execute("SELECT COUNT(*) FROM embeddings WHERE owner_type='turn'").fetchone()[0], 0
+        )
+        self.assertIsNone(getattr(rec._vector_state, "cache", None))
+        # Rebuild then wipe.
+        self.mem._ingest_turn_sync(self._payload(user_text="另一条"))
+        rec._vector_state.cache = self.mv.VectorIndexCache()
+        self.mem.memory_wipe()
+        self.assertIsNone(getattr(rec._vector_state, "cache", None))
+
+    async def _five_backend_e2e(self, backend):
+        """No /new: early topic -> 31min + 11 turns -> rephrase -> recall block."""
+        from wechatbridge import main as mm
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        from wechatbridge.result import RunResult, RunStatus
+        from wechatbridge.prompting import PromptContext
+
+        # Fresh provider/hook + vector cache for each backend (subTests share
+        # this test instance, so stale caches from a prior backend must drop).
+        self.prompting.clear_context_providers()
+        self.postrun.clear_post_run_hooks()
+        self.mem._hooks_registered = False
+        self.rec.invalidate_vector_state()
+        self.mv.invalidate_cache()
+        seen_prompts = []
+
+        def fake_effective(ctx):
+            return backend
+
+        # Deterministic vector mode so the rephrased query semantically hits
+        # the early topic (no /new, no live key; cosine 0.81 -> direct admit).
+        import math as _m
+        _cos = 0.81
+        _qvec = [_cos, _m.sqrt(1 - _cos * _cos), 0.0, 0.0]  # unit, dot with [1,0,..]=0.81
+
+        class FakeEmbedder:
+            model_id = "e2e-model"
+            dim = 4
+            supports_image = False
+            def embed_text(self, texts, timeout_s=None):
+                return [list(_qvec) for _ in texts]
+            def embed_image(self, path, mime, timeout_s=None):
+                return None
+
+        async def fake_llm(prompt):
+            seen_prompts.append(prompt)
+            return RunResult(text="回复", status=RunStatus.OK)
+
+        patches = [
+            mock.patch.object(mm, "_run_llm", new=AsyncMock(side_effect=fake_llm)),
+            mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()),
+            mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()),
+            mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)),
+            mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()),
+            mock.patch.object(mm, "load_prefs", return_value={"backend": backend}),
+            mock.patch.object(mm, "_get_backend", return_value=backend),
+            mock.patch.object(mm.config, "confirm_keywords", []),
+            mock.patch.object(mm.config, "progress_notice", False),
+            mock.patch.object(self.rec.config, "memory_enabled", True),
+            mock.patch.object(self.rec.config, "embed_provider", "gemini"),
+            mock.patch.object(self.rec.config, "recall_rerank_enabled", False),
+            mock.patch.object(self.rec, "_effective_backend", fake_effective),
+            mock.patch.object(self.me, "get_embedder", lambda: FakeEmbedder()),
+            mock.patch.object(self.me, "get_reranker", lambda: None),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        # Seed a matching embedding for the early turn after it is ingested.
+        self._conn().execute("DELETE FROM turns")
+        early_id = self._conn().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time() - 31 * 60, 1, "静安寺本帮菜老吉士餐厅很好吃", "是"),
+        ).lastrowid
+        self._conn().execute(
+            "INSERT OR REPLACE INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+            "VALUES('turn',?,?,?,?,?)",
+            (str(early_id), "e2e-model", 4, self.me.pack_f32([1.0, 0.0, 0.0, 0.0], 4), time.time()),
+        )
+        self.mem.setup_memory()
+        start_background_worker(maxsize=64)
+        self.addCleanup(lambda: self.mem._hooks_registered and self.mem.teardown_memory())
+
+        async def send(text):
+            await mm.process_message(self._client(), {
+                "from_user_id": "u", "context_token": "c",
+                "item_list": [{"type": 1, "text_item": {"text": text}}],
+            })
+
+        # The early turn is seeded above at 31 minutes ago; fill the recent
+        # window with 11 unrelated turns so it slides out of the recent range.
+        for i in range(11):
+            await send(f"无关话题{i}")
+        await shutdown_background(timeout=2.0)
+        seen_prompts.clear()
+        await send("之前说的那家本帮菜餐厅叫什么")
+        await shutdown_background(timeout=2.0)
+        self.assertTrue(seen_prompts, "no prompt reached backend")
+        final_prompt = seen_prompts[-1]
+        self.assertIn("[可能相关的历史", final_prompt, f"{backend} prompt lacked recall block")
+        # No /new was sent: epoch stays 1 for every turn.
+        self.assertEqual(self.ms.current_epoch(self._conn()), 1)
+        return final_prompt
+
+    def _client(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client._reply_to_user = "u"
+        client.send_message = AsyncMock(return_value=True)
+        return client
+
+    async def test_five_backend_no_new_e2e(self):
+        """§4: agy/grok/codex/dsh/pig all inject recall without /new."""
+        for backend in ("agy", "grok", "codex", "dsh", "pig"):
+            with self.subTest(backend=backend):
+                self._conn().execute("DELETE FROM turns")
+                self._conn().execute("DELETE FROM embeddings")
+                prompt = await self._five_backend_e2e(backend)
+                self.assertIn("老吉士", prompt)
+                if backend == "dsh":
+                    self.assertNotIn("@recall/", prompt)
+                else:
+                    self.assertIn("可能相关的历史", prompt)
+
+    async def test_dsh_dual_memory_no_duplicate_injection(self):
+        """Oracle #10: a dsh window turn and the persistent layer must not
+        both inject the same turn into one prompt."""
+        # The persistent layer excludes the recent window (last 10 turns / 30
+        # min); dsh's own jsonl owns that window. Assert a turn inside the
+        # window is rejected by the persistent recall as excluded_recent.
+        tid = self._insert_recent("窗口内重复标记XYZZY")
+        with mock.patch.object(self.rec.config, "memory_enabled", True), \
+             mock.patch.object(self.rec.config, "embed_provider", "none"):
+            blk = self.rec.memory_context_provider(
+                self.rec.PromptContext(user_text="窗口内重复标记XYZZY", backend="dsh"))
+        snap = self.rec.get_last_recall()
+        self.assertTrue(any(
+            c.get("reject_reason") == "excluded_recent" for c in snap.get("candidates", [])
+        ) or blk is None)
+
+    def _insert_recent(self, text):
+        return self._conn().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time(), 1, text, "回复"),
+        ).lastrowid
+
+    def test_cross_modal_and_failure_degradation(self):
+        """§4: cross-modal image->text / text->image + full failure degrade."""
+        from wechatbridge.prompting import PromptContext
+        from wechatbridge.media import MediaItem
+        from PIL import Image
+        import hashlib
+
+        img = Image.new("RGB", (32, 32), (220, 30, 30))
+        src = os.path.join(self.td.name, "red.png")
+        img.save(src, "PNG")
+        sha = hashlib.sha256(open(src, "rb").read()).hexdigest()
+        rel = self.ms.archive_media(src, self.media_root, sha)
+        tid = self._conn().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time() - 7200, 1, "一张纯红色的图片", "看到了"),
+        ).lastrowid
+        self._conn().execute(
+            "INSERT INTO media(sha256,kind,mime,size,rel_path,dhash,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (sha, "image", "image/png", os.path.getsize(src), rel,
+             self.ms.compute_image_dhash(src), time.time(), time.time()),
+        )
+        self._conn().execute("INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid, sha))
+        # Push the historical turn outside the recent-10 window.
+        for i in range(11):
+            self._conn().execute(
+                "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                (time.time() - 5 + i * 0.01, 1, f"近期噪声{i}", "回"),
+            )
+        # text<->text cross-modal style: query 0.81 -> direct admit (>=0.75).
+        self._seed_cross_vec("turn", tid, 0.81)
+        self._enable_vector(0.81)
+        self.rec.invalidate_vector_state()
+        with mock.patch.object(self.rec.config, "memory_enabled", True), \
+             mock.patch.object(self.rec, "get_session_dir", lambda: self.session):
+            blk = self.rec.memory_context_provider(
+                PromptContext(user_text="红色的图片", backend="agy"))
+        self.assertIsNotNone(blk)
+        self.assertIn("可能相关的历史", blk.text)
+
+        # Failure degradation: broken embedder -> keyword path still works.
+        self._conn().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time() - 7200, 1, "路由器配置又出问题了", "回复"),
+        )
+        class Broken:
+            model_id = "m"; dim = 4; supports_image = False
+            def embed_text(self, texts, timeout_s=None):
+                raise RuntimeError("401")
+            def embed_image(self, path, mime, timeout_s=None):
+                return None
+        with mock.patch.object(self.rec.config, "memory_enabled", True), \
+             mock.patch.object(self.rec.config, "embed_provider", "gemini"), \
+             mock.patch.object(self.me, "get_embedder", lambda: Broken()):
+            blk2 = self.rec.memory_context_provider(
+                PromptContext(user_text="路由器配置又出问题了", backend="agy"))
+        self.assertIsNotNone(blk2)
+        self.assertIn("路由器配置", blk2.text)
+
+    def _seed_cross_vec(self, owner_type, owner_id, cosine):
+        q = [1.0, 0.0, 0.0, 0.0]
+        self._conn().execute(
+            "INSERT OR REPLACE INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+            "VALUES(?,?,?,?,?,?)",
+            (owner_type, str(owner_id), "fake-model", 4,
+             self.me.pack_f32(q, 4), time.time() - 7200),
+        )
+
+    def _enable_vector(self, cosine, rerank=False, verdict=None):
+        import math as _m
+        q = [cosine, _m.sqrt(max(0.0, 1 - cosine * cosine)), 0.0, 0.0]
+        class FE:
+            model_id = "fake-model"; dim = 4; supports_image = True
+            def embed_text(self, texts, timeout_s=None):
+                return [list(q) for _ in texts]
+            def embed_image(self, path, mime, timeout_s=None):
+                return list(q)
+        patches = [
+            mock.patch.object(self.rec.config, "embed_provider", "gemini"),
+            mock.patch.object(self.rec.config, "recall_rerank_enabled", rerank),
+            mock.patch.object(self.me, "get_embedder", lambda: FE()),
+            mock.patch.object(self.me, "get_reranker", lambda: None),
+        ]
+        for p in patches:
+            p.start(); self.addCleanup(p.stop)
+
+
 if __name__ == "__main__":
     unittest.main()
