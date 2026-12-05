@@ -41,7 +41,7 @@ except ImportError:  # pragma: no cover - exercised only on broken installs
 
 logger = logging.getLogger("wechatbridge.memory.store")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _MAX_CONNS_PER_THREAD = 4
 
 _tls = threading.local()
@@ -298,10 +298,19 @@ CREATE TABLE IF NOT EXISTS embeddings (
     PRIMARY KEY (owner_type, owner_id, model, dim)
 );
 
+CREATE INDEX IF NOT EXISTS idx_embeddings_model_dim_type
+    ON embeddings(model, dim, owner_type, created DESC);
+
 CREATE TABLE IF NOT EXISTS meta (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
 );
+"""
+
+# Applied on top of a v1 schema when migrating a v1.18.x production db to v2.
+_SCHEMA_V2_MIGRATION_SQL = """
+CREATE INDEX IF NOT EXISTS idx_embeddings_model_dim_type
+    ON embeddings(model, dim, owner_type, created DESC);
 """
 
 _FTS_DDL = """
@@ -356,6 +365,65 @@ def _mark_migrated(abs_path: str, start_gen: int, fts_ok: bool) -> bool:
         return True
 
 
+def _ensure_fts(conn: sqlite3.Connection) -> bool:
+    """Ensure FTS5 DDL exists and the shadow index is healthy.
+
+    Returns False if any DDL / self-heal step fails, so the caller must NOT
+    publish the db as migrated and a later open retries. When the virtual
+    table is created over a db that already has turns, rebuild the shadow
+    index so history becomes searchable and DELETE triggers no longer raise
+    "database disk image is malformed" (oracle M1/S2). A healthy db never
+    pays for a full rebuild: the cheap docsize + integrity-check gate decides.
+    """
+    fts_ok = True
+    if not probe_fts5_trigram():
+        return fts_ok
+    had_fts = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns_fts'"
+    ).fetchone() is not None
+    try:
+        conn.executescript(_FTS_DDL)
+    except sqlite3.OperationalError:
+        fts_ok = False
+    has_fts = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns_fts'"
+    ).fetchone() is not None
+    if not had_fts and has_fts:
+        try:
+            if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone():
+                conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('rebuild')")
+        except sqlite3.Error:
+            fts_ok = False
+    elif had_fts and has_fts:
+        # FTS already present: self-heal ONLY when a cheap check says the
+        # shadow index is actually broken.
+        #   (a) turns has rows but the shadow index is empty (O(1) docsize
+        #       probe; catches a half-migrated db whose triggers never fired),
+        #   (b) FTS5 'integrity-check' raises DatabaseError.
+        try:
+            turns_nonempty = (
+                conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone()
+                is not None
+            )
+            shadow_empty = (
+                conn.execute("SELECT 1 FROM turns_fts_docsize LIMIT 1").fetchone()
+                is None
+            )
+            needs_rebuild = turns_nonempty and shadow_empty
+            if not needs_rebuild:
+                try:
+                    conn.execute(
+                        "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')"
+                    )
+                except sqlite3.DatabaseError:
+                    needs_rebuild = True
+            if needs_rebuild:
+                conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('rebuild')")
+        except sqlite3.Error:
+            fts_ok = False
+    return fts_ok
+
+
 def _migrate(
     conn: sqlite3.Connection, abs_path: str, start_gen: int | None = None
 ) -> None:
@@ -378,68 +446,20 @@ def _migrate(
                 ver, SCHEMA_VERSION,
             )
             return
+        # ver == 1: forward-migrate a v1.18.x production db. The embeddings
+        # table already exists; only add the (model, dim, type) index. DDL
+        # never drops or rewrites user rows.
+        if ver == 1:
+            conn.executescript(_SCHEMA_V2_MIGRATION_SQL)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            fts_ok = _ensure_fts(conn)
+            _mark_migrated(abs_path, start_gen, fts_ok)
+            return
+        # ver == SCHEMA_VERSION (2): schema is current, but still run the FTS
+        # self-heal so a half-migrated db recovers in this process rather than
+        # waiting for a restart. Pass the result through to _mark_migrated.
         if ver == SCHEMA_VERSION:
-            # Set False if any FTS DDL / self-heal step fails: a db without a
-            # usable shadow index must never be published as migrated.
-            fts_ok = True
-            # Still ensure FTS DDL exists if it became available after a prior
-            # LIKE-mode creation (harmless IF NOT EXISTS). When we are the ones
-            # that just created the virtual table over a db that already has
-            # historical turns, its shadow index is empty: rebuild it so the
-            # history becomes searchable AND subsequent DELETE triggers no
-            # longer raise "database disk image is malformed" (oracle M1/S2).
-            if probe_fts5_trigram():
-                had_fts = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns_fts'"
-                ).fetchone() is not None
-                try:
-                    conn.executescript(_FTS_DDL)
-                except sqlite3.OperationalError:
-                    fts_ok = False
-                has_fts = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns_fts'"
-                ).fetchone() is not None
-                if not had_fts and has_fts:
-                    try:
-                        if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone():
-                            conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('rebuild')")
-                    except sqlite3.Error:
-                        fts_ok = False
-                elif had_fts and has_fts:
-                    # FTS already present: self-heal ONLY when a cheap check
-                    # says the shadow index is actually broken. A healthy db
-                    # must never pay for a full-corpus rebuild on open.
-                    #   (a) turns has rows but the shadow index is empty
-                    #       (O(1) docsize probe; catches a half-migrated db
-                    #       whose content-bearing triggers never fired), or
-                    #   (b) FTS5 'integrity-check' raises DatabaseError.
-                    try:
-                        turns_nonempty = (
-                            conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone()
-                            is not None
-                        )
-                        shadow_empty = (
-                            conn.execute(
-                                "SELECT 1 FROM turns_fts_docsize LIMIT 1"
-                            ).fetchone()
-                            is None
-                        )
-                        needs_rebuild = turns_nonempty and shadow_empty
-                        if not needs_rebuild:
-                            try:
-                                conn.execute(
-                                    "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')"
-                                )
-                            except sqlite3.DatabaseError:
-                                needs_rebuild = True
-                        if needs_rebuild:
-                            conn.execute(
-                                "INSERT INTO turns_fts(turns_fts) VALUES('rebuild')"
-                            )
-                    except sqlite3.Error:
-                        fts_ok = False
-            # Publish as migrated ONLY when FTS is usable and no teardown
-            # advanced the generation mid-migration.
+            fts_ok = _ensure_fts(conn)
             _mark_migrated(abs_path, start_gen, fts_ok)
             return
         # ver == 0: create schema. executescript() issues an implicit COMMIT,
@@ -447,12 +467,7 @@ def _migrate(
         # explicit BEGIN around them. Seeding meta + user_version is idempotent
         # (INSERT OR IGNORE), so a concurrent creator cannot double-apply.
         conn.executescript(_SCHEMA_SQL)
-        fts_ok = True
-        if probe_fts5_trigram():
-            try:
-                conn.executescript(_FTS_DDL)
-            except sqlite3.Error:
-                fts_ok = False
+        fts_ok = _ensure_fts(conn)
         conn.execute("INSERT OR IGNORE INTO meta(k, v) VALUES ('epoch', '1')")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         # Mark this db migrated (covers both the ver==SCHEMA_VERSION and the
@@ -714,10 +729,16 @@ def bump_epoch(conn: sqlite3.Connection | None = None) -> int:
 
 def get_stats(conn: sqlite3.Connection | None = None) -> dict:
     conn = conn or get_connection()
-    stats = {"turns": 0, "media": 0, "media_bytes": 0, "epoch": 1, "db_bytes": 0}
+    stats = {
+        "turns": 0, "media": 0, "image_media": 0,
+        "media_bytes": 0, "epoch": 1, "db_bytes": 0,
+    }
     try:
         stats["turns"] = int(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0])
         stats["media"] = int(conn.execute("SELECT COUNT(*) FROM media").fetchone()[0])
+        stats["image_media"] = int(
+            conn.execute("SELECT COUNT(*) FROM media WHERE kind = 'image'").fetchone()[0]
+        )
         stats["media_bytes"] = int(conn.execute("SELECT COALESCE(SUM(size),0) FROM media WHERE rel_path != ''").fetchone()[0])
         stats["epoch"] = get_epoch(conn)
     except sqlite3.Error:
@@ -734,8 +755,15 @@ def forget_turns(turn_ids: list[int], conn: sqlite3.Connection | None = None) ->
     conn.execute("BEGIN IMMEDIATE")
     try:
         for tid in turn_ids:
-            cur = conn.execute("DELETE FROM turns WHERE id = ?", (int(tid),))
+            tid = int(tid)
+            cur = conn.execute("DELETE FROM turns WHERE id = ?", (tid,))
             deleted += cur.rowcount
+            # embeddings.owner_id is polymorphic text with no FK cascade:
+            # delete the turn's vectors in the SAME transaction.
+            conn.execute(
+                "DELETE FROM embeddings WHERE owner_type = 'turn' AND owner_id = ?",
+                (str(tid),),
+            )
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")

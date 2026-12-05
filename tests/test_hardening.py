@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -7786,8 +7788,13 @@ class TestV117RunResultDecoupling(unittest.IsolatedAsyncioTestCase):
             with open(path, encoding="utf-8") as _f:
                 tree = ast.parse(_f.read())
             for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
-                    edges.add(node.module.split(".")[0])
+                if isinstance(node, ast.ImportFrom) and node.level == 1:
+                    if node.module:
+                        edges.add(node.module.split(".")[0])
+                    else:
+                        # ``from . import X``: node.module is None (oracle O-11).
+                        for alias in node.names:
+                            edges.add(alias.name.split(".")[0])
             graph[mod] = edges
         visiting, visited = set(), set()
 
@@ -8380,7 +8387,9 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         conn = self.ms.get_connection(db)
         import sqlite3
         self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(
+            conn.execute("PRAGMA user_version").fetchone()[0], self.ms.SCHEMA_VERSION
+        )
         for tbl in ("turns", "media", "turn_media", "embeddings", "meta"):
             row = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
@@ -10325,6 +10334,198 @@ class TestV1181RecallFixes(unittest.IsolatedAsyncioTestCase):
         client.send_message = AsyncMock(return_value=True)
         client.download_and_decrypt_media = AsyncMock(return_value=b"")
         return client
+
+
+class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
+    """v1.19.0 wave 1: embedder / reranker / token budget / vector cache."""
+
+    def setUp(self):
+        from wechatbridge import memory_embed as me, memory_store as ms
+        from wechatbridge import memory_vector as mv
+        self.me, self.ms, self.mv = me, ms, mv
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.addCleanup(me.close_http_clients)
+        self.addCleanup(ms.close_all_memory_connections)
+
+    def test_v1181_db_migrates_to_v2_preserving_data_and_index(self):
+        """O-11: a real user_version=1 v1.18.1 db upgrades to 2 losslessly."""
+        db = os.path.join(self.td.name, "legacy.db")
+        raw = sqlite3.connect(db)
+        raw.executescript(self.ms._SCHEMA_SQL)
+        raw.execute("PRAGMA user_version=1")
+        raw.execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,1,?,?)",
+            (time.time(), "血压药什么时候吃", "医生说降压药早上饭后吃"),
+        )
+        raw.execute(
+            "INSERT INTO media(sha256,kind,mime,size,rel_path,dhash,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("a" * 64, "image", "image/jpeg", 100, "aa/" + "a" * 64, "0" * 16, time.time(), time.time()),
+        )
+        raw.commit()
+        raw.close()
+        self.ms.close_all_memory_connections()
+        conn = self.ms.get_connection(db)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM media").fetchone()[0], 1)
+        self.assertIsNotNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' "
+            "AND name='idx_embeddings_model_dim_type'"
+        ).fetchone())
+        stats = self.ms.get_stats(conn)
+        self.assertEqual(stats["image_media"], 1)
+
+    def test_embedder_request_header_auth_no_url_key(self):
+        """Credentials travel ONLY in x-goog-api-key; never in the URL."""
+        fake_key = "AIzaSyFAKEKEYFORTESTS0nly123456789"
+        embedder = self.me.GeminiEmbedder(fake_key, "gemini-embedding-2", 4, "https://example.invalid/v1beta")
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"embedding": {"values": [1.0, 0.0, 0.0, 0.0]}}
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured["url"] = url
+                captured["headers"] = headers
+                captured["json"] = json
+                captured["timeout"] = timeout
+                return FakeResponse()
+
+        with mock.patch.object(self.me, "_get_client", return_value=FakeClient()):
+            vec = embedder.embed_text(["hello"], timeout_s=0.9)
+        self.assertIsNotNone(vec[0])
+        self.assertNotIn(fake_key, captured["url"])
+        self.assertEqual(captured["headers"]["x-goog-api-key"], fake_key)
+        self.assertLessEqual(captured["timeout"], 0.9)
+
+    def test_live_key_redacted_by_security(self):
+        fake_key = "AIzaSyREDACTME1234567890abcdefghij"
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_GEMINI_API_KEY": fake_key}):
+            out = self.me.security.redact_sensitive_text(f"prefix {fake_key} suffix")
+        self.assertNotIn(fake_key, out)
+        self.assertIn("[REDACTED]", out)
+
+    def test_daily_budget_warns_once_and_atomic_increment(self):
+        db = os.path.join(self.td.name, "budget.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        with mock.patch.object(self.me.config, "embed_daily_token_limit", 10):
+            self.me._warned_days.clear()
+            with self.assertLogs("wechatbridge.memory.embed", level="WARNING") as cm:
+                for _ in range(3):
+                    self.me.record_token_usage(5, conn=conn)
+            self.assertEqual(len(cm.output), 1)
+        day, used, _ = self.me._read_daily(conn)
+        self.assertEqual(used, 15)
+
+    def test_numpy_and_python_paths_agree_within_1e5(self):
+        dim = 8
+        a = [1.0, 2.0, 0.0, 3.0, 1.5, 0.0, 0.0, 0.0]
+        b = [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+        a_n = self.me.l2_normalize(a)
+        b_n = self.me.l2_normalize(b)
+        py = sum(x * y for x, y in zip(a_n, b_n))
+        np = self.mv._get_np()
+        if np is None:
+            self.skipTest("numpy not installed")
+        np_score = float(np.dot(np.asarray(a_n, dtype=np.float32), np.asarray(b_n, dtype=np.float32)))
+        self.assertLess(abs(py - np_score), 1e-5)
+
+    def test_vector_cache_concurrent_growth_and_query(self):
+        """O-2: no segfault / NaN while one thread grows and another reads."""
+        dim = 16
+        cache = self.mv.VectorIndexCache(max_rows=64)
+        key = ("/tmp/x.db", "turn", "m", dim)
+        # Seed the cache directly to avoid a db dependency.
+        entry = cache._entry(key)
+        with entry["lock"]:
+            entry["matrix"] = None
+            entry["size"] = 0
+            entry["ids"] = []
+            entry["_pyvecs"] = []
+            entry["alive"] = []
+        errors = []
+        stop = threading.Event()
+
+        def grower():
+            try:
+                for i in range(300):
+                    cache.upsert_embedding(key, str(i), [1.0 if j == i % dim else 0.0 for j in range(dim)])
+                    if stop.is_set():
+                        break
+            except Exception as e:
+                errors.append(e)
+
+        def reader():
+            try:
+                for _ in range(400):
+                    hits = cache.search_top_k(key, [1.0] * dim, k=5)
+                    for _, score in hits:
+                        if math.isnan(score) or math.isinf(score):
+                            errors.append(ValueError("non-finite score"))
+                    if stop.is_set():
+                        break
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=grower), threading.Thread(target=reader)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        stop.set()
+        for t in threads:
+            self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [], [repr(e) for e in errors])
+
+    def test_stop_all_reindex_jobs_joins_before_close(self):
+        """O-3: teardown joins reindex threads before closing connections."""
+        started = threading.Event()
+        release = threading.Event()
+        # Register a fake live job in the module registry, then assert that
+        # stop_all_reindex_jobs signals it and blocks until its thread exits.
+        stop = threading.Event()
+        exited = threading.Event()
+
+        def worker():
+            started.set()
+            release.wait(5)
+            exited.set()
+
+        t = threading.Thread(target=worker)
+        t.start()
+        self.assertTrue(started.wait(5))
+        job_key = "/tmp/fake-reindex.db"
+        with self.mv._jobs_lock:
+            self.mv._jobs[job_key] = {"stop": stop, "thread": t, "processed": 0, "total": 0}
+        try:
+            joined = threading.Event()
+
+            def stopper():
+                self.mv.stop_all_reindex_jobs(timeout_s=5.0)
+                joined.set()
+
+            s = threading.Thread(target=stopper)
+            s.start()
+            # stopper must NOT finish until we release the worker (join semantics).
+            self.assertFalse(joined.wait(0.3))
+            self.assertTrue(stop.is_set())
+            release.set()
+            self.assertTrue(joined.wait(5))
+            self.assertTrue(exited.is_set())
+            self.assertFalse(t.is_alive())
+        finally:
+            with self.mv._jobs_lock:
+                self.mv._jobs.pop(job_key, None)
 
 
 if __name__ == "__main__":

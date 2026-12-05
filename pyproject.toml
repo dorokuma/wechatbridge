@@ -31,6 +31,9 @@ dependencies = [
     "PyYAML",
 ]
 
+[project.optional-dependencies]
+memory = ["numpy>=1.24"]
+
 [project.scripts]
 wechatbridge = "wechatbridge.main:main"
 

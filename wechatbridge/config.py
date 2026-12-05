@@ -157,58 +157,72 @@ _instance_data_dir = os.path.join(
 _DEFAULT_MAGPIE_BASE_URL = "https://magpie.hotkids.eu/v1"
 
 
-def _validate_magpie_url(url: str) -> str:
-    """Validate the Magpie base URL: only https:// or loopback http:// allowed.
+def _validate_api_base_url(
+    url: str,
+    default_url: str,
+    env_name: str,
+    require_https_when_remote: bool = True,
+) -> str:
+    """Validate an API base URL carrying a key in a request header.
 
-    A public plain-http endpoint would send the Bearer key in cleartext, so it
-    is rejected and falls back to the https default. Parsed with urlsplit so
-    userinfo (``http://localhost:80@evil.example``) cannot smuggle a public
-    host past the loopback check, and IPv6 loopback (``http://[::1]:8080``)
-    is recognized correctly. The returned URL is normalized (no trailing
-    slash; keeps its path suffix such as ``/v1``).
+    Only https:// or loopback http:// is allowed; a public plain-http endpoint
+    would expose the key in cleartext. Parsed with ``urlsplit`` so userinfo
+    (``http://localhost:80@evil.example``) cannot smuggle a public host past
+    the loopback check, and IPv6 loopback (``http://[::1]:8080``) is recognized.
+    The URL is normalized (no trailing slash; keeps any path suffix such as
+    ``/v1``). ``require_https_when_remote=False`` permits public http:// for
+    key-less endpoints. Warnings name *env_name* (never the URL's key).
     """
     raw = (url or "").strip().rstrip("/")
     if not raw:
-        return _DEFAULT_MAGPIE_BASE_URL
+        return default_url
     try:
         parsed = urlsplit(raw)
     except (ValueError, TypeError):
         parsed = None
     if parsed is None or not parsed.hostname:
         logger.warning(
-            "Invalid WECHATBRIDGE_MAGPIE_BASE_URL %r (must start with https:// or "
-            "loopback http://); falling back to %s",
-            url, _DEFAULT_MAGPIE_BASE_URL,
+            "Invalid %s %r (must start with https:// or loopback http://); "
+            "falling back to %s",
+            env_name, url, default_url,
         )
-        return _DEFAULT_MAGPIE_BASE_URL
+        return default_url
     scheme = (parsed.scheme or "").lower()
-    # Any userinfo (user:pass@) makes the URL ambiguous for the Bearer-key
-    # destination host — refuse it for both http and https.
+    # Any userinfo (user:pass@) makes the destination host ambiguous for a
+    # header-carried key — refuse it for both http and https.
     if parsed.username or parsed.password:
         logger.warning(
-            "Invalid WECHATBRIDGE_MAGPIE_BASE_URL %r (userinfo not allowed); "
-            "falling back to %s",
-            url, _DEFAULT_MAGPIE_BASE_URL,
+            "Invalid %s %r (userinfo not allowed); falling back to %s",
+            env_name, url, default_url,
         )
-        return _DEFAULT_MAGPIE_BASE_URL
+        return default_url
     if scheme == "https":
         return raw
     if scheme == "http":
         host = (parsed.hostname or "").lower()
         if host in ("127.0.0.1", "localhost", "::1"):
             return raw
+        if not require_https_when_remote:
+            return raw
         logger.warning(
-            "WECHATBRIDGE_MAGPIE_BASE_URL %r uses non-loopback http:// (would "
-            "leak the API key in cleartext); falling back to %s",
-            url, _DEFAULT_MAGPIE_BASE_URL,
+            "%s %r uses non-loopback http:// (would leak the API key in "
+            "cleartext); falling back to %s",
+            env_name, url, default_url,
         )
-        return _DEFAULT_MAGPIE_BASE_URL
+        return default_url
     logger.warning(
-        "Invalid WECHATBRIDGE_MAGPIE_BASE_URL %r (must start with https:// or "
-        "loopback http://); falling back to %s",
-        url, _DEFAULT_MAGPIE_BASE_URL,
+        "Invalid %s %r (must start with https:// or loopback http://); "
+        "falling back to %s",
+        env_name, url, default_url,
     )
-    return _DEFAULT_MAGPIE_BASE_URL
+    return default_url
+
+
+def _validate_magpie_url(url: str) -> str:
+    """Validate the Magpie base URL (kept signature + behaviour unchanged)."""
+    return _validate_api_base_url(
+        url, _DEFAULT_MAGPIE_BASE_URL, "WECHATBRIDGE_MAGPIE_BASE_URL"
+    )
 
 
 class AppConfig:
@@ -458,6 +472,100 @@ class AppConfig:
     memory_media_max_mb: int = max(0, _env_int("WECHATBRIDGE_MEMORY_MEDIA_MAX_MB", 2048))
     # UTF-8 byte cap for a stored reply (floor 256 bytes).
     memory_reply_max_bytes: int = max(256, _env_int("WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES", 16384))
+
+    # --- v1.19.0 persistent memory phase 2 (default OFF: zero new behaviour) --
+    # Pluggable embedding provider. "none" keeps v1.18.1 behaviour exactly.
+    embed_provider: str = os.getenv("WECHATBRIDGE_EMBED_PROVIDER", "none").strip().lower()
+    if embed_provider not in ("none", "gemini", "openai-compatible"):
+        logger.warning(
+            "Invalid WECHATBRIDGE_EMBED_PROVIDER=%r, falling back to 'none'",
+            os.getenv("WECHATBRIDGE_EMBED_PROVIDER"),
+        )
+        embed_provider = "none"
+    # Embedding model / dimensionality (768 = gemini-embedding-2 default).
+    embed_model: str = os.getenv("WECHATBRIDGE_EMBED_MODEL", "gemini-embedding-2").strip()
+    embed_dim: int = _env_int("WECHATBRIDGE_EMBED_DIM", 768)
+    if embed_dim < 1 or embed_dim > 4096:
+        logger.warning(
+            "Invalid WECHATBRIDGE_EMBED_DIM=%r, falling back to 768",
+            os.getenv("WECHATBRIDGE_EMBED_DIM"),
+        )
+        embed_dim = 768
+    # Keys are header-only (x-goog-api-key / Authorization: Bearer), never in a URL.
+    gemini_api_key: str = os.getenv("WECHATBRIDGE_GEMINI_API_KEY", "").strip()
+    gemini_base_url: str = _validate_api_base_url(
+        os.getenv("WECHATBRIDGE_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
+        "https://generativelanguage.googleapis.com/v1beta",
+        "WECHATBRIDGE_GEMINI_BASE_URL",
+    )
+    # OpenAI-compatible endpoint: loopback http allowed even with a key set;
+    # public http:// is only valid without a key (never leak a Bearer token).
+    openai_embed_api_key: str = os.getenv("WECHATBRIDGE_OPENAI_EMBED_API_KEY", "").strip()
+    _openai_embed_url_raw = os.getenv(
+        "WECHATBRIDGE_OPENAI_EMBED_BASE_URL", "http://127.0.0.1:11434/v1"
+    )
+    _openai_embed_default = "http://127.0.0.1:11434/v1"
+    openai_embed_base_url: str = _validate_api_base_url(
+        _openai_embed_url_raw,
+        _openai_embed_default,
+        "WECHATBRIDGE_OPENAI_EMBED_BASE_URL",
+        require_https_when_remote=bool(openai_embed_api_key),
+    )
+    openai_embed_model: str = os.getenv("WECHATBRIDGE_OPENAI_EMBED_MODEL", "").strip()
+    # Fuzzy-zone LLM rerank (off by default). No effect when embed_provider=none.
+    recall_rerank_enabled: bool = _env_bool_memory("WECHATBRIDGE_RECALL_RERANK", False)
+    recall_rerank_model: str = os.getenv(
+        "WECHATBRIDGE_RECALL_RERANK_MODEL", "gemini-flash-lite-latest"
+    ).strip()
+    # Total recall deadline in seconds; 0 => unlimited (legacy callers pass None).
+    recall_timeout_s: float = _env_float("WECHATBRIDGE_RECALL_TIMEOUT_S", 3.0)
+    if recall_timeout_s <= 0:
+        logger.warning(
+            "Invalid WECHATBRIDGE_RECALL_TIMEOUT_S=%r, falling back to 3.0",
+            os.getenv("WECHATBRIDGE_RECALL_TIMEOUT_S"),
+        )
+        recall_timeout_s = 3.0
+    # Daily token budget for embedding + rerank (0 = unlimited).
+    embed_daily_token_limit: int = _env_int("WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT", 500000)
+    if embed_daily_token_limit < 0:
+        logger.warning(
+            "Invalid WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT=%r, falling back to 500000",
+            os.getenv("WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT"),
+        )
+        embed_daily_token_limit = 500000
+    # Max rows held in the in-memory float32 matrix cache (floor 64).
+    embed_cache_max_rows: int = max(
+        64, _env_int("WECHATBRIDGE_EMBED_CACHE_MAX_ROWS", 20000)
+    )
+
+    # Per-modality three-tier cosine thresholds (low <= high, 0 < x <= 1).
+    # text<->text (planner 0.58/0.75 from 0.810/0.682/0.524 measured data).
+    recall_vec_text_low: float = _env_float("WECHATBRIDGE_RECALL_VEC_TEXT_LOW", 0.58)
+    recall_vec_text_high: float = _env_float("WECHATBRIDGE_RECALL_VEC_TEXT_HIGH", 0.75)
+    # image<->image (same object, different capture); 0.62/0.78 pending live calibration.
+    recall_vec_image_low: float = _env_float("WECHATBRIDGE_RECALL_VEC_IMAGE_LOW", 0.62)
+    recall_vec_image_high: float = _env_float("WECHATBRIDGE_RECALL_VEC_IMAGE_HIGH", 0.78)
+    # image<->text cross-modal (compressed cosine cone; 0.33/0.40).
+    recall_vec_cross_low: float = _env_float("WECHATBRIDGE_RECALL_VEC_CROSS_LOW", 0.33)
+    recall_vec_cross_high: float = _env_float("WECHATBRIDGE_RECALL_VEC_CROSS_HIGH", 0.40)
+    for _env, _low, _high, _def_low, _def_high in (
+        ("TEXT", recall_vec_text_low, recall_vec_text_high, 0.58, 0.75),
+        ("IMAGE", recall_vec_image_low, recall_vec_image_high, 0.62, 0.78),
+        ("CROSS", recall_vec_cross_low, recall_vec_cross_high, 0.33, 0.40),
+    ):
+        if not (0.0 < _low <= _high <= 1.0):
+            logger.warning(
+                "Invalid WECHATBRIDGE_RECALL_VEC_%s thresholds (%r, %r), "
+                "falling back to (%r, %r)",
+                _env, _low, _high, _def_low, _def_high,
+            )
+            if _env == "TEXT":
+                recall_vec_text_low, recall_vec_text_high = _def_low, _def_high
+            elif _env == "IMAGE":
+                recall_vec_image_low, recall_vec_image_high = _def_low, _def_high
+            else:
+                recall_vec_cross_low, recall_vec_cross_high = _def_low, _def_high
+    del _env, _low, _high, _def_low, _def_high
 
 
 config = AppConfig()
