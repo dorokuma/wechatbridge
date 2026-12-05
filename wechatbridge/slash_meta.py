@@ -203,6 +203,8 @@ def _fmt_recall_status(s: dict) -> str:
     detail = (
         f"实例自动召回：{s.get('enabled', 'on')}\n"
         f"当前纪元：{s.get('epoch', 1)}\n"
+        f"近期排除：最近 {s.get('exclude_recent_turns', 10)} 轮 / "
+        f"{s.get('exclude_recent_minutes', 30)} 分钟（仅当前纪元）\n"
         f"索引模式：{s.get('fts_mode', 'like')}\n"
         f"最多注入：{s.get('max_items', 3)} 条 / 预算 {s.get('budget_bytes', 2400)} 字节\n"
         f"半衰期：{s.get('half_life_days', 90)} 天 / 图片 Hamming ≤ {s.get('image_hamming', 6)}"
@@ -219,7 +221,20 @@ def _fmt_last_recall(snap: dict) -> str:
     if not injected and reason:
         lines.append(f"未注入原因：{reason}")
     for c in snap.get("candidates", [])[:5]:
-        lines.append(f"#{c.get('id')} · {c.get('reason', '')} · 得分 {c.get('score', 0)}")
+        tid = c.get("turn_id", c.get("id", "?"))
+        date = c.get("date", "")
+        c_reason = c.get("reason", "")
+        cov_chars = c.get("covered_chars", 0)
+        cov_ratio = float(c.get("coverage_ratio", 0.0))
+        fscore = float(c.get("final_score", c.get("score", 0.0)))
+        admitted = c.get("admitted", True)
+        rej = c.get("reject_reason", "")
+        verdict = "准入" if admitted else f"拒绝({rej or 'rejected'})"
+        date_prefix = f"{date} · " if date else ""
+        lines.append(
+            f"#{tid} · {date_prefix}{c_reason} · 覆盖 {cov_chars}字({cov_ratio:.0%}) "
+            f"· 得分 {fscore:.3f} · {verdict}"
+        )
     return format_info("最近一次召回", "\n".join(lines))
 
 

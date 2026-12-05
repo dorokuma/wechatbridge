@@ -2017,6 +2017,109 @@ class TestV118MemoryPigE2ECommit3(unittest.IsolatedAsyncioTestCase):
         injected = [ln for ln in lines if "可能相关的历史" in json.dumps(ln, ensure_ascii=False)]
         self.assertTrue(injected, f"no recall injected into pig prompts: {lines}")
 
+    async def test_pig_e2e_without_new_recalls_after_recent_window(self):
+        """§2 case 10b: real process_message + real fake-pig binary, no /new."""
+        import asyncio
+        from unittest import mock
+        from unittest.mock import AsyncMock, MagicMock
+        from wechatbridge import main as mm, memory as mem, memory_store as ms, postrun
+        from wechatbridge.ilink import SendResult
+        from wechatbridge.config import config
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        db = os.path.join(td.name, "memory.db")
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        ms.init_db(db)
+        ms.get_connection(db)
+        ms.reset_epoch_floor()
+        self.addCleanup(lambda: mem.teardown_memory())
+        self.addCleanup(postrun.clear_post_run_hooks)
+        shim = os.path.join(td.name, "pigshim.sh")
+        with open(shim, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexec " + sys.executable + " " + _FAKE_PIG + ' "$@"\n')
+        os.chmod(shim, 0o755)
+        pig_log = os.path.join(td.name, "pig_no_new.log")
+        patches = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: db),
+            mock.patch.object(config, "memory_enabled", True),
+            mock.patch.object(config, "session_base_dir", td.name),
+            mock.patch.object(config, "pig_binary_path", shim),
+            mock.patch.object(config, "progress_notice", False),
+            mock.patch.object(config, "confirm_keywords", []),
+            mock.patch.dict(os.environ, {
+                "FAKE_PIG_MODE": "argv_dump", "FAKE_PIG_LOG": pig_log,
+                "MAGPIE_API_KEY": "test-key-0123456789",
+                "WECHATBRIDGE_MAGPIE_API_KEY": "test-key-0123456789",
+            }, clear=False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        mem._hooks_registered = False
+        mem.setup_memory()
+        postrun.start_background_worker(maxsize=64)
+
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client._reply_to_user = "u"
+        client.send_message = AsyncMock(return_value=True)
+
+        def _msg(text):
+            return {"from_user_id": "u", "context_token": "c",
+                    "item_list": [{"type": 1, "text_item": {"text": text}}]}
+
+        peripheral = [
+            mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()),
+            mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()),
+            mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)),
+            mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()),
+            mock.patch.object(mm, "load_prefs", return_value={}),
+        ]
+        for p in peripheral:
+            p.start()
+            self.addCleanup(p.stop)
+
+        conn = ms.get_connection()
+        fake_now = {"t": time.time() - 86400}
+
+        async def _wait_until(predicate, what):
+            end = time.monotonic() + 3.0
+            while time.monotonic() < end:
+                if predicate():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail(f"timed out waiting for {what}")
+
+        with mock.patch.object(mem, "_now", lambda: fake_now["t"]), \
+             mock.patch.object(mem.recall, "_now", lambda: fake_now["t"]), \
+             mock.patch.object(mm, "_get_backend", return_value="pig"):
+            await mm.process_message(client, _msg(
+                "帮我看看这个路由器配置有没有问题，wan口拨号失败"))
+            await _wait_until(
+                lambda: conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 1,
+                "first pig ingest")
+            fake_now["t"] += 31 * 60
+            for i in range(11):  # real pig --continue turns, no /new
+                await mm.process_message(client, _msg(f"无关话题{i}聊点别的"))
+            await _wait_until(
+                lambda: conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 12,
+                "12 pig ingests")
+            self.assertEqual(ms.current_epoch(conn), 1)  # no /new sent
+            await mm.process_message(client, _msg("路由器配置又出问题了"))
+        await asyncio.wait_for(postrun.shutdown_background(timeout=0.5), 1.0)
+        with open(pig_log, encoding="utf-8") as f:
+            lines = [json.loads(x) for x in f if x.strip()]
+        self.assertGreaterEqual(len(lines), 12)
+        injected = [ln for ln in lines
+                    if "可能相关的历史" in json.dumps(ln, ensure_ascii=False)
+                    and "路由器配置" in json.dumps(ln, ensure_ascii=False)]
+        self.assertTrue(injected, f"no recall injected into pig prompt: {lines[-3:]}")
+
 
 if __name__ == "__main__":
     unittest.main()
