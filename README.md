@@ -92,14 +92,14 @@ Send these in WeChat; most are answered by the bridge itself — `/model`, `/mod
 | `/status` | Show current engine / model / modes / queue / workspace status |
 | `/stop` | Abort the running task (or cancel queued messages) |
 | `/mcp`, `/agent <name> <task>` | Extension-tool usage hint / rewrite your request into a subagent prompt |
-| `/recall on\|off\|status\|last` | Toggle/check automatic memory recall; `last` shows the most recent injected snippets (memory must be enabled) |
+| `/recall on\|off\|status\|last` | Toggle/check automatic memory recall; `last` shows the top-5 recall candidates with admission/rejection diagnostics (memory must be enabled) |
 | `/memory stats\|forget <keyword\|#id>\|wipe` | Memory stats / delete matching turns / wipe all memory (wipe needs confirmation) |
 
 Unsupported or TUI-only commands either get a polite refusal or are passed through to the CLI.
 
 <a id="persistent-memory"></a>
 
-## Persistent Memory (v1.18.0)
+## Persistent Memory (v1.18.1)
 
 When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** memory of your turns in `~/.local/share/wechatbridge/<instance>/memory/memory.db` (SQLite WAL) plus archived media under `memory/media/`. Before each reply it automatically recalls a few genuinely relevant past turns and injects a small, conservative snippet into the prompt; after each reply the turn is ingested asynchronously. Everything runs locally — no external API, no new dependencies.
 
@@ -107,7 +107,8 @@ When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** m
 
 - Each instance has its own store — memories are never shared across instances or machines.
 - Disabled by default: with `WECHATBRIDGE_MEMORY=off` there is zero behaviour change, no provider/hook registration and no `memory/` directory created. `/recall` and `/memory` still return a local "not enabled" card and are never forwarded to the backend LLM.
-- `/new` and `/clear` start a new memory epoch; the current epoch's turns are excluded from recall.
+- Recall excludes **only** the most recent 10 turns **or** 30 minutes **within the current epoch** (backend likely still holds them). Older same-epoch history, and every turn before `/new`/`/clear`, is fully recallable — automatic recall works even without ever running `/new`.
+- Chinese recall uses overlapping trigrams with query-character coverage admission (≥4 covered chars and ≥34% coverage); time decay only orders results, it never blocks an old but highly relevant match. `/recall last` lists the top-5 candidates (including rejected ones with reasons) for calibration.
 - Memory contents and media never enter INFO logs; snapshots are taken online via `VACUUM INTO` (see `deploy/memory-snapshot.py` and `deploy/hive-pull-memory-backup.sh`).
 
 | Environment variable | Default | Meaning |
@@ -117,6 +118,8 @@ When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** m
 | `WECHATBRIDGE_RECALL_BUDGET_BYTES` | `2400` | Byte budget of the injected recall block (≤8192) |
 | `WECHATBRIDGE_RECALL_HALF_LIFE_DAYS` | `90` | Half-life in days for recall time decay |
 | `WECHATBRIDGE_RECALL_IMAGE_HAMMING` | `6` | Max dHash Hamming distance for same-image recall (0–64) |
+| `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_TURNS` | `10` | Exclude the most recent N current-epoch turns from recall (0 = disable) |
+| `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_MINUTES` | `30` | Exclude current-epoch turns from the last M minutes from recall (0 = disable) |
 | `WECHATBRIDGE_MEMORY_MEDIA_MAX_MB` | `2048` | Archived-media disk cap per instance (0 = no disk copies) |
 | `WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES` | `16384` | Max UTF-8 bytes of user/reply text stored per turn |
 

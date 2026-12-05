@@ -5,6 +5,23 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-05
+
+### Fixed
+
+- **持久记忆自动关联从未触发（v1.18.0 缺陷）**：旧召回逻辑要求 `epoch > 1` 且只检索 `epoch < 当前` 的轮次；纪元仅在 `/new`/`/clear` 成功时推进，日常使用几乎从不推进，导致生产库全部 `epoch=1` 时召回恒为空。改为只排除**当前纪元近期窗口**（默认最近 10 轮或 30 分钟，后端大概率仍持有上下文）；更早的同纪元历史与全部旧纪元历史均可召回，无需执行 `/new` 即可触发。
+- **中文召回几乎不可命中**：旧逻辑用非重叠切片（对词语位置极度敏感）、`hits >= 2` 门槛且把时间衰减乘进准入分（30 天前的边缘命中被压到阈值以下）。改为停用片段空格切分 + 重叠 trigram（步长 1）+ 查询字符位置并集覆盖准入（`covered_chars >= 4` 且 `coverage_ratio >= 0.34`，BM25 仅排序不参与准入）；时间衰减彻底解耦为纯排序因子 `final_score = base_score × (0.7 + 0.3 × decay)`，高相关度的远期记忆不再被时间压死。
+- **`/recall last` 无法校准**：现记录最近一次召回的前 5 个候选（含已注入与全部被拒项），含轮次 id/日期/原因/覆盖字符数/覆盖率/最终分/是否准入/拒绝原因（`excluded_recent`/`below_coverage`/`below_threshold`/`deadline`/`empty_budget`/`no_query_terms` 等），零用户文本；INFO 日志仍只记整数计数。
+- **入库时钟接缝**：`_post_run_hook` 同步快照时间戳、`_ingest_turn_sync` 消费该快照，消除后台入库排队造成的近期窗口时序漂移。
+
+### Added
+
+- 新增两个环境变量 `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_TURNS`（默认 `10`）与 `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_MINUTES`（默认 `30`），负值钳为 `0`（关闭该维度排除）；`/recall status` 展示当前近期排除窗口。双语 README 与 `deploy/wechatbridge.env.example` 同步更新。
+
+### Notes
+
+- 现有 `memory.db` 与 `media/` 原地无缝兼容：`memory_store.py` 未改动，`user_version` 保持 `1`，FTS5 trigram 索引原生支持重叠查询，无需迁移或重建；升级节点无需改 `.env`，新配置走默认值。换说法的语义关联（如「血压药」↔「降压药」）仍属 v1.19 向量召回范围，本次不注入。
+
 ## [1.18.0] - 2026-12-04
 
 ### Added
