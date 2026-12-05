@@ -446,6 +446,14 @@ class AppConfig:
             os.getenv("WECHATBRIDGE_RECALL_IMAGE_HAMMING"),
         )
         recall_image_hamming = 6
+    # Recent-window exclusion: skip current-epoch turns within the most recent
+    # K turns OR M minutes (0 disables that bound). Clamp negatives to 0.
+    recall_exclude_recent_turns: int = max(
+        0, _env_int("WECHATBRIDGE_RECALL_EXCLUDE_RECENT_TURNS", 10)
+    )
+    recall_exclude_recent_minutes: int = max(
+        0, _env_int("WECHATBRIDGE_RECALL_EXCLUDE_RECENT_MINUTES", 30)
+    )
     # Soft cap for on-disk media archives in MB (0 = keep no disk copies).
     memory_media_max_mb: int = max(0, _env_int("WECHATBRIDGE_MEMORY_MEDIA_MAX_MB", 2048))
     # UTF-8 byte cap for a stored reply (floor 256 bytes).

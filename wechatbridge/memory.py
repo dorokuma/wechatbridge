@@ -35,6 +35,11 @@ _hooks_registered = False
 _PROVIDER = recall.memory_context_provider
 
 
+def _now() -> float:
+    """Injectable wall clock for ingest timestamp snapshots (test seam)."""
+    return time.time()
+
+
 # ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
@@ -169,11 +174,11 @@ def _post_run_hook(rec: TurnRecord) -> None:
     artifacts = json.dumps(getattr(res, "artifacts", []) or [], ensure_ascii=False)
 
     payload = {
-        "epoch": None, "user_text": user_text, "reply_text": reply_text,
-        "media": media, "instance": instance, "dedup_key": dedup_key,
-        "backend": backend, "model": model, "status": status_s,
-        "continued": continued, "send_ok": send_ok, "artifacts": artifacts,
-        "session_dir": session_dir,
+        "epoch": None, "ts": _now(), "user_text": user_text,
+        "reply_text": reply_text, "media": media, "instance": instance,
+        "dedup_key": dedup_key, "backend": backend, "model": model,
+        "status": status_s, "continued": continued, "send_ok": send_ok,
+        "artifacts": artifacts, "session_dir": session_dir,
     }
     try:
         submit_background(lambda p=payload: asyncio.to_thread(_ingest_turn_sync, p))
@@ -206,6 +211,7 @@ def _persist_epoch_floor(target: int) -> None:
 def _ingest_turn_sync(p: dict) -> None:
     """Run in a worker thread: write the turn + media to SQLite."""
     started = time.monotonic()
+    now = float(p.get("ts") or _now())
     count_media = 0
     try:
         base = store.ensure_memory_dirs(p["instance"])
@@ -229,7 +235,7 @@ def _ingest_turn_sync(p: dict) -> None:
             "INSERT INTO turns(ts, epoch, backend, model, status, continued, send_ok, "
             "dedup_key, user_text, reply_text, artifacts_json) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (time.time(), target_epoch, p["backend"], p["model"], p["status"],
+            (now, target_epoch, p["backend"], p["model"], p["status"],
              1 if p["continued"] else 0,
              None if p["send_ok"] is None else (1 if p["send_ok"] else 0),
              dedup, p["user_text"], p["reply_text"], p["artifacts"]),
@@ -250,7 +256,6 @@ def _ingest_turn_sync(p: dict) -> None:
             if not rel:
                 continue
             dhash = store.compute_image_dhash(fp) if getattr(item, "kind", "") == "image" else ""
-            now = time.time()
             size = getattr(item, "size", 0) or 0
             if size <= 0:
                 try:
@@ -311,6 +316,8 @@ def recall_status() -> dict:
             "budget_bytes": int(getattr(config, "recall_budget_bytes", 2400)),
             "half_life_days": float(getattr(config, "recall_half_life_days", 90.0)),
             "image_hamming": int(getattr(config, "recall_image_hamming", 6)),
+            "exclude_recent_turns": int(getattr(config, "recall_exclude_recent_turns", 10)),
+            "exclude_recent_minutes": int(getattr(config, "recall_exclude_recent_minutes", 30)),
         }
     conn = store.get_connection()
     return {
@@ -321,6 +328,8 @@ def recall_status() -> dict:
         "budget_bytes": int(getattr(config, "recall_budget_bytes", 2400)),
         "half_life_days": float(getattr(config, "recall_half_life_days", 90.0)),
         "image_hamming": int(getattr(config, "recall_image_hamming", 6)),
+        "exclude_recent_turns": int(getattr(config, "recall_exclude_recent_turns", 10)),
+        "exclude_recent_minutes": int(getattr(config, "recall_exclude_recent_minutes", 30)),
     }
 
 

@@ -8321,6 +8321,8 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fresh.recall_budget_bytes, 2400)
         self.assertEqual(fresh.recall_half_life_days, 90.0)
         self.assertEqual(fresh.recall_image_hamming, 6)
+        self.assertEqual(fresh.recall_exclude_recent_turns, 10)
+        self.assertEqual(fresh.recall_exclude_recent_minutes, 30)
         self.assertEqual(fresh.memory_media_max_mb, 2048)
         self.assertEqual(fresh.memory_reply_max_bytes, 16384)
         env = {
@@ -8329,6 +8331,8 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
             "WECHATBRIDGE_RECALL_BUDGET_BYTES": "99999",
             "WECHATBRIDGE_RECALL_HALF_LIFE_DAYS": "-3",
             "WECHATBRIDGE_RECALL_IMAGE_HAMMING": "200",
+            "WECHATBRIDGE_RECALL_EXCLUDE_RECENT_TURNS": "-3",
+            "WECHATBRIDGE_RECALL_EXCLUDE_RECENT_MINUTES": "-10",
             "WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES": "10",
         }
         # These knobs are class-level statics computed at IMPORT time. To test
@@ -8341,7 +8345,9 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
             "print(json.dumps({"
             "'enabled':C.memory_enabled,'max_items':C.recall_max_items,"
             "'budget':C.recall_budget_bytes,'half':C.recall_half_life_days,"
-            "'hamming':C.recall_image_hamming,'reply':C.memory_reply_max_bytes}))"
+            "'hamming':C.recall_image_hamming,'reply':C.memory_reply_max_bytes,"
+            "'excl_turns':C.recall_exclude_recent_turns,"
+            "'excl_minutes':C.recall_exclude_recent_minutes}))"
         )
         proc = subprocess.run(["python3", "-c", probe], env=env,
                               capture_output=True, text=True)
@@ -8353,6 +8359,8 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vals["half"], 90.0)          # <=0 -> 90
         self.assertEqual(vals["hamming"], 6)          # out of 0..64 -> 6
         self.assertEqual(vals["reply"], 256)          # floor 256
+        self.assertEqual(vals["excl_turns"], 0)       # negative -> clamp 0
+        self.assertEqual(vals["excl_minutes"], 0)     # negative -> clamp 0
 
     def test_instance_path_memory_two_instance_isolation(self):
         from wechatbridge import config as cfg_mod
@@ -8890,23 +8898,37 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
 
     def test_recall_trigram_threshold_and_epoch_exclusion(self):
         from wechatbridge.prompting import PromptContext
-        # Prior-epoch turn with a 6-char Chinese phrase -> 2 non-overlap trigrams.
+        # Prior-epoch turn with a Chinese phrase -> overlapping trigrams.
         self._insert_turn("上海天气怎么样今天", "回复说上海天气不错", epoch=1)
         self.ms.set_meta("epoch", "2")
-        # Query shares both trigrams -> admitted.
+        # Query shares overlapping trigrams -> admitted.
         ctx = PromptContext(user_text="上海天气怎么样", backend="agy")
         blk = self.rec.memory_context_provider(ctx)
         self.assertIsNotNone(blk)
         self.assertIn("上海天气", blk.text)
         self.assertNotIn("@", blk.text.split("你：")[0])
-        # Single 3-char trigram must NOT inject (S2 hard gate).
+        # Single 3-char trigram must NOT inject (covered_chars 3 < 4).
         ctx2 = PromptContext(user_text="上海天", backend="agy")
         self.assertIsNone(self.rec.memory_context_provider(ctx2))
-        # Current-epoch turn alone must not be recalled.
+        # A CURRENT-epoch turn inside the recent window is excluded, but the
+        # reason must be `excluded_recent` (not the removed epoch<=1 early-out).
         conn = self.ms.get_connection()
         conn.execute("DELETE FROM turns")
         self._insert_turn("北京烤鸭很好吃呀", "回复", epoch=self.ms.current_epoch())
-        self.assertIsNone(self.rec.memory_context_provider(PromptContext(user_text="北京烤鸭很好吃")))
+        self.assertIsNone(self.rec.memory_context_provider(
+            PromptContext(user_text="北京烤鸭很好吃")))
+        self.assertEqual(self.rec.get_last_recall()["reason"], "excluded_recent")
+        # epoch stays 1 (never /new), yet a turn 2h old + 10 newer filler turns
+        # is OUTSIDE both the 10-turn and 30-minute window -> recalled.
+        conn.execute("DELETE FROM turns")
+        old = time.time() - 7200
+        self._insert_turn("上海天气怎么样今天", "回复说上海天气不错", epoch=1, ts=old)
+        for i in range(10):
+            self._insert_turn(f"无关话题{i}", "回复", epoch=1, ts=time.time() - 60)
+        blk = self.rec.memory_context_provider(
+            PromptContext(user_text="上海天气怎么样", backend="agy"))
+        self.assertIsNotNone(blk)
+        self.assertIn("上海天气", blk.text)
 
     def test_recall_budget_utf8_safe_and_last_snapshot(self):
         from wechatbridge.prompting import PromptContext
@@ -8933,7 +8955,10 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
         and recall a matching history, while a 3-char query stays blocked."""
         from wechatbridge.prompting import PromptContext
         terms = self.rec.build_query_terms("天气怎么样")
-        self.assertEqual(len(terms), 2)  # left trigram + right trigram
+        # Overlapping step-1 trigrams with the functional tail "怎么样" filtered.
+        self.assertEqual(terms, ["天气怎", "气怎么"])
+        full = self.rec.build_query_terms("路由器配置")
+        self.assertEqual(full, ["路由器", "由器配", "器配置"])
         self._insert_turn("上海天气怎么样今天", "回复说天气不错", epoch=1)
         self.ms.set_meta("epoch", "2")
         blk = self.rec.memory_context_provider(PromptContext(user_text="天气怎么样"))
@@ -9691,6 +9716,347 @@ class TestV118DeployBackupScripts(unittest.TestCase):
 def read_text(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+# ---------------------------------------------------------------------------
+# v1.18.1 recall-fix acceptance cases (§2; table shared with v1.19 vector recall)
+# ---------------------------------------------------------------------------
+RECALL_EVAL_CASES = [
+    {"case_id": 1, "category": "must_hit",
+     "query": "路由器配置又出问题了",
+     "history_user": "帮我看看这个路由器配置有没有问题，wan口拨号失败",
+     "history_reply": "wan口拨号失败通常是账号或线路问题",
+     "expect_v118": True, "expect_v119": True},
+    {"case_id": 2, "category": "must_hit",
+     "query": "我上次问的路由器配置怎么弄",
+     "history_user": "帮我看看这个路由器配置有没有问题，wan口拨号失败",
+     "history_reply": " wan口拨号失败通常是账号或线路问题",
+     "expect_v118": True, "expect_v119": True},
+    {"case_id": 3, "category": "must_hit",
+     "query": "那个xray的reality配置",
+     "history_user": "xray reality 配置一直握手失败怎么办",
+     "history_reply": "检查 shortId 和 serverName",
+     "expect_v118": True, "expect_v119": True},
+    {"case_id": 5, "category": "must_miss",
+     "query": "帮我写个配置文件",
+     "history_user": "帮我看看这个路由器配置有没有问题",
+     "history_reply": "请提供错误信息",
+     "expect_v118": False, "expect_v119": False},
+    {"case_id": 6, "category": "must_miss",
+     "query": "我上次问的问题你还记得吗",
+     "history_user": "帮我看看这个路由器配置有没有问题",
+     "history_reply": "请提供错误信息",
+     "expect_v118": False, "expect_v119": False},
+    {"case_id": 8, "category": "semantic_v119",
+     "query": "血压药什么时候吃",
+     "history_user": "医生说降压药早上饭后吃，每天一次",
+     "history_reply": "遵医嘱",
+     "expect_v118": False, "expect_v119": True},
+    {"case_id": 9, "category": "semantic_v119",
+     "query": "上周说的那家餐厅叫什么",
+     "history_user": "推荐你去静安寺那家本帮菜餐厅，叫老吉士",
+     "history_reply": "记得提前订位",
+     "expect_v118": False, "expect_v119": True},
+]
+
+
+class TestV1181RecallFixes(unittest.IsolatedAsyncioTestCase):
+    """v1.18.1: recent-window exclusion + overlapping-CJK recall (§2 cases)."""
+
+    def setUp(self):
+        from wechatbridge import memory as mem, memory_recall as rec
+        from wechatbridge import memory_store as ms, postrun, prompting
+        self.mem, self.rec, self.ms = mem, rec, ms
+        self.postrun, self.prompting = postrun, prompting
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.db = os.path.join(self.td.name, "memory.db")
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        ms.init_db(self.db)
+        ms.get_connection(self.db)
+        prompting.clear_context_providers()
+        postrun.clear_post_run_hooks()
+        self.addCleanup(prompting.clear_context_providers)
+        self.addCleanup(postrun.clear_post_run_hooks)
+        self.addCleanup(lambda: setattr(mem, "_hooks_registered", False))
+        self.patchers = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: self.td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: self.db),
+            mock.patch.object(rec.config, "memory_enabled", True),
+            mock.patch.object(mem.config, "memory_enabled", True),
+        ]
+        for p in self.patchers:
+            p.start()
+            self.addCleanup(p.stop)
+        self.ms.reset_epoch_floor()
+
+    def _conn(self):
+        return self.ms.get_connection()
+
+    def _clear(self):
+        self._conn().execute("DELETE FROM turns")
+
+    def _insert(self, user_text, reply_text="", epoch=1, ts=None):
+        cur = self._conn().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (ts if ts is not None else time.time(), epoch, user_text, reply_text),
+        )
+        return cur.lastrowid
+
+    def _fill_recent(self, n, epoch=1, base_ts=None):
+        base = base_ts if base_ts is not None else time.time() - 30
+        for i in range(n):
+            # Strictly decreasing but all newer than the 2h/365d test history.
+            self._insert(f"无关话题{i}今天吃点什么", "回复", epoch=epoch,
+                         ts=base - i * 0.001)
+
+    def _recall(self, query, fts=True):
+        from wechatbridge.prompting import PromptContext
+        with mock.patch.object(self.ms, "fts_trigram_available", lambda: fts):
+            blk = self.rec.memory_context_provider(
+                PromptContext(user_text=query, backend="agy"))
+        return blk, self.rec.get_last_recall()
+
+    def _diag(self, snap):
+        return snap["candidates"][0] if snap["candidates"] else {}
+
+    def test_table_driven_chinese_recall_cases(self):
+        """§2 cases 1/2/3 (hit) + 5/6 (miss), FTS5 and LIKE fallback."""
+        measured = {}
+        for fts in (True, False):
+            mode = "fts5+trigram" if fts else "like"
+            for case in RECALL_EVAL_CASES:
+                if case["category"] not in ("must_hit", "must_miss"):
+                    continue
+                with self.subTest(mode=mode, case_id=case["case_id"]):
+                    self._clear()
+                    self._insert(case["history_user"], case["history_reply"],
+                                 epoch=1, ts=time.time() - 7200)
+                    self._fill_recent(10)
+                    blk, snap = self._recall(case["query"], fts=fts)
+                    diag = self._diag(snap)
+                    measured[(mode, case["case_id"])] = (
+                        diag.get("covered_chars"), diag.get("coverage_ratio"),
+                        diag.get("final_score"), diag.get("admitted"),
+                        diag.get("reject_reason"), snap["reason"],
+                    )
+                    self.assertEqual(blk is not None, case["expect_v118"],
+                                     f"mode={mode} case={case} snap={snap}")
+                    if case["expect_v118"]:
+                        self.assertIn("路由器配置" if case["case_id"] in (1, 2)
+                                      else "reality", blk.text)
+                        self.assertTrue(diag["admitted"])
+                        self.assertGreaterEqual(diag["covered_chars"], 4)
+                        self.assertGreaterEqual(diag["coverage_ratio"], 0.34)
+        # Pin the exact calibrated values (from the real provider, not copies).
+        self.assertEqual(measured[("fts5+trigram", 1)], (5, 0.5, 0.594, True, "", ""))
+        self.assertEqual(measured[("fts5+trigram", 2)], (5, 0.625, 0.662, True, "", ""))
+        self.assertEqual(measured[("fts5+trigram", 3)], (11, 0.786, 0.882, True, "", ""))
+        self.assertEqual(measured[("like", 1)][:2], (5, 0.5))
+        self.assertEqual(measured[("like", 3)][:2], (11, 0.786))
+
+    def test_recall_semantic_v119_known_limits(self):
+        """§2 cases 8/9: documented v1.19 gaps; v1.18 must NOT inject."""
+        for case in RECALL_EVAL_CASES:
+            if case["category"] != "semantic_v119":
+                continue
+            with self.subTest(case_id=case["case_id"]):
+                self._clear()
+                self._insert(case["history_user"], case["history_reply"],
+                             epoch=1, ts=time.time() - 7200)
+                self._fill_recent(10)
+                blk, snap = self._recall(case["query"])
+                self.assertIsNone(blk)
+                self.assertTrue(case["expect_v119"])  # target for v1.19
+
+    def test_same_image_rescaled_jpeg_recalled_in_epoch1_and_recent_excluded(self):
+        """§2 case 4: same image (rescaled JPEG) recalled in epoch 1, and the
+        same turn is excluded when it is inside the recent window."""
+        from PIL import Image, ImageDraw
+        from wechatbridge.media import MediaItem
+        img = Image.new("RGB", (120, 90), (30, 60, 200))
+        d = ImageDraw.Draw(img)
+        d.rectangle([10, 10, 100, 70], outline=(255, 255, 0), width=4)
+        src = os.path.join(self.td.name, "orig.png")
+        img.save(src)
+        sha = self.ms.sha256_file(src)
+        small = os.path.join(self.td.name, "rescaled.jpg")
+        img.resize((40, 30), Image.BILINEAR).save(small, "JPEG", quality=85)
+        media_root = os.path.join(self.td.name, "media")
+        rel = self.ms.archive_media(src, media_root, sha)
+        conn = self._conn()
+        tid = self._insert("看这张图片", "图片回复", epoch=1, ts=time.time() - 7200)
+        conn.execute(
+            "INSERT INTO media(sha256,kind,dhash,rel_path,size,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (sha, "image", self.ms.compute_image_dhash(src), rel,
+             os.path.getsize(src), time.time(), time.time()),
+        )
+        conn.execute("INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid, sha))
+        self._fill_recent(10)
+        inbound = MediaItem(kind="image", local_path=small)
+        from wechatbridge.prompting import PromptContext
+        blk = self.rec.memory_context_provider(
+            PromptContext(user_text="", backend="agy", media_items=(inbound,)))
+        self.assertIsNotNone(blk)
+        self.assertIn("memory/media/", blk.text)
+        self.assertNotIn(self.td.name, blk.text)
+        # Move the matching turn into the recent window: must be excluded.
+        conn.execute("UPDATE turns SET ts=? WHERE id=?", (time.time() - 60, tid))
+        conn.execute("UPDATE turns SET ts=? WHERE id>?", (time.time() - 7200, tid))
+        blk2, snap2 = self.rec.memory_context_provider(
+            PromptContext(user_text="", backend="agy", media_items=(inbound,))), self.rec.get_last_recall()
+        self.assertIsNone(blk2)
+        self.assertEqual(snap2["reason"], "excluded_recent")
+
+    def test_recent_window_exclusion_turns_or_minutes_and_recall_last_diagnostics(self):
+        """§2 case 7: turns-bound OR minutes-bound exclusion; /recall last
+        diagnostics; /recall status window display; below_coverage candidate."""
+        from wechatbridge.prompting import PromptContext
+        q = "路由器配置又出问题了"
+        hist = "帮我看看这个路由器配置有没有问题，wan口拨号失败"
+        # 7a: 2h old but within the last 10 current-epoch turns -> excluded.
+        self._clear()
+        self._insert(hist, "回复", epoch=1, ts=time.time() - 7200)
+        self._fill_recent(9)  # history is the 10th -> INSIDE the last 10 turns
+        blk, snap = self._recall(q)
+        self.assertIsNone(blk)
+        self.assertEqual(snap["reason"], "excluded_recent")
+        diag = self._diag(snap)
+        self.assertEqual(diag["covered_chars"], 5)
+        self.assertEqual(diag["coverage_ratio"], 0.5)
+        self.assertFalse(diag["admitted"])
+        self.assertEqual(diag["reject_reason"], "excluded_recent")
+        from wechatbridge.slash_meta import _fmt_last_recall, _fmt_recall_status
+        card = _fmt_last_recall(snap)
+        self.assertIn("覆盖 5字(50%)", card)
+        self.assertIn("拒绝(excluded_recent)", card)
+        # 7b: 10 min old but outside the last 10 turns -> excluded by minutes.
+        self._clear()
+        self._insert(hist, "回复", epoch=1, ts=time.time() - 600)
+        self._fill_recent(11)
+        blk, snap = self._recall(q)
+        self.assertIsNone(blk)
+        self.assertEqual(snap["reason"], "excluded_recent")
+        self.assertEqual(self._diag(snap)["reject_reason"], "excluded_recent")
+        # below_coverage: only a single 3-char trigram matches (3 chars < 4).
+        self._clear()
+        self._insert("路由器坏了", "回复", epoch=1, ts=time.time() - 7200)
+        self._fill_recent(10)
+        blk, snap = self._recall("路由器")
+        self.assertIsNone(blk)
+        self.assertEqual(snap["reason"], "below_coverage")
+        self.assertEqual(self._diag(snap)["reject_reason"], "below_coverage")
+        status_card = _fmt_recall_status(self.mem.recall_status())
+        self.assertIn("最近 10 轮 / 30 分钟", status_card)
+
+    def test_time_decay_orders_only_never_blocks_old_admission(self):
+        """§1.3: 365-day-old exact match still admitted; recency only orders."""
+        q = "路由器配置又出问题了"
+        hist = "帮我看看这个路由器配置有没有问题，wan口拨号失败"
+        self._clear()
+        old = time.time() - 365 * 86400
+        self._insert(hist, "回复", epoch=1, ts=old)
+        self._fill_recent(10)
+        blk, snap = self._recall(q)
+        self.assertIsNotNone(blk)
+        diag = self._diag(snap)
+        self.assertEqual(diag["covered_chars"], 5)
+        self.assertEqual(diag["coverage_ratio"], 0.5)
+        self.assertGreaterEqual(diag["final_score"], 0.5 * 0.7)
+        old_score = diag["final_score"]
+        # Same query, same text 3 days ago: strictly higher ordering score.
+        self._clear()
+        self._insert(hist, "回复", epoch=1, ts=time.time() - 3 * 86400)
+        self._fill_recent(10)
+        _, snap2 = self._recall(q)
+        self.assertGreater(self._diag(snap2)["final_score"], old_score)
+        # High-relevance 365d old beats low-relevance 3d old when both admitted.
+        self._clear()
+        self._insert(hist, "回复", epoch=1, ts=old)
+        self._insert("路由器啊", "回复", epoch=1, ts=time.time() - 3 * 86400)
+        self._fill_recent(10)
+        blk3, snap3 = self._recall(q)
+        self.assertIsNotNone(blk3)
+        self.assertIn("回复", blk3.text)
+        finals = [c["final_score"] for c in snap3["candidates"] if c["admitted"]]
+        self.assertTrue(finals)
+        self.assertGreaterEqual(max(finals), old_score)
+
+    async def test_e2e_fake_agy_without_new_recalls_after_recent_window(self):
+        """§2 case 10a: real process_message + fake agy, NEVER send /new."""
+        from wechatbridge import main as mm
+        from wechatbridge.postrun import start_background_worker, shutdown_background
+        from wechatbridge.result import RunResult, RunStatus
+        self.ms.reset_epoch_floor()
+        self.mem._hooks_registered = False
+        self.mem.setup_memory()
+        start_background_worker(maxsize=64)
+        self.addCleanup(self.mem.teardown_memory)
+        prompts = []
+
+        async def _llm(prompt):
+            prompts.append(prompt)
+            return RunResult(text="答复", status=RunStatus.OK, backend="agy")
+
+        def _msg(text):
+            return {"from_user_id": "u", "context_token": "c",
+                    "item_list": [{"type": 1, "text_item": {"text": text}}]}
+
+        peripheral = [
+            mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()),
+            mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()),
+            mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)),
+            mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()),
+            mock.patch.object(mm, "load_prefs", return_value={}),
+            mock.patch.object(mm.config, "confirm_keywords", []),
+        ]
+        for p in peripheral:
+            p.start()
+            self.addCleanup(p.stop)
+
+        conn = self._conn()
+        fake_now = {"t": time.time() - 86400}
+
+        async def _wait_until(predicate, what):
+            end = time.monotonic() + 3.0
+            while time.monotonic() < end:
+                if predicate():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail(f"timed out waiting for {what}")
+
+        with mock.patch.object(self.mem, "_now", lambda: fake_now["t"]), \
+             mock.patch.object(self.rec, "_now", lambda: fake_now["t"]), \
+             mock.patch.object(mm, "_get_backend", return_value="agy"), \
+             mock.patch.object(mm, "_run_llm", new=AsyncMock(side_effect=_llm)):
+            await mm.process_message(self._client_agy(), _msg(
+                "帮我看看这个路由器配置有没有问题，wan口拨号失败"))
+            await _wait_until(
+                lambda: conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 1,
+                "first ingest")
+            fake_now["t"] += 31 * 60  # advance past the 30-minute bound
+            for i in range(11):  # 11 unrelated turns -> outside the 10-turn bound
+                await mm.process_message(self._client_agy(), _msg(f"无关话题{i}聊点别的"))
+            await _wait_until(
+                lambda: conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] >= 12,
+                "12 ingests")
+            self.assertEqual(self.ms.current_epoch(conn), 1)  # never /new
+            await mm.process_message(self._client_agy(), _msg("路由器配置又出问题了"))
+        self.assertTrue(any("可能相关的历史" in p and "路由器配置" in p for p in prompts),
+                        f"no recall injected into agy prompt: {prompts[-3:]}")
+        await shutdown_background(timeout=0.5)
+
+    def _client_agy(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client._reply_to_user = "u"
+        client.send_message = AsyncMock(return_value=True)
+        client.download_and_decrypt_media = AsyncMock(return_value=b"")
+        return client
 
 
 if __name__ == "__main__":
