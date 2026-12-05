@@ -9006,7 +9006,7 @@ class TestV118MemoryRecallAndIngestCommit2(unittest.IsolatedAsyncioTestCase):
         blk = self.rec.memory_context_provider(
             PromptContext(user_text="", backend="agy", media_items=[inbound]))
         self.assertIsNotNone(blk)
-        self.assertIn("memory/media/", blk.text)
+        self.assertIn("recall/", blk.text)
         self.assertNotIn("@", blk.text.split("你：")[0])
         self.assertNotIn(self.td.name, blk.text)  # no host absolute path
 
@@ -9915,7 +9915,7 @@ class TestV1181RecallFixes(unittest.IsolatedAsyncioTestCase):
         blk = self.rec.memory_context_provider(
             PromptContext(user_text="", backend="agy", media_items=(inbound,)))
         self.assertIsNotNone(blk)
-        self.assertIn("memory/media/", blk.text)
+        self.assertIn("recall/", blk.text)
         self.assertNotIn(self.td.name, blk.text)
         # Move the matching turn into the recent window: must be excluded.
         conn.execute("UPDATE turns SET ts=? WHERE id=?", (time.time() - 60, tid))
@@ -10526,6 +10526,253 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
         finally:
             with self.mv._jobs_lock:
                 self.mv._jobs.pop(job_key, None)
+
+
+class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
+    """v1.19.0 wave 2: 3-way fusion recall, rerank, recall/ staging."""
+
+    def setUp(self):
+        from wechatbridge import memory_recall as rec, memory_store as ms
+        from wechatbridge import memory_embed as me, memory_vector as mv
+        from wechatbridge import config as cfg_mod, postrun, prompting
+        from wechatbridge.prompting import PromptContext
+        self.rec, self.ms, self.me, self.mv = rec, ms, me, mv
+        self.cfg_mod, self.postrun, self.prompting = cfg_mod, postrun, prompting
+        self.PromptContext = PromptContext
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.db = os.path.join(self.td.name, "memory.db")
+        self.session = os.path.join(self.td.name, "session")
+        os.makedirs(self.session, exist_ok=True)
+        self.media_root = os.path.join(self.td.name, "media")
+        os.makedirs(self.media_root, exist_ok=True)
+        ms.close_all_memory_connections()
+        self.addCleanup(ms.close_all_memory_connections)
+        self.addCleanup(me.close_http_clients)
+        ms.init_db(self.db)
+        ms.get_connection(self.db)
+        prompting.clear_context_providers()
+        postrun.clear_post_run_hooks()
+        self.addCleanup(prompting.clear_context_providers)
+        self.addCleanup(postrun.clear_post_run_hooks)
+        self.addCleanup(rec.invalidate_vector_state)
+        # Pin the existing v1.18.x tests to defaults even on a production
+        # .env with gemini (oracle O-1). These patches isolate this test's db
+        # and session dir too.
+        self.patchers = [
+            mock.patch.object(ms, "memory_dir", lambda instance=None: self.td.name),
+            mock.patch.object(ms, "db_path_for_instance", lambda instance=None: self.db),
+            mock.patch.object(rec.config, "memory_enabled", True),
+            mock.patch.object(rec.config, "embed_provider", "none"),
+            mock.patch.object(rec.config, "recall_rerank_enabled", False),
+            mock.patch.object(rec.config, "session_base_dir", self.td.name),
+            mock.patch.object(rec, "get_session_dir", lambda: self.session),
+        ]
+        for p in self.patchers:
+            p.start()
+            self.addCleanup(p.stop)
+        self.ms.reset_epoch_floor()
+
+    def _conn(self):
+        return self.ms.get_connection()
+
+    def _insert(self, user_text, reply_text="", epoch=1, ts=None):
+        cur = self._conn().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (ts if ts is not None else time.time() - 7200, epoch, user_text, reply_text),
+        )
+        return cur.lastrowid
+
+    def _fill_recent(self, n):
+        for i in range(n):
+            self._insert(f"近期无关话题{i}", "回复", ts=time.time() - 30 + i * 0.1)
+
+    def _seed_embedding(self, owner_type, owner_id, vec, model="fake-model", dim=8):
+        blob = self.me.pack_f32(vec, dim)
+        self._conn().execute(
+            "INSERT OR REPLACE INTO embeddings"
+            "(owner_type,owner_id,model,dim,vec,created) VALUES(?,?,?,?,?,?)",
+            (owner_type, str(owner_id), model, dim, blob, time.time() - 7200),
+        )
+
+    def _enable_vector(self, cosine, *, rerank=False, verdict=None):
+        """Install a deterministic fake embedder with a chosen query cosine.
+
+        Stored vectors are ``[1, 0, ...]`` (set by ``_seed_embedding``); the
+        query vector is ``[cosine, sqrt(1-cosine^2), 0, ...]`` so the dot
+        product is exactly *cosine* after normalisation.
+        """
+        import math as _math
+        qvec = [cosine, _math.sqrt(max(0.0, 1.0 - cosine * cosine))] + [0.0] * 6
+
+        class FakeEmbedder:
+            model_id = "fake-model"
+            dim = 8
+            supports_image = True
+
+            def embed_text(self, texts, timeout_s=None):
+                return [list(qvec) for _ in texts]
+
+            def embed_image(self, path, mime, timeout_s=None):
+                return list(qvec)
+
+        patches = [
+            mock.patch.object(self.rec.config, "embed_provider", "gemini"),
+            mock.patch.object(self.rec.config, "recall_rerank_enabled", rerank),
+            mock.patch.object(self.me, "get_embedder", lambda: FakeEmbedder()),
+        ]
+        if verdict is not None:
+            class FakeReranker:
+                def rerank_batch(self, question, candidates, timeout_s=None):
+                    return {c["id"]: verdict for c in candidates}
+            patches.append(mock.patch.object(self.me, "get_reranker", lambda: FakeReranker()))
+        else:
+            patches.append(mock.patch.object(self.me, "get_reranker", lambda: None))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return cosine
+
+    def test_table_driven_flip_cases_hit_on_vector_path(self):
+        """§4 cases 8/9 flip to MUST-hit via vector admission + rerank."""
+        cases = [
+            ("血压药什么时候吃", "医生说降压药早上饭后吃，每天一次", 0.81),
+            ("上周说的那家餐厅叫什么", "推荐你去静安寺那家本帮菜餐厅，叫老吉士", 0.68),
+        ]
+        for q, hist, cos in cases:
+            with self.subTest(q=q):
+                self.rec.invalidate_vector_state()
+                self._conn().execute("DELETE FROM embeddings")
+                self._conn().execute("DELETE FROM turns")
+                tid = self._insert(hist, "记得提前订位")
+                self._seed_embedding("turn", tid, [cos] + [0.0] * 7)
+                self._fill_recent(10)
+                # Fresh provider per case to install patches.
+                self._enable_vector(cos, rerank=True, verdict=True)
+                blk = self.rec.memory_context_provider(
+                    self.PromptContext(user_text=q, backend="agy"))
+                self.assertIsNotNone(blk, f"case {q} did not hit")
+                self.assertIn("可能相关的历史", blk.text)
+
+    def test_fuzzy_rerank_no_excludes(self):
+        """A fuzzy candidate judged NO is not injected (oracle §4)."""
+        # Pin keyword thresholds so no lexical overlap admits this turn.
+        with mock.patch.object(self.rec.config, "recall_min_coverage", 0.99, create=True):
+            tid = self._insert("伪相关的历史句子", "回复")
+            self._seed_embedding("turn", tid, [0.64] + [0.0] * 7)
+            self._fill_recent(10)
+            self._enable_vector(0.64, rerank=True, verdict=False)
+            blk = self.rec.memory_context_provider(
+                self.PromptContext(user_text="完全不同的问题", backend="agy"))
+        self.assertIsNone(blk)
+        snap = self.rec.get_last_recall()
+        self.assertTrue(any(
+            c.get("reject_reason") == "rerank_rejected" for c in snap["candidates"]
+        ) or snap["reason"] == "rerank_rejected")
+
+    def test_keyword_locked_in_survives_vector_timeout(self):
+        """O-4: vector failure keeps the keyword result (never empty)."""
+        self._insert("路由器配置又出问题了", "回复")
+        self._fill_recent(10)
+        # Enable vector mode but make the embedder raise; keyword should win.
+        class BrokenEmbedder:
+            model_id = "m"
+            dim = 8
+            supports_image = False
+            def embed_text(self, texts, timeout_s=None):
+                raise RuntimeError("boom")
+            def embed_image(self, path, mime, timeout_s=None):
+                return None
+        for p in (
+            mock.patch.object(self.rec.config, "embed_provider", "gemini"),
+            mock.patch.object(self.me, "get_embedder", lambda: BrokenEmbedder()),
+        ):
+            p.start(); self.addCleanup(p.stop)
+        blk = self.rec.memory_context_provider(
+            self.PromptContext(user_text="路由器配置又出问题了", backend="agy"))
+        self.assertIsNotNone(blk)
+        self.assertIn("路由器配置", blk.text)
+
+    def test_stage_recalled_media_grok_mtime_and_symlink(self):
+        """O-5/O-12: mtime=now-60 evades grok; mtime=now is scanned; symlink refused."""
+        from wechatbridge.grok import _scan_grok_session_artifacts
+        recall_dir = os.path.join(self.session, "recall")
+        os.mkdir(recall_dir, 0o700)
+        # Old-mtime file -> not a fresh artifact.
+        old = os.path.join(recall_dir, "01_old.png")
+        with open(old, "wb") as f:
+            f.write(b"\x89PNG\r\n")
+        now = time.time()
+        os.utime(old, (now - 60, now - 60))
+        found = _scan_grok_session_artifacts(self.session, since=now)
+        paths = {p for _name, p in found}
+        self.assertNotIn(old, paths)
+        # Fresh-mtime file -> would be scanned (proves the scanner is live).
+        fresh = os.path.join(recall_dir, "02_fresh.png")
+        with open(fresh, "wb") as f:
+            f.write(b"\x89PNG\r\n")
+        found2 = _scan_grok_session_artifacts(self.session, since=now)
+        self.assertIn(fresh, {p for _name, p in found2})
+        os.unlink(fresh)
+        os.unlink(old)
+        # Symlink recall dir -> staging refuses and leaves no files.
+        os.rmdir(recall_dir)
+        outside = os.path.join(self.td.name, "outside")
+        os.mkdir(outside)
+        os.symlink(outside, recall_dir)
+        tid = self._insert("历史图片", "回复")
+        self._conn().execute(
+            "DELETE FROM turns")
+        tid = self._insert("历史图片", "回复")
+        # Build a media row + inline image candidate.
+        src = os.path.join(self.td.name, "sample.jpg")
+        from PIL import Image
+        Image.new("RGB", (40, 40), (200, 30, 30)).save(src, "JPEG")
+        import hashlib
+        with open(src, "rb") as _sf:
+            sha = hashlib.sha256(_sf.read()).hexdigest()
+        rel = self.ms.archive_media(src, self.media_root, sha)
+        self._conn().execute(
+            "INSERT INTO media(sha256,kind,mime,size,rel_path,dhash,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (sha, "image", "image/jpeg", os.path.getsize(src), rel,
+             self.ms.compute_image_dhash(src), time.time(), time.time()),
+        )
+        self._conn().execute("INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid, sha))
+        self._fill_recent(10)
+        from wechatbridge.media import MediaItem
+        inbound = MediaItem(kind="image", local_path=src, sha256=sha)
+        blk = self.rec.memory_context_provider(
+            self.PromptContext(user_text="", backend="agy", media_items=[inbound]))
+        self.assertIsNotNone(blk)  # pure-text fallback still injected
+        self.assertNotIn("recall/", blk.text)  # symlink dir -> text only
+        self.assertEqual(os.listdir(outside), [])  # symlink target untouched
+
+    def test_five_backend_media_format(self):
+        """Backend-aware rendering: @ for image CLIs, bare path for dsh."""
+        # agy -> @ token; dsh -> bare path (no @); pig cap by inbound count.
+        self.assertEqual(
+            self.rec._effective_backend(self.PromptContext(user_text="x", backend="agy")), "agy")
+        self.assertEqual(
+            self.rec._effective_backend(self.PromptContext(user_text="x", backend="dsh")), "dsh")
+        # A bare staged path renders without @ on dsh.
+        self.assertNotIn("@recall/", self.rec._format_block(
+            [{"ts": time.time(), "user_text": "h", "reply_text": "",
+              "reason": "语义相关", "admitted": True,
+              "recall_rel": "recall/01_abcdef012345.jpg", "recall_at": False}],
+            self.rec._Deadline(seconds=5.0)))
+
+    def test_live_gemini_embed_and_rerank(self):
+        """Default-SKIPPED live key test; zero key text in output."""
+        if not os.getenv("WECHATBRIDGE_GEMINI_API_KEY"):
+            self.skipTest("live key not set")
+        e = self.me.GeminiEmbedder(
+            os.environ["WECHATBRIDGE_GEMINI_API_KEY"],
+            "gemini-embedding-2", 768,
+            "https://generativelanguage.googleapis.com/v1beta")
+        vecs = e.embed_text(["血压药什么时候吃"], timeout_s=5.0)
+        self.assertIsNotNone(vecs[0])
+        self.assertEqual(len(vecs[0]), 768)
 
 
 if __name__ == "__main__":

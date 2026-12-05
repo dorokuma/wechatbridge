@@ -36,6 +36,7 @@ def host_dsh_home() -> str:  # noqa: F811 - facade wrapper
 _SESSION_TEMP_REL_DIRS = (
     "images",
     "files",
+    "recall",
     ".cache",
     os.path.join(".gemini", "antigravity-cli", "scratch"),
     os.path.join(".gemini", "antigravity-cli", "crashes"),

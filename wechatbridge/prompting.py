@@ -47,15 +47,25 @@ class PromptContext:
 ContextProvider = Callable[[PromptContext], ContextBlock | None]
 
 _providers: list[ContextProvider] = []
+# v1.19.0: per-provider timeout override. A provider without an entry keeps
+# the original 2.0s; zero providers remains byte-for-byte identity.
+_provider_timeouts: dict[ContextProvider, float] = {}
 
 
-def register_context_provider(fn: ContextProvider) -> None:
+def register_context_provider(
+    fn: ContextProvider, *, timeout_s: float | None = None
+) -> None:
     if not any(p is fn for p in _providers):
         _providers.append(fn)
+    if timeout_s is not None:
+        _provider_timeouts[fn] = float(timeout_s)
+    else:
+        _provider_timeouts.pop(fn, None)
 
 
 def clear_context_providers() -> None:
     _providers.clear()
+    _provider_timeouts.clear()
 
 
 def _truncate_utf8(text: str, budget: int) -> str:
@@ -81,9 +91,10 @@ async def assemble_prompt(user_text: str, ctx: PromptContext | None = None) -> s
     session_dir = get_session_dir()
     blocks: list[ContextBlock] = []
     for provider in list(_providers):
+        timeout = _provider_timeouts.get(provider, _PROVIDER_TIMEOUT_S)
         try:
             block = await asyncio.wait_for(
-                asyncio.to_thread(provider, ctx), timeout=_PROVIDER_TIMEOUT_S
+                asyncio.to_thread(provider, ctx), timeout=timeout
             )
         except asyncio.TimeoutError:
             logger.warning("context provider timed out; skipping")
