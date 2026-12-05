@@ -296,6 +296,51 @@ def _final_score(base_score: float, ts: float, half_life_days: float,
 
 
 # ---------------------------------------------------------------------------
+# Three-way RRF fusion (v1.19.0; only when embed_provider != 'none')
+# ---------------------------------------------------------------------------
+_RRF_K = 60
+
+
+def _annotate_source(cands: list[dict], source: str,
+                     quality_fn) -> None:
+    """Record each candidate's 1-based rank + raw quality within ONE source.
+
+    Ranks are by source quality descending. ``quality_fn(c)`` returns the
+    cross-source-comparable quality in [0, 1] (base score / cosine).
+    """
+    if not cands:
+        return
+    ordered = sorted(cands, key=lambda c: float(quality_fn(c)), reverse=True)
+    max_q = max((float(quality_fn(c)) for c in ordered), default=0.0)
+    denom = max_q if max_q > 1e-9 else 1.0
+    for idx, c in enumerate(ordered, start=1):
+        per = c.setdefault("_rrf", {})
+        # Normalise quality WITHIN this modality so text/dHash/cosine scores
+        # are comparable; keep rank for the standard RRF reciprocal term.
+        per[source] = (idx, min(1.0, max(0.0, float(quality_fn(c)) / denom)))
+
+
+def _apply_rrf(cands: dict, now: float, half_life: float) -> None:
+    """Fuse keyword/dHash/vector sources into ``final_score`` via RRF.
+
+    ``rrf(c) = sum(1 / (K + rank_s(c)))``. It is combined with the best
+    modality-normalised quality (``max_q``) and ONE time-decay factor;
+    candidate base scores are NOT decayed again here (no double decay).
+    Only admitted candidates are re-scored; admission itself is untouched.
+    """
+    for c in cands.values():
+        per = c.get("_rrf") or {}
+        if not per or not c["admitted"]:
+            continue
+        rrf = sum(1.0 / (_RRF_K + rank) for rank, _q in per.values())
+        max_q = max((q for _rank, q in per.values()), default=0.0)
+        decay_once = 0.7 + 0.3 * _decay(c["ts"], half_life, now)
+        fused = min(1.0, rrf * _RRF_K * max_q * decay_once)
+        c["final_score"] = fused
+        c["score"] = fused
+
+
+# ---------------------------------------------------------------------------
 # Recent-window exclusion (current epoch only)
 # ---------------------------------------------------------------------------
 def _build_window(conn: sqlite3.Connection, epoch: int, excl_turns: int,
@@ -779,7 +824,7 @@ def _rerank_fuzzy(
 # ---------------------------------------------------------------------------
 # Recall media staging (session-local recall/, dir_fd + O_NOFOLLOW, O-12)
 # ---------------------------------------------------------------------------
-def _stage_recalled_media(cands: list[dict], generation: int) -> None:
+def _stage_recalled_media(cands: list[dict], generation: int, ctx: PromptContext) -> None:
     """Copy admitted archived media into ``<session_dir>/recall/`` atomically.
 
     Opens the target dir with ``O_DIRECTORY | O_NOFOLLOW`` and uses ``dir_fd``
@@ -818,6 +863,25 @@ def _stage_recalled_media(cands: list[dict], generation: int) -> None:
         # A symlink that appeared between lstat and open -> text only.
         logger.warning("recall dir open refused; skipping media staging")
         return
+    # Per-round overwrite: clear PRIOR rounds' regular files in recall/ before
+    # staging this round, but only when our generation is still current (a
+    # late write from a superseded round must never clean up a newer round).
+    with _recall_generation_lock:
+        if generation != _recall_generation:
+            os.close(dir_fd)
+            return
+        try:
+            for name in os.listdir(dir_fd):
+                if name.startswith(".tmp."):
+                    continue  # an in-flight temp file from another thread
+                try:
+                    est = os.lstat(name, dir_fd=dir_fd)
+                    if stat.S_ISREG(est.st_mode):
+                        os.unlink(name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+        except OSError:
+            pass
     now = time.time()
     mem_dir = store.memory_dir()
     try:
@@ -826,10 +890,10 @@ def _stage_recalled_media(cands: list[dict], generation: int) -> None:
         conn = None
     backend = ""
     try:
-        backend = _effective_backend(_stage_recalled_media._ctx)
+        backend = _effective_backend(ctx)
     except Exception:
         backend = "agy"
-    inbound_count = len(getattr(_stage_recalled_media._ctx, "media_items", ()) or ())
+    inbound_count = len(getattr(ctx, "media_items", ()) or ())
     max_attach = 2 if backend == "pig" else 99
     if backend == "pig":
         max_attach = max(0, min(2, 8 - inbound_count))
@@ -892,10 +956,14 @@ def _stage_recalled_media(cands: list[dict], generation: int) -> None:
                 except OSError:
                     os.unlink(tmp_name, dir_fd=dir_fd)
                     continue
-                if generation != _recall_generation:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-                    return
-                os.replace(tmp_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                # Re-check generation UNDER THE LOCK immediately before the
+                # atomic rename (reviewer #7): a late round must never publish
+                # into the next turn's recall/ dir.
+                with _recall_generation_lock:
+                    if generation != _recall_generation:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                        return
+                    os.replace(tmp_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except OSError:
                 try:
                     os.unlink(tmp_name, dir_fd=dir_fd)
@@ -924,7 +992,10 @@ def _format_block(cands: list[dict], dl: _Deadline) -> str:
             c["reject_reason"] = "empty_budget"
         return ""
     for c in cands:
-        if dl.expired():
+        # In vector mode a deadline may expire DURING optional vector/rerank/
+        # staging work. Keyword/dHash candidates locked in before that work
+        # carry ``_protected`` and must still be rendered (oracle O-5).
+        if dl.expired() and not c.get("_protected"):
             c["admitted"] = False
             c["reject_reason"] = "deadline"
             continue
@@ -992,7 +1063,6 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
     else:
         dl = _Deadline()
     generation = _next_recall_generation()
-    _stage_recalled_media._ctx = ctx
     now = _now()
     _last_recall = {"ts": now, "injected": False, "reason": "", "candidates": []}
     try:
@@ -1028,16 +1098,28 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
         half_life = float(getattr(config, "recall_half_life_days", 90.0))
 
         total_effective, terms, span_terms = _analyze_query(ctx.user_text)
+        # Keyword/dHash admission is LOCKED IN below. These ids must survive
+        # any later vector/rerank merge, deadline expiry or staging work.
+        keyword_admitted_ids: set[int] = set()
         cands: dict[int, dict] = {}
         if terms:
-            for c in _text_candidates(
+            text_cands = list(_text_candidates(
                 conn, terms, span_terms, total_effective, win, dl,
                 now, half_life, min_coverage,
-            ):
+            ))
+            if vector_on:
+                _annotate_source(text_cands, "keyword", lambda c: c["base_score"])
+            for c in text_cands:
                 prev = cands.get(c["id"])
                 if prev is None or (c["admitted"] and not prev["admitted"]):
                     cands[c["id"]] = c
-        for c in _image_candidates(ctx, conn, win, dl, now, half_life):
+        keyword_admitted_ids.update(
+            c["id"] for c in cands.values() if c["admitted"]
+        )
+        img_cands = list(_image_candidates(ctx, conn, win, dl, now, half_life))
+        if vector_on:
+            _annotate_source(img_cands, "image", lambda c: c["base_score"])
+        for c in img_cands:
             prev = cands.get(c["id"])
             if prev is None:
                 cands[c["id"]] = c
@@ -1053,6 +1135,9 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             ]
             prev["reason"] = " / ".join(dict.fromkeys(reasons)) if reasons else prev["reason"]
             prev["diag_reason"] = prev["reason"]
+            # Carry the dHash source's RRF rank onto the merged candidate.
+            if c.get("_rrf"):
+                prev.setdefault("_rrf", {}).update(c["_rrf"])
             prev["rel_path"] = prev.get("rel_path") or c.get("rel_path", "")
             prev["admitted"] = admitted
             if admitted:
@@ -1077,6 +1162,10 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             elif c["admitted"]:
                 prev["final_score"] = c["final_score"]
             prev["score"] = prev["final_score"]
+        # dHash admissions also count as locked-in keyword-tier results.
+        keyword_admitted_ids.update(
+            c["id"] for c in cands.values() if c["admitted"]
+        )
 
         # --- v1.19.0 vector path ------------------------------------------
         # Steps 1 (keyword/dHash) are already LOCKED IN above. A vector or
@@ -1088,11 +1177,12 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
                     ctx, conn, win, dl, now, half_life,
                 )
                 verdicts = _rerank_fuzzy(ctx, fuzzy, dl)
+                # Annotate the vector source for three-way RRF fusion.
+                _annotate_source(
+                    list(vec_cands.values()), "vector",
+                    lambda c: float(c.get("cosine", 0.0)),
+                )
                 for tid, vc in vec_cands.items():
-                    if tid in cands:
-                        prev = cands[tid]
-                        if float(vc.get("cosine", 0.0)) <= float(prev.get("cosine", -1.0)):
-                            continue
                     # A fuzzy candidate is admitted only with an explicit YES.
                     if vc.get("reject_reason") == "fuzzy_rerank":
                         if verdicts.get(str(tid), False):
@@ -1103,7 +1193,56 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
                             vc["admitted"] = False
                             vc["reject_reason"] = "rerank_rejected"
                             vc["rerank"] = "no"
-                    cands[tid] = vc
+                    prev = cands.get(tid)
+                    if prev is None:
+                        cands[tid] = vc
+                        continue
+                    # NEVER replace a locked-in keyword/dHash candidate with a
+                    # vector row (reviewer #1 / oracle fatal #1): a vector in
+                    # the fuzzy zone with rerank off/NO/timeout must not turn
+                    # an already-admitted memory into a rejection. Merge every
+                    # field instead of ``cands[tid] = vc``.
+                    prev_admitted = bool(prev["admitted"])
+                    vc_admitted = bool(vc["admitted"])
+                    merged_admitted = prev_admitted or vc_admitted
+                    admitted_reasons = [
+                        r for r, ok in ((prev.get("reason", ""), prev_admitted),
+                                        (vc.get("reason", ""), vc_admitted)) if ok and r
+                    ]
+                    if admitted_reasons:
+                        prev["reason"] = " / ".join(dict.fromkeys(admitted_reasons))
+                        prev["diag_reason"] = prev["reason"]
+                    prev["admitted"] = merged_admitted
+                    if merged_admitted:
+                        prev["reject_reason"] = ""
+                    else:
+                        prev["reject_reason"] = (
+                            prev.get("reject_reason") or vc.get("reject_reason")
+                            or "below_threshold"
+                        )
+                    # Keep the keyword-tier rel_path / coverage (do not lose the
+                    # archived-media link just because a vector also hit).
+                    prev["rel_path"] = prev.get("rel_path") or vc.get("rel_path", "")
+                    prev["covered_chars"] = max(
+                        int(prev.get("covered_chars", 0)),
+                        int(vc.get("covered_chars", 0)),
+                    )
+                    prev["coverage_ratio"] = max(
+                        float(prev.get("coverage_ratio", 0.0)),
+                        float(vc.get("coverage_ratio", 0.0)),
+                    )
+                    # Retain vector diagnostics without ever letting them veto.
+                    if "cosine" in vc:
+                        prev["cosine"] = vc["cosine"]
+                    if vc.get("modality"):
+                        prev["modality"] = vc["modality"]
+                    if vc.get("rerank"):
+                        prev["rerank"] = vc["rerank"]
+                    if vc.get("_rrf"):
+                        prev.setdefault("_rrf", {}).update(vc["_rrf"])
+                # Three-way RRF re-scores ONLY when the vector path is active;
+                # the 'none' path above keeps its exact v1.18.1 scores.
+                _apply_rrf(cands, now, half_life)
             except Exception as e:
                 # A vector-stage failure leaves keyword/dHash results intact.
                 logger.warning("vector recall degraded: %s", type(e).__name__)
@@ -1121,21 +1260,31 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
 
         # Stage archived media into the session-local recall/ dir. This is a
         # best-effort step: any failure keeps the pure-text block intact.
-        _stage_recalled_media(selected, generation)
+        _stage_recalled_media(selected, generation, ctx)
 
+        # Keyword/dHash candidates locked in BEFORE vector/rerank/staging are
+        # protected from a deadline that expires during those optional steps
+        # (oracle O-5): only NEW vector-only candidates may be dropped.
+        protected = frozenset(
+            c["id"] for c in selected
+            if c["id"] in keyword_admitted_ids and c["admitted"]
+        ) if vector_on else frozenset()
+        for c in selected:
+            c["_protected"] = c["id"] in protected
         block_text = _format_block(selected, dl)
         # Final deadline check BEFORE snapshotting diagnostics: if time ran
         # out (possibly after _format_block), every still-admitted candidate
         # must be marked `deadline` so /recall last never shows "admitted"
         # alongside a top-level `deadline` reason (reviewer #4 / oracle S2).
+        # Protected keyword/dHash hits are the exception (oracle O-5).
         # Sample once so the branch below and the reason resolution agree (D2).
         timed_out = dl.expired()
         if timed_out:
             for c in selected:
-                if c["admitted"]:
+                if c["admitted"] and c["id"] not in protected:
                     c["admitted"] = False
                     c["reject_reason"] = "deadline"
-            injected = []
+            injected = [c for c in selected if c["admitted"] and c["id"] in protected]
         else:
             injected = [c for c in selected if c["admitted"]]
 

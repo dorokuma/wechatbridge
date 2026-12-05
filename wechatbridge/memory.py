@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 
 from . import memory_embed as embed
@@ -35,6 +36,38 @@ logger = logging.getLogger("wechatbridge.memory")
 
 _hooks_registered = False
 _PROVIDER = recall.memory_context_provider
+
+# v1.19.0 (oracle O-4): track in-flight background ingest threads so teardown
+# never closes httpx clients / SQLite connections under a live embed request.
+# ``shutdown_background`` cancels asyncio tasks but CANNOT stop an already
+# running asyncio.to_thread, so teardown must join these explicitly.
+_ingest_inflight = 0
+_ingest_condition = threading.Condition()
+
+
+def _enter_ingest() -> bool:
+    """Register an in-flight ingest so teardown can join it."""
+    with _ingest_condition:
+        globals()["_ingest_inflight"] += 1
+        return True
+
+
+def _exit_ingest() -> None:
+    with _ingest_condition:
+        globals()["_ingest_inflight"] -= 1
+        _ingest_condition.notify_all()
+
+
+def wait_for_ingest(timeout_s: float = 5.0) -> bool:
+    """Wait until every in-flight ingest thread has left (bounded)."""
+    deadline = time.monotonic() + timeout_s
+    with _ingest_condition:
+        while globals()["_ingest_inflight"] > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _ingest_condition.wait(remaining)
+    return True
 
 
 def _now() -> float:
@@ -60,6 +93,9 @@ def setup_memory() -> None:
         return
     if store.db_exists():
         store.seed_epoch_floor()
+    # A prior teardown in this process may have set the vector shutdown flag;
+    # re-registering the hooks must reopen vector ingest (reviewer #5).
+    vector._shutdown = False
     # v1.19.0: the recall provider gets its own outer timeout. In the default
     # ``none`` configuration the timeout stays 2.0s (never regress the v1.18
     # sqlite busy_timeout window); only vector mode widens the budget (O-6).
@@ -89,14 +125,17 @@ def teardown_memory() -> None:
         # flight we leave the connection to the OS at process exit rather than
         # close it under a live cursor (WAL corruption / httpx RuntimeError).
         vector._shutdown = True
-        all_stopped = vector.stop_all_reindex_jobs(timeout=5.0)
-        if all_stopped:
+        # Stop the reindex jobs AND wait for in-flight ingest threads with a
+        # shared 5.0s ceiling; close only when BOTH have fully drained.
+        reindex_stopped = vector.stop_all_reindex_jobs(timeout=5.0)
+        ingest_stopped = wait_for_ingest(timeout_s=5.0)
+        if reindex_stopped and ingest_stopped:
             embed.close_http_clients()
             recall.invalidate_vector_state()
             vector.invalidate_cache()
             store.close_all_memory_connections()
         else:
-            logger.warning("memory teardown: reindex still active; deferred close")
+            logger.warning("memory teardown: vector work still active; deferred close")
         _hooks_registered = False
         logger.info("persistent memory disabled")
 
@@ -249,6 +288,9 @@ def _ingest_turn_vectors_sync(
     """
     if _vector_stopped() or getattr(config, "embed_provider", "none") == "none":
         return 0
+    # Only IMAGE media may be sent to embed_image: a PDF/text artifact passed
+    # here would just produce a Pillow warning and a wasted request (reviewer #5).
+    media_items = tuple(m for m in media_items if getattr(m, "kind", "") == "image")
     embedder = embed.get_embedder()
     model, dim = embedder.model_id, embedder.dim
     if not model or dim <= 0:
@@ -319,6 +361,7 @@ def _ingest_turn_sync(p: dict) -> None:
     started = time.monotonic()
     now = float(p.get("ts") or _now())
     count_media = 0
+    _enter_ingest()
     try:
         base = store.ensure_memory_dirs(p["instance"])
         db_path = os.path.join(base, "memory.db")
@@ -406,6 +449,8 @@ def _ingest_turn_sync(p: dict) -> None:
         )
     except Exception:
         logger.warning("memory ingest failed (isolated): %s", type(sys.exc_info()[1]).__name__)
+    finally:
+        _exit_ingest()
 
 
 # ---------------------------------------------------------------------------

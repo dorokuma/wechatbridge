@@ -148,12 +148,24 @@ def _image_inline_data(path: str, mime: str, max_side: int = _THUMB_MAX_SIDE):
     are thumbnailed in memory to <= max_side JPEG via Pillow.
     """
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            return None
         if security.is_sensitive_artifact_path(path, ""):
             return None
-        data = open(path, "rb").read(_GEMINI_IMAGE_HARD_MAX_BYTES + 1)
+        # O_NOFOLLOW closes the lstat->open TOCTOU window, and fstat on the
+        # SAME fd guarantees the bytes we read come from the checked regular
+        # file. fdopen closes the descriptor even on early return / exception.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            with os.fdopen(fd, "rb", closefd=True) as f:
+                data = f.read(_GEMINI_IMAGE_HARD_MAX_BYTES + 1)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
         if len(data) > _GEMINI_IMAGE_HARD_MAX_BYTES:
             return None
         native = mime.lower() in ("image/jpeg", "image/png")
@@ -309,7 +321,18 @@ class OpenAICompatEmbedder:
             record_token_usage(usage)
         try:
             rows = sorted(data["data"], key=lambda d: d.get("index", 0))
-            return [l2_normalize(row["embedding"]) for row in rows]
+            if len(rows) != len(texts):
+                logger.warning("openai-embed returned %d vectors for %d inputs",
+                               len(rows), len(texts))
+                return [None] * len(texts)
+            out: list[list[float] | None] = []
+            for row in rows:
+                vec = l2_normalize(row["embedding"])
+                if vec is None or len(vec) != self.dim:
+                    logger.warning("openai-embed returned unexpected dimension")
+                    return [None] * len(texts)
+                out.append(vec)
+            return out
         except (KeyError, TypeError, ValueError):
             return [None] * len(texts)
 
@@ -329,7 +352,7 @@ def get_embedder() -> Embedder:
             getattr(config, "gemini_base_url", "https://generativelanguage.googleapis.com/v1beta"),
         )
     if provider == "openai-compatible":
-        model = getattr(config, "openai_embed_model", "") or getattr(config, "embed_model", "") or "nomic-embed-text"
+        model = getattr(config, "openai_embed_model", "") or "nomic-embed-text"
         return OpenAICompatEmbedder(
             getattr(config, "openai_embed_api_key", ""),
             model,
@@ -368,20 +391,27 @@ class FlashLiteReranker:
         if not candidates:
             return {}
         items = candidates[:_RERANK_MAX_ITEMS]
-        lines = [
-            f'{{"id":"{str(c.get("id", ""))}","user":"{_clean_outbound_text(str(c.get("user_snippet", "")))[:200]}",'
-            f'"reply":"{_clean_outbound_text(str(c.get("reply_snippet", "")))[:200]}",'
-            f'"image":{bool(c.get("has_image"))}}}'
+        # Build the Items JSON with json.dumps (ensure_ascii=False) instead of
+        # f-string concatenation: user snippets may contain quotes, backslashes
+        # or newlines that break JSON, and Python True/False is not valid JSON.
+        items_payload = [
+            {
+                "id": str(c.get("id", "")),
+                "user": _clean_outbound_text(str(c.get("user_snippet", "")))[:200],
+                "reply": _clean_outbound_text(str(c.get("reply_snippet", "")))[:200],
+                "image": bool(c.get("has_image")),
+            }
             for c in items
         ]
         prompt = (
             "Decide whether each historical item is relevant to the current question. "
             'Reply ONLY with a JSON object mapping each id to "YES" or "NO".\n'
             f"Question: {_clean_outbound_text(question)[:500]}\n"
-            "Items: [" + ",".join(lines) + "]"
+            "Items: " + json.dumps(items_payload, ensure_ascii=False)
         )
+        # generateContent takes the model ONLY in the URL path; a top-level
+        # "model" key makes the protobuf-JSON parser return HTTP 400.
         payload = {
-            "model": f"models/{self.model_id}",
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
                 "temperature": 0.0,
@@ -404,6 +434,10 @@ class FlashLiteReranker:
             parsed = json.loads(text)
             if not isinstance(parsed, dict):
                 return {}
+        except httpx.HTTPStatusError as e:
+            # Log ONLY the HTTP status; never the response body or the key.
+            logger.warning("rerank HTTP %s", e.response.status_code)
+            return {}
         except Exception as e:
             logger.warning("rerank failed: %s", type(e).__name__)
             return {}

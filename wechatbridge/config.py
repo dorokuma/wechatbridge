@@ -5,6 +5,7 @@ Settings with environment variable overrides.
 
 import os
 import logging
+import math
 from urllib.parse import urlsplit
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -511,7 +512,13 @@ class AppConfig:
         "WECHATBRIDGE_OPENAI_EMBED_BASE_URL",
         require_https_when_remote=bool(openai_embed_api_key),
     )
-    openai_embed_model: str = os.getenv("WECHATBRIDGE_OPENAI_EMBED_MODEL", "").strip()
+    # Default to the local-Ollama model, NOT embed_model (which defaults to the
+    # Gemini id): an unset WECHATBRIDGE_OPENAI_EMBED_MODEL must never send
+    # "gemini-embedding-2" to an OpenAI-compatible endpoint (reviewer #6).
+    openai_embed_model: str = (
+        os.getenv("WECHATBRIDGE_OPENAI_EMBED_MODEL", "").strip()
+        or "nomic-embed-text"
+    )
     # Fuzzy-zone LLM rerank (off by default). No effect when embed_provider=none.
     recall_rerank_enabled: bool = _env_bool_memory("WECHATBRIDGE_RECALL_RERANK", False)
     recall_rerank_model: str = os.getenv(
@@ -519,7 +526,7 @@ class AppConfig:
     ).strip()
     # Total recall deadline in seconds; 0 => unlimited (legacy callers pass None).
     recall_timeout_s: float = _env_float("WECHATBRIDGE_RECALL_TIMEOUT_S", 3.0)
-    if recall_timeout_s <= 0:
+    if not math.isfinite(recall_timeout_s) or not (0.5 <= recall_timeout_s <= 30.0):
         logger.warning(
             "Invalid WECHATBRIDGE_RECALL_TIMEOUT_S=%r, falling back to 3.0",
             os.getenv("WECHATBRIDGE_RECALL_TIMEOUT_S"),

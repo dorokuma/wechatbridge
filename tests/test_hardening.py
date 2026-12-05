@@ -9800,6 +9800,11 @@ class TestV1181RecallFixes(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(ms, "db_path_for_instance", lambda instance=None: self.db),
             mock.patch.object(rec.config, "memory_enabled", True),
             mock.patch.object(mem.config, "memory_enabled", True),
+            # Pin the v1.18.1 scoring path even on a production .env that sets
+            # gemini (oracle #1): these fixtures assert byte-exact v1.18.1
+            # scores, so vector mode must never leak in.
+            mock.patch.object(rec.config, "embed_provider", "none"),
+            mock.patch.object(rec.config, "recall_rerank_enabled", False),
         ]
         for p in self.patchers:
             p.start()
@@ -10379,7 +10384,7 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
 
     def test_embedder_request_header_auth_no_url_key(self):
         """Credentials travel ONLY in x-goog-api-key; never in the URL."""
-        fake_key = "AIzaSyFAKEKEYFORTESTS0nly123456789"
+        fake_key = "test-gemini-fixture-0001"
         embedder = self.me.GeminiEmbedder(fake_key, "gemini-embedding-2", 4, "https://example.invalid/v1beta")
         captured = {}
 
@@ -10408,7 +10413,7 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(captured["timeout"], 0.9)
 
     def test_live_key_redacted_by_security(self):
-        fake_key = "AIzaSyREDACTME1234567890abcdefghij"
+        fake_key = "test-gemini-fixture-0002"
         with mock.patch.dict(os.environ, {"WECHATBRIDGE_GEMINI_API_KEY": fake_key}):
             out = self.me.security.redact_sensitive_text(f"prefix {fake_key} suffix")
         self.assertNotIn(fake_key, out)
@@ -10428,17 +10433,132 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(used, 15)
 
     def test_numpy_and_python_paths_agree_within_1e5(self):
+        """Real VectorIndexCache (numpy path) vs python_cosine_top_k agree."""
+        db = os.path.join(self.td.name, "vec.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
         dim = 8
-        a = [1.0, 2.0, 0.0, 3.0, 1.5, 0.0, 0.0, 0.0]
-        b = [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 0.0, 0.0]
-        a_n = self.me.l2_normalize(a)
-        b_n = self.me.l2_normalize(b)
-        py = sum(x * y for x, y in zip(a_n, b_n))
+        vec_a = [1.0, 2.0, 0.0, 3.0, 1.5, 0.0, 0.0, 0.0]
+        vec_b = [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+        query = [1.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0]
+        key = (os.path.abspath(db), "turn", "agreement-model", dim)
+        blob_a = self.me.pack_f32(vec_a, dim)
+        blob_b = self.me.pack_f32(vec_b, dim)
+        conn.execute(
+            "INSERT INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+            "VALUES('turn','a',?,?,?,0),('turn','b',?,?,?,0)",
+            (key[2], dim, blob_a, key[2], dim, blob_b),
+        )
+        # Pure-Python path: explicit candidate pool through the REAL functions.
+        ids, blobs = self.mv.python_candidates(
+            conn, key[2], dim, explicit_ids=["a", "b"], limit=512)
+        py_hits = self.mv.python_cosine_top_k(query, ids, blobs, dim, k=2)
+        self.assertEqual({oid for oid, _ in py_hits}, {"a", "b"})
+        py_scores = dict(py_hits)
+        # numpy path: real VectorIndexCache search.
         np = self.mv._get_np()
-        if np is None:
-            self.skipTest("numpy not installed")
-        np_score = float(np.dot(np.asarray(a_n, dtype=np.float32), np.asarray(b_n, dtype=np.float32)))
-        self.assertLess(abs(py - np_score), 1e-5)
+        if np is not None:
+            cache = self.mv.VectorIndexCache()
+            np_hits = dict(cache.search_top_k(key, query, k=2, conn=conn))
+            self.assertEqual(set(np_hits), set(py_scores))
+            for oid in py_scores:
+                self.assertLess(abs(np_hits[oid] - py_scores[oid]), 1e-5)
+        else:
+            # No numpy: exercise the SAME cache through its pure-Python branch
+            # (must reflect both loaded rows, proving _pyvecs/size bookkeeping).
+            cache = self.mv.VectorIndexCache()
+            cache_hits = dict(cache.search_top_k(key, query, k=2, conn=conn))
+            self.assertEqual(set(cache_hits), {"a", "b"})
+            for oid in py_scores:
+                self.assertLess(abs(cache_hits[oid] - py_scores[oid]), 1e-5)
+
+    def test_upsert_then_search_sees_db_history_and_incremental_rows(self):
+        """reviewer #2: upsert-before-first-search must NOT skip _load_from_db,
+        and incremental upserts must not corrupt the numpy-free vectors."""
+        db = os.path.join(self.td.name, "inc.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        dim = 4
+        key = (os.path.abspath(db), "turn", "inc-model", dim)
+        # One older row already in the db.
+        conn.execute(
+            "INSERT INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+            "VALUES('turn','old',?,?,?,0)",
+            (key[2], dim, self.me.pack_f32([1.0, 0.0, 0.0, 0.0], dim)),
+        )
+        cache = self.mv.VectorIndexCache()
+        # Upsert a NEW row BEFORE the first search (the exact production race).
+        cache.upsert_embedding(key, "new", [0.0, 1.0, 0.0, 0.0])
+        hits = {oid for oid, _ in cache.search_top_k(key, [1.0, 0.0, 0.0, 0.0], k=10, conn=conn)}
+        self.assertEqual(hits, {"old", "new"}, "db history must survive an early upsert")
+        # A second incremental upsert must not duplicate/lose vectors.
+        cache.upsert_embedding(key, "new2", [0.0, 0.0, 1.0, 0.0])
+        hits2 = {oid for oid, _ in cache.search_top_k(key, [1.0, 0.0, 0.0, 0.0], k=10, conn=conn)}
+        self.assertIn("old", hits2)
+        self.assertIn("new2", hits2)
+        entry = cache._entry(key)
+        self.assertEqual(len(entry["ids"]), len(entry["_pyvecs"]))
+        self.assertEqual(entry["size"], len(entry["ids"]))
+
+    def test_rerank_batch_body_has_no_model_key_and_valid_json(self):
+        """reviewer #3: generateContent body has no top-level model, and the
+        Items string is valid JSON even with quotes/backslashes/newlines."""
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": '{"1": "YES"}'}]}}]}
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured["url"] = url
+                captured["json"] = json
+                return FakeResponse()
+
+        rr = self.me.FlashLiteReranker(
+            "test-gemini-fixture-0001", "gemini-flash-lite-latest",
+            "https://example.invalid/v1beta")
+        candidates = [{"id": "1", "user_snippet": 'a \"quoted\" \\ back\nslash',
+                       "reply_snippet": "reply", "has_image": True}]
+        with mock.patch.object(self.me, "_get_client", return_value=FakeClient()):
+            verdicts = rr.rerank_batch("q?", candidates, timeout_s=0.9)
+        self.assertEqual(verdicts, {"1": True})
+        self.assertNotIn("model", captured["json"])
+        prompt = captured["json"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("Items: ", prompt)
+        items_str = prompt.split("Items: ", 1)[1]
+        import json as _json
+        parsed = _json.loads(items_str)
+        self.assertTrue(parsed[0]["image"])
+        self.assertIn('"quoted"', parsed[0]["user"])
+        self.assertNotIn("test-gemini-fixture-0001", captured["url"])
+
+    def test_openai_embedder_default_model_and_dimension_guard(self):
+        """reviewer #6: default model is nomic-embed-text and a wrong-length
+        or wrong-count response degrades to None (never a bad matrix)."""
+        with mock.patch.object(self.me.config, "embed_provider", "openai-compatible"), \
+             mock.patch.object(self.me.config, "openai_embed_model", "nomic-embed-text"), \
+             mock.patch.object(self.me.config, "embed_model", "gemini-embedding-2"):
+            e = self.me.get_embedder()
+        self.assertIsInstance(e, self.me.OpenAICompatEmbedder)
+        self.assertEqual(e.model_id, "nomic-embed-text")
+        # Missing dimension guard: response vector shorter than self.dim.
+        e2 = self.me.OpenAICompatEmbedder("", "m", 4, "https://example.invalid/v1")
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {"data": [{"index": 0, "embedding": [1.0, 0.0]}]}
+
+        class FakeClient:
+            def post(self, *a, **k): return FakeResponse()
+
+        with mock.patch.object(self.me, "_get_client", return_value=FakeClient()):
+            out = e2.embed_text(["hello"], timeout_s=0.9)
+        self.assertEqual(out, [None])
 
     def test_vector_cache_concurrent_growth_and_query(self):
         """O-2: no segfault / NaN while one thread grows and another reads."""
@@ -10670,6 +10790,55 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
             c.get("reject_reason") == "rerank_rejected" for c in snap["candidates"]
         ) or snap["reason"] == "rerank_rejected")
 
+    def test_keyword_admitted_survives_fuzzy_vector_no_downgrade(self):
+        """reviewer #1 / oracle fatal #1: a keyword-admitted turn that ALSO
+        lands in the vector fuzzy zone must NOT be rejected when rerank is off
+        or returns NO. Covers both cosine-high (replacement) and fuzzy cases."""
+        for rerank, verdict, label in ((False, None, "rerank-off"),
+                                        (True, False, "rerank-no")):
+            with self.subTest(case=label):
+                self.rec.invalidate_vector_state()
+                self._conn().execute("DELETE FROM embeddings")
+                self._conn().execute("DELETE FROM turns")
+                tid = self._insert("路由器配置又出问题了", "回复")
+                # Stored vec [1,0,..]; query cosine 0.64 (fuzzy, text low 0.58).
+                self._seed_embedding("turn", tid, [0.64] + [0.0] * 7)
+                self._fill_recent(10)
+                self._enable_vector(0.64, rerank=rerank, verdict=verdict)
+                blk = self.rec.memory_context_provider(
+                    self.PromptContext(user_text="路由器配置又出问题了", backend="agy"))
+                self.assertIsNotNone(blk, f"{label}: keyword hit must survive")
+                self.assertIn("路由器配置", blk.text)
+                snap = self.rec.get_last_recall()
+                hit = next((c for c in snap["candidates"] if c["turn_id"] == tid), None)
+                self.assertIsNotNone(hit)
+                self.assertTrue(hit["admitted"], f"{label}: must stay admitted")
+                self.assertEqual(hit["reject_reason"], "")
+                # The merged row retains vector diagnostics but never vetoes.
+                self.assertIn(hit["cosine"], (0.64,))
+
+    def test_rrf_three_way_fusion_changes_ranking(self):
+        """oracle #1: with vectors on, admitted hits are re-scored by RRF
+        (rank in keyword/vector sources) plus a single time decay."""
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        # Two keyword hits; the second ALSO has a high-cosine vector, so RRF
+        # (two sources) must rank it above the keyword-only first hit.
+        t1 = self._insert("路由器配置又出问题了A", "回复", ts=time.time() - 7200)
+        t2 = self._insert("路由器配置又出问题了B", "回复", ts=time.time() - 7200)
+        self._seed_embedding("turn", t2, [0.95] + [0.0] * 7)
+        self._fill_recent(10)
+        self._enable_vector(0.95, rerank=False)
+        blk = self.rec.memory_context_provider(
+            self.PromptContext(user_text="路由器配置又出问题了", backend="agy"))
+        self.assertIsNotNone(blk)
+        snap = self.rec.get_last_recall()
+        scores = {c["turn_id"]: c["score"] for c in snap["candidates"]}
+        self.assertGreater(scores[t2], scores[t1], "RRF must fuse the vector source")
+        # No double decay: both rows have identical ts, so their single decay
+        # factor is identical; the difference comes purely from RRF fusion.
+
     def test_keyword_locked_in_survives_vector_timeout(self):
         """O-4: vector failure keeps the keyword result (never empty)."""
         self._insert("路由器配置又出问题了", "回复")
@@ -10692,6 +10861,45 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
             self.PromptContext(user_text="路由器配置又出问题了", backend="agy"))
         self.assertIsNotNone(blk)
         self.assertIn("路由器配置", blk.text)
+
+    def test_tail_deadline_preserves_locked_keyword_candidate(self):
+        """oracle #5: when vector/rerank/staging consume the remaining budget,
+        a keyword candidate locked in BEFORE them must still be injected."""
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        self._insert("路由器配置又出问题了", "回复")
+        self._fill_recent(10)
+        # Vector mode with a slower deadline so the provider doesn't bail early.
+        with mock.patch.object(self.rec.config, "embed_provider", "gemini"), \
+             mock.patch.object(self.rec.config, "recall_timeout_s", 3.0):
+            class SlowEmbedder:
+                model_id = "m"; dim = 8; supports_image = False
+                def embed_text(self, texts, timeout_s=None):
+                    time.sleep(0.05)
+                    return [[1.0] + [0.0] * 7]
+                def embed_image(self, path, mime, timeout_s=None):
+                    return None
+            # Force dl to expire right before _format_block so the tail check
+            # sees timed_out=True while the keyword row is already locked in.
+            orig_stage = self.rec._stage_recalled_media
+            def expire_before_stage(cands, generation, ctx):
+                return None
+            with mock.patch.object(self.me, "get_embedder", lambda: SlowEmbedder()), \
+                 mock.patch.object(self.rec, "_stage_recalled_media", expire_before_stage):
+                # Patch _format_block to trip the deadline at format time.
+                orig_format = self.rec._format_block
+                def expire_on_format(cands, deadline):
+                    deadline.end = 0.0
+                    return orig_format(cands, deadline)
+                with mock.patch.object(self.rec, "_format_block", side_effect=expire_on_format):
+                    blk = self.rec.memory_context_provider(
+                        self.PromptContext(user_text="路由器配置又出问题了", backend="agy"))
+        # The keyword hit was locked in before the forced timeout -> still here.
+        self.assertIsNotNone(blk, "locked-in keyword hit must survive a late deadline")
+        self.assertIn("路由器配置", blk.text)
+        snap = self.rec.get_last_recall()
+        self.assertTrue(any(c["admitted"] for c in snap["candidates"]))
 
     def test_stage_recalled_media_grok_mtime_and_symlink(self):
         """O-5/O-12: mtime=now-60 evades grok; mtime=now is scanned; symlink refused."""
@@ -10766,13 +10974,35 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
         """Default-SKIPPED live key test; zero key text in output."""
         if not os.getenv("WECHATBRIDGE_GEMINI_API_KEY"):
             self.skipTest("live key not set")
+        key = os.environ["WECHATBRIDGE_GEMINI_API_KEY"]
         e = self.me.GeminiEmbedder(
-            os.environ["WECHATBRIDGE_GEMINI_API_KEY"],
-            "gemini-embedding-2", 768,
+            key, "gemini-embedding-2", 768,
             "https://generativelanguage.googleapis.com/v1beta")
         vecs = e.embed_text(["血压药什么时候吃"], timeout_s=5.0)
         self.assertIsNotNone(vecs[0])
         self.assertEqual(len(vecs[0]), 768)
+        # Live multimodal embed: a tiny in-memory JPEG, never written to disk.
+        from PIL import Image
+        import io as _io
+        buf = _io.BytesIO()
+        Image.new("RGB", (16, 16), (200, 30, 30)).save(buf, "JPEG")
+        img_path = os.path.join(self.td.name, "live.jpg")
+        with open(img_path, "wb") as f:
+            f.write(buf.getvalue())
+        img_vec = e.embed_image(img_path, "image/jpeg", timeout_s=5.0)
+        if img_vec is not None:  # some keys lack multimodal quota
+            self.assertEqual(len(img_vec), 768)
+        # Live reranker on the known-relevant turn.
+        rr = self.me.FlashLiteReranker(
+            key, "gemini-flash-lite-latest",
+            "https://generativelanguage.googleapis.com/v1beta")
+        verdicts = rr.rerank_batch(
+            "血压药什么时候吃",
+            [{"id": "1", "user_snippet": "血压药什么时候吃",
+              "reply_snippet": "医生说降压药早上饭后吃", "has_image": False}],
+            timeout_s=5.0)
+        self.assertIn("1", verdicts)
+        self.assertNotIn(key, str(verdicts))
 
 
 class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
@@ -10887,10 +11117,24 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_reindex_stop_interrupts(self):
-        """/memory reindex stop signals the active job."""
+        """/memory reindex stop signals the active job, and start obeys gate."""
         self._enable_vector_embedder(fail=False)
+        # Starting with a real embedder must create a live job registered for
+        # this db (not just return a truthy dict).
+        started = self.mem.memory_reindex(stop=False)
+        self.assertTrue(started.get("started"), started)
+        with self.mv._jobs_lock:
+            job = self.mv._jobs.get(os.path.abspath(self.db))
+        self.assertIsNotNone(job)
+        self.assertIsNotNone(job.get("thread"))
+        # Stop must actually set the event on that registered job.
         stopped = self.mem.memory_reindex(stop=True)
-        self.assertTrue(stopped.get("stopped") or stopped.get("stopping") or True)
+        self.assertTrue(job["stop"].is_set())
+        self.assertTrue(stopped.get("stopped") or stopped.get("stopping"))
+        # Reaping the job ensures its thread actually exits before close.
+        self.assertTrue(self.mv.stop_all_reindex_jobs(timeout_s=5.0))
+        status = self.mv.get_reindex_status(self.db)
+        self.assertFalse(status["running"])
         # Explicitly verify the reindex registry accepts a stop for this db.
         self.assertTrue(self.mv.stop_reindex(self.db)["stopping"])
 
@@ -10925,6 +11169,73 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
         rec._vector_state.cache = self.mv.VectorIndexCache()
         self.mem.memory_wipe()
         self.assertIsNone(getattr(rec._vector_state, "cache", None))
+
+    def test_run_reindex_respects_daily_limit_and_refreshes_cache(self):
+        """reviewer #5 / oracle #3: reindex stops at the daily budget and a
+        hot cache sees the freshly written vectors immediately."""
+        # Two turns with NO embeddings yet.
+        for i in range(2):
+            self._conn().execute(
+                "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,1,?,?)",
+                (time.time() - 7200, f"待补算句{i}", "回复"),
+            )
+        self._enable_vector_embedder(fail=False)
+        # Daily limit already exhausted -> reindex must stop before any row.
+        with mock.patch.object(self.me.config, "embed_daily_token_limit", 1), \
+             mock.patch.object(self.me, "can_spend_tokens", lambda conn: False):
+            result = self.mv.run_reindex_sync(db_path=self.db)
+        self.assertEqual(result["processed"], 0)
+        self.assertTrue(result["interrupted"])
+        # Now allow spending: reindex writes rows AND refreshes a hot cache.
+        key = (os.path.abspath(self.db), "turn", "wave3-model", 4)
+        cache = self.mv.VectorIndexCache()
+        with mock.patch.object(self.me, "can_spend_tokens", lambda conn: True):
+            result = self.mv.run_reindex_sync(db_path=self.db)
+        self.assertEqual(result["processed"], 2)
+        self.assertGreaterEqual(
+            self._conn().execute("SELECT COUNT(*) FROM embeddings").fetchone()[0], 2)
+        hits = cache.search_top_k(key, [0.25, 0.25, 0.25, 0.25], k=10)
+        self.assertGreaterEqual(len(hits), 2, "hot cache must see reindexed rows")
+        cache.invalidate_cache()
+
+    def test_teardown_waits_for_inflight_ingest(self):
+        """oracle #4: teardown must not close clients/connections while a
+        background vector ingest thread is still running."""
+        self.mem.setup_memory()
+        self.addCleanup(lambda: setattr(self.mem, "_hooks_registered", False))
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+
+        class BlockingEmbedder:
+            model_id = "block-model"; dim = 4; supports_image = False
+            def embed_text(self, texts, timeout_s=None):
+                entered.set()
+                release.wait(5)
+                return [[0.25, 0.25, 0.25, 0.25] for _ in texts]
+            def embed_image(self, path, mime, timeout_s=None):
+                return None
+
+        with mock.patch.object(self.me.config, "embed_provider", "gemini"), \
+             mock.patch.object(self.me, "get_embedder", lambda: BlockingEmbedder()):
+            t = threading.Thread(
+                target=lambda: self.mem._ingest_turn_sync(self._payload()), daemon=True)
+            t.start()
+            self.assertTrue(entered.wait(5))
+            # Start teardown in another thread: it must BLOCK in wait_for_ingest
+            # rather than closing connections under the live embed call.
+            def do_teardown():
+                self.mem.teardown_memory()
+                closed.set()
+            td = threading.Thread(target=do_teardown, daemon=True)
+            td.start()
+            self.assertFalse(closed.wait(0.3), "teardown must wait for in-flight ingest")
+            release.set()
+            self.assertTrue(closed.wait(5))
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertFalse(td.is_alive())
+        self.assertEqual(self.mem._ingest_inflight, 0)
 
     async def _five_backend_e2e(self, backend):
         """No /new: early topic -> 31min + 11 turns -> rephrase -> recall block."""
@@ -11030,6 +11341,58 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
         client.send_message = AsyncMock(return_value=True)
         return client
 
+    def test_five_backend_recall_staging_uses_real_backend(self):
+        """reviewer #4: real _effective_backend + staged media across all five
+        backends. Image-capable CLIs get @recall/, dsh gets a text-only path.
+        Does NOT mock _effective_backend (it resolves via ctx.backend)."""
+        from PIL import Image
+        import hashlib
+        src = os.path.join(self.td.name, "backend.jpg")
+        Image.new("RGB", (24, 24), (30, 200, 40)).save(src, "JPEG")
+        with open(src, "rb") as f:
+            sha = hashlib.sha256(f.read()).hexdigest()
+        rel = self.ms.archive_media(src, self.media_root, sha)
+        tid = self._conn().execute(
+            "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+            (time.time() - 7200, 1, "自行车打气筒在哪里买的", " Zimmermann 品牌"),
+        ).lastrowid
+        self._conn().execute(
+            "INSERT INTO media(sha256,kind,mime,size,rel_path,dhash,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (sha, "image", "image/jpeg", os.path.getsize(src), rel,
+             self.ms.compute_image_dhash(src), time.time(), time.time()),
+        )
+        self._conn().execute("INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)", (tid, sha))
+        for i in range(11):
+            self._conn().execute(
+                "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
+                (time.time() - 5 + i * 0.01, 1, f"噪声{i}", "回"),
+            )
+        from wechatbridge.media import MediaItem
+        inbound = MediaItem(kind="image", local_path=src, sha256=sha)
+        for backend in ("agy", "grok", "codex", "dsh", "pig"):
+            with self.subTest(backend=backend):
+                # Each provider call cleans recall/; fresh session dir per backend
+                # keeps the assertions independent.
+                recall_dir = os.path.join(self.session, "recall")
+                if os.path.isdir(recall_dir):
+                    for n in os.listdir(recall_dir):
+                        os.unlink(os.path.join(recall_dir, n))
+                with mock.patch.object(self.rec.config, "memory_enabled", True), \
+                     mock.patch.object(self.rec.config, "embed_provider", "none"), \
+                     mock.patch.object(self.rec, "get_session_dir", lambda: self.session):
+                    blk = self.rec.memory_context_provider(
+                        self.rec.PromptContext(
+                            user_text="自行车打气筒在哪里买的", backend=backend,
+                            media_items=[inbound]))
+                self.assertIsNotNone(blk, f"{backend}: recall block missing")
+                if backend == "dsh":
+                    self.assertNotIn("@recall/", blk.text)
+                    self.assertIn("媒体路径", blk.text)
+                else:
+                    self.assertIn("@recall/", blk.text)
+                    self.assertIn("历史附图", blk.text)
+
     async def test_five_backend_no_new_e2e(self):
         """§4: agy/grok/codex/dsh/pig all inject recall without /new."""
         for backend in ("agy", "grok", "codex", "dsh", "pig"):
@@ -11055,9 +11418,13 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
             blk = self.rec.memory_context_provider(
                 self.rec.PromptContext(user_text="窗口内重复标记XYZZY", backend="dsh"))
         snap = self.rec.get_last_recall()
+        # The persistent layer MUST reject a recent-window turn as
+        # excluded_recent (dsh's own jsonl owns that window). No blanket
+        # ``blk is None`` escape: a keyword miss for another reason is a fail.
+        self.assertIsNotNone(snap.get("candidates"))
         self.assertTrue(any(
-            c.get("reject_reason") == "excluded_recent" for c in snap.get("candidates", [])
-        ) or blk is None)
+            c.get("reject_reason") == "excluded_recent" for c in snap["candidates"]
+        ), snap)
 
     def _insert_recent(self, text):
         return self._conn().execute(
@@ -11095,16 +11462,35 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
                 "INSERT INTO turns(ts,epoch,user_text,reply_text) VALUES(?,?,?,?)",
                 (time.time() - 5 + i * 0.01, 1, f"近期噪声{i}", "回"),
             )
-        # text<->text cross-modal style: query 0.81 -> direct admit (>=0.75).
-        self._seed_cross_vec("turn", tid, 0.81)
-        self._enable_vector(0.81)
+        # text->image: an inbound TEXT query embeds to a vector whose cosine
+        # against the ARCHIVED MEDIA vector is 0.81. Cross threshold is 0.40
+        # (high) so the media-linked turn is admitted via owner_type='media'.
+        self._seed_cross_vec("media", sha, 0.81)
         self.rec.invalidate_vector_state()
+        self._enable_vector_wave3(0.81)
         with mock.patch.object(self.rec.config, "memory_enabled", True), \
+             mock.patch.object(self.rec.config, "recall_min_coverage", 0.99, create=True), \
+             mock.patch.object(self.rec.config, "recall_vec_cross_high", 0.40, create=True), \
+             mock.patch.object(self.rec.config, "recall_vec_cross_low", 0.33, create=True), \
              mock.patch.object(self.rec, "get_session_dir", lambda: self.session):
             blk = self.rec.memory_context_provider(
                 PromptContext(user_text="红色的图片", backend="agy"))
-        self.assertIsNotNone(blk)
+        self.assertIsNotNone(blk, "text->image cross-modal recall must hit")
         self.assertIn("可能相关的历史", blk.text)
+
+        # image->text: an INBOUND image embeds to the query vector, whose
+        # cosine against a TURN vector is 0.81 -> direct admit via 'turn'.
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._seed_cross_vec("turn", tid, 0.81)
+        self._enable_vector_wave3(0.81)
+        inbound = MediaItem(kind="image", local_path=src, sha256=sha)
+        with mock.patch.object(self.rec.config, "memory_enabled", True), \
+             mock.patch.object(self.rec, "get_session_dir", lambda: self.session):
+            blk_img = self.rec.memory_context_provider(
+                PromptContext(user_text="", backend="agy", media_items=[inbound]))
+        self.assertIsNotNone(blk_img, "image->text cross-modal recall must hit")
+        self.assertIn("可能相关的历史", blk_img.text)
 
         # Failure degradation: broken embedder -> keyword path still works.
         self._conn().execute(
@@ -11134,7 +11520,7 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
              self.me.pack_f32(q, 4), time.time() - 7200),
         )
 
-    def _enable_vector(self, cosine, rerank=False, verdict=None):
+    def _enable_vector_wave3(self, cosine, rerank=False, verdict=None):
         import math as _m
         q = [cosine, _m.sqrt(max(0.0, 1 - cosine * cosine)), 0.0, 0.0]
         class FE:

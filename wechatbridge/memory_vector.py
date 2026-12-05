@@ -62,7 +62,15 @@ class VectorIndexCache:
         with self._guard:
             entry = self._entries.get(key)
             if entry is None and create:
-                entry = {"lock": threading.Lock(), "matrix": None, "size": 0, "ids": [], "alive": []}
+                entry = {
+                    "lock": threading.Lock(), "matrix": None, "size": 0,
+                    "ids": [], "alive": [],
+                    # ``_loaded`` is False until _load_from_db has read the FULL
+                    # row set. An entry created by an incremental upsert is only
+                    # a partial view (oracle O-2 / reviewer #2). ``_pyvecs`` is
+                    # the numpy-free unit-vector snapshot, index-aligned to ids.
+                    "_loaded": False, "_pyvecs": [],
+                }
                 self._entries[key] = entry
             return entry
 
@@ -99,9 +107,20 @@ class VectorIndexCache:
                 continue
             ids.append(str(owner_id))
             vecs.append(unit)
-        limit = min(len(vecs), self.max_rows)
         entry = self._entry(key)
         with entry["lock"]:
+            # Preserve rows upserted into this entry BEFORE the first load
+            # (the in-flight ingest race). They may not yet be visible in this
+            # read snapshot, so merge any whose id is absent from the db rows.
+            pre_ids = list(entry.get("ids", []))
+            pre_vecs = list(entry.get("_pyvecs", []))
+            seen = dict(zip(ids, vecs))
+            for oid, vec in zip(pre_ids, pre_vecs):
+                if oid not in seen:
+                    ids.append(oid)
+                    vecs.append(vec)
+                    seen[oid] = vec
+            limit = min(len(vecs), self.max_rows)
             if np is not None:
                 matrix = np.zeros((max(1, limit), int(dim)), dtype=np.float32)
                 if vecs:
@@ -123,7 +142,9 @@ class VectorIndexCache:
         # A cache entry may have been created by an incremental upsert BEFORE
         # the first recall; it is only a partial view until loaded from db.
         with entry["lock"]:
-            loaded = bool(entry.get("_loaded", entry["size"] > 0 or entry["matrix"] is not None))
+            # Never infer 'loaded' from size>0: an upsert before the first
+            # recall raises size while the db still holds older, unseen rows.
+            loaded = bool(entry.get("_loaded", False))
         if not loaded:
             self._load_from_db(key, conn=conn)
         np = _get_np()
@@ -153,23 +174,23 @@ class VectorIndexCache:
     def upsert_embedding(self, key: tuple, owner_id: str, vec: list[float]) -> None:
         """Append or replace one normalised vector in the cache (under lock)."""
         unit = embed.l2_normalize(vec)
-        if unit is None:
+        dim = int(key[3])
+        if unit is None or len(unit) != dim:
             return
         entry = self._entry(key)
-        dim = int(key[3])
         np = _get_np()
         with entry["lock"]:
             ids = entry["ids"]
+            pyvecs = entry["_pyvecs"]  # dict subscript, never getattr(dict)
             if owner_id in ids:
                 idx = ids.index(owner_id)
             else:
                 idx = len(ids)
                 ids.append(owner_id)
-                entry["_pyvecs"] = list(getattr(entry, "_pyvecs", [])) + [unit]
-            if idx < len(getattr(entry, "_pyvecs", [])):
-                entry["_pyvecs"][idx] = unit
+            if idx < len(pyvecs):
+                pyvecs[idx] = unit
             else:
-                entry.setdefault("_pyvecs", []).append(unit)
+                pyvecs.append(unit)
             if np is not None:
                 matrix = entry["matrix"]
                 if matrix is None or idx >= matrix.shape[0]:
@@ -182,7 +203,9 @@ class VectorIndexCache:
                     matrix = new
                     entry["matrix"] = matrix
                 matrix[idx] = np.asarray(unit, dtype=np.float32)
-                entry["size"] = max(entry["size"], idx + 1)
+            # size MUST track the appended row in BOTH numpy and pure-Python
+            # paths, otherwise the numpy-free dot product zips stale vectors.
+            entry["size"] = max(entry["size"], idx + 1)
             if idx >= len(entry["alive"]):
                 entry["alive"].append(True)
             else:
@@ -379,12 +402,23 @@ def run_reindex_sync(
     processed = 0
     interrupted = False
     for idx, (owner_type, owner_id) in enumerate(missing):
-        if stop_event is not None and stop_event.is_set():
+        # Shutdown and daily budget are checked BEFORE any network request:
+        # a spent budget stops reindex exactly where the recall path stops.
+        if _shutdown or (stop_event is not None and stop_event.is_set()):
+            interrupted = True
+            break
+        try:
+            if not embed.can_spend_tokens(conn):
+                interrupted = True
+                break
+        except sqlite3.Error:
+            # Budget table unreadable -> degrade conservatively (stop) rather
+            # than blow through the daily cap on the most expensive path.
             interrupted = True
             break
         if rate_limit_s > 0 and idx:
             time.sleep(rate_limit_s)
-        if stop_event is not None and stop_event.is_set():
+        if _shutdown or (stop_event is not None and stop_event.is_set()):
             interrupted = True
             break
         try:
@@ -419,6 +453,10 @@ def run_reindex_sync(
                 except Exception:
                     conn.execute("ROLLBACK")
                     raise
+                # Make the freshly written vector visible to an ALREADY-LOADED
+                # hot cache in this process (reviewer #5 / oracle O-3): without
+                # this, recall keeps using its old matrix until restart.
+                upsert_embedding((db_path, owner_type, model, int(dim)), owner_id, vec)
             processed += 1
         except Exception as e:
             logger.warning("reindex row failed: %s", type(e).__name__)
@@ -436,26 +474,34 @@ def start_reindex(
 ) -> dict:
     """Start a background reindex job (idempotent while one is running)."""
     key = _db_key(db_path or store.db_path_for_instance())
+    # All admission checks + the full job registration happen under ONE lock,
+    # so stop_all_reindex_jobs cannot miss a just-created thread (reviewer #5).
     with _jobs_lock:
         existing = _jobs.get(key)
         if existing and existing.get("thread") and existing["thread"].is_alive():
             return {"started": False, "already_running": True}
+        if _shutdown or getattr(config, "embed_provider", "none") == "none":
+            return {"started": False, "skipped": True}
         stop = threading.Event()
         job = {"stop": stop, "thread": None, "processed": 0, "total": 0}
+        thread = threading.Thread(
+            target=lambda: _reindex_runner(key, stop, rate_limit_s, job),
+            name=f"wcb-reindex-{key[-8:]}", daemon=True,
+        )
+        job["thread"] = thread  # assigned INSIDE the lock (reviewer #5)
         _jobs[key] = job
-
-    def runner():
-        try:
-            job["thread"] = threading.current_thread()
-            result = run_reindex_sync(
-                db_path=key, stop_event=stop, rate_limit_s=rate_limit_s, progress=job
-            )
-            job["processed"] = result.get("processed", 0)
-            job["total"] = result.get("total", 0)
-        except Exception as e:
-            logger.warning("reindex worker failed: %s", type(e).__name__)
-
-    thread = threading.Thread(target=runner, name=f"wcb-reindex-{key[-8:]}", daemon=True)
-    job["thread"] = thread
     thread.start()
     return {"started": True}
+
+
+def _reindex_runner(key: str, stop: threading.Event, rate_limit_s: float,
+                    job: dict) -> None:
+    try:
+        job["thread"] = threading.current_thread()
+        result = run_reindex_sync(
+            db_path=key, stop_event=stop, rate_limit_s=rate_limit_s, progress=job
+        )
+        job["processed"] = result.get("processed", 0)
+        job["total"] = result.get("total", 0)
+    except Exception as e:
+        logger.warning("reindex worker failed: %s", type(e).__name__)

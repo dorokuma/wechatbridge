@@ -93,19 +93,28 @@ wechatbridge
 | `/stop` | 中止正在执行的任务（或取消排队消息） |
 | `/mcp`、`/agent <名称> <任务>` | 扩展工具用法说明 / 把请求改写成子助手提示 |
 | `/recall on\|off\|status\|last` | 自动召回开关 / 状态 / 最近一次召回的前 5 个候选及准入/拒绝诊断（需先启用记忆） |
-| `/memory stats\|forget <关键词\|#id>\|wipe` | 记忆统计 / 删除匹配轮次 / 清空记忆（清空需二次确认） |
+| `/memory stats\|forget <关键词\|#id>\|wipe\|reindex [stop]` | 记忆统计 / 删除匹配轮次 / 清空记忆 / 重算向量索引（清空需二次确认） |
 
 不支持或 TUI 专用的指令，要么礼貌回绝，要么透传给 CLI。
 
 <a id="持久记忆"></a>
 
-## 持久记忆（v1.18.1）
+## 持久记忆（v1.19.0）
 
-启用 `WECHATBRIDGE_MEMORY=on` 后，桥会在**实例私有、纯本地**目录 `~/.local/share/wechatbridge/<实例>/memory/memory.db`（SQLite WAL）中保存你的历史轮次，媒体归档在 `memory/media/`。每次回复前自动从历史里召回少量真正相关的内容注入提示词；回复后异步入库。全部本地完成——不调用任何外部 API，不新增第三方依赖。
+启用 `WECHATBRIDGE_MEMORY=on` 后，桥会在**实例私有**目录 `~/.local/share/wechatbridge/<实例>/memory/memory.db`（SQLite WAL）中保存你的历史轮次，媒体归档在 `memory/media/`。每次回复前自动从历史里召回少量真正相关的内容注入提示词；回复后异步入库。
 
-**一期采用中英文关键词 trigram + 同图 dHash 识别**（64 位感知哈希，Hamming ≤ 6）。刻意保守：同一件事换一种说法**可能匹配不到**。语义 / 向量关联（Gemini 多模态向量 + Flash-Lite 复核）计划在 **v1.19** 实现。
+**一期（v1.18.x）采用中英文关键词 trigram + 同图 dHash 识别**（64 位感知哈希，Hamming ≤ 6）。**二期（v1.19.0）新增可插拔多模态向量召回**：同一件事换种说法、以文搜图 / 以图搜文，以及可选的模糊区 LLM 复核。关键词 / dHash / 向量余弦三路候选以 RRF 融合，阈值按模态区分（文↔文、图↔图、图↔文）。任何向量/复核失败或超时都会退化为已锁存的关键词 + dHash 结果，绝不阻塞你的消息。
 
-- 每个实例独立存储——记忆绝不在实例之间或机器之间共享。
+> **隐私提示：** 默认 `WECHATBRIDGE_EMBED_PROVIDER=none` 时，记忆**完全本地**运行——文本和图片不会离开你的机器。若你显式设置 `WECHATBRIDGE_EMBED_PROVIDER=gemini`，**脱敏后**的对话文本与非敏感图片**将被发送到 Google Gemini API**（付费档）用于向量化与可选模糊区复核。仅在你同意该数据传输时才启用。
+
+- 每个实例独立存储——记忆绝不在实例之间或机器之间共享。`memory.db` 结构会从 `user_version=1`（v1.18.x）原地前向迁移到 `2`，无数据丢失。
+- 默认关闭：`WECHATBRIDGE_MEMORY=off` 时零行为变化，不注册 provider/hook、不创建 `memory/` 目录。此时 `/recall`、`/memory` 仍返回本地「未启用」提示，绝不转发给后端 LLM。
+- 可选的 numpy 加速：安装 `pipx inject wechatbridge-cli numpy`（或 `pip install 'wechatbridge-cli[memory]'`）。不装 numpy 时使用有界的纯 Python 余弦路径，默认安装保持轻量、CI 不会超时。
+- `/memory reindex [stop]` 在后台为缺失/模型不一致的条目补算向量（限速、可中断）；进度与当日 token 用量见 `/memory stats`。
+- 召回**仅排除当前纪元最近 10 轮或 30 分钟内的轮次**（后端大概率仍持有上下文）；更早的同纪元历史以及 `/new`、`/clear` 之前的全部旧纪元历史均可召回——即使从未执行 `/new`，自动召回也能正常工作。
+- 召回媒体被暂存到 `<session_dir>/recall/`（0700、每轮覆盖、7 天清理、经 `@path` 清洗），供全部五个后端（agy / grok / codex / dsh / pig）读取；支持图片的后端收到 `@recall/...` 附件，dsh 只收到文字描述。
+- 中文召回采用重叠 trigram + 查询字符覆盖准入（覆盖 ≥4 字且覆盖率 ≥34%）；时间衰减只影响排序，绝不让陈旧但高度相关的记忆被埋没。`/recall last` 展示前 5 个候选（含被拒项及原因）供校准。
+- 记忆内容与媒体绝不写入 INFO 日志；快照通过在线 `VACUUM INTO` 生成（见 `deploy/memory-snapshot.py` 与 `deploy/hive-pull-memory-backup.sh`）。
 - 默认关闭：`WECHATBRIDGE_MEMORY=off` 时零行为变化，不注册 provider/hook、不创建 `memory/` 目录。此时 `/recall`、`/memory` 仍返回本地「未启用」提示，绝不转发给后端 LLM。
 - 召回**仅排除当前纪元最近 10 轮或 30 分钟内的轮次**（后端大概率仍持有上下文）；更早的同纪元历史以及 `/new`、`/clear` 之前的全部旧纪元历史均可召回——即使从未执行 `/new`，自动召回也能正常工作。
 - 中文召回采用重叠 trigram + 查询字符覆盖准入（覆盖 ≥4 字且覆盖率 ≥34%）；时间衰减只影响排序，绝不让陈旧但高度相关的记忆被埋没。`/recall last` 展示前 5 个候选（含被拒项及原因）供校准。
