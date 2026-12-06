@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.19.2] - 2026-12-07
+
+### Changed
+
+- **架构契约守卫与指引精简**：新增 `tests/test_contracts.py` 4 项架构契约 AST 守卫测试，并在盲测消融后将 `AGENTS.md` 精简为 5 行根指引。
+
 ## [1.19.1] - 2026-12-06
 
 ### Fixed
