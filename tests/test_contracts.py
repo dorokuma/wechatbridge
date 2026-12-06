@@ -64,7 +64,7 @@ def _extract_make_recipe_lines(makefile_text: str, target: str) -> list[str]:
 
 class TestArchitectureContracts(unittest.TestCase):
     def test_single_serial_entry_process_message_ast(self):
-        """process_message is only called/referenced in _safe_process_message, which is only called/referenced in _serial_worker."""
+        """process_message is only directly called or value-referenced in _safe_process_message, which is only directly called or value-referenced in _serial_worker."""
         py_files = sorted(PKG_DIR.glob("*.py"))
         self.assertTrue(py_files, "expected package python files")
 
@@ -121,7 +121,7 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertEqual(violations, [], f"direct client send bypasses outbox: {violations}")
 
     def test_memory_modules_isolation_ast(self):
-        """wechatbridge/memory*.py must not import ILinkClient or reference _serialize_lock/msg_tasks."""
+        """wechatbridge/memory*.py must not directly import ILinkClient or value-reference _serialize_lock/msg_tasks."""
         memory_files = sorted(PKG_DIR.glob("memory*.py"))
         self.assertTrue(memory_files, "expected memory*.py modules")
 
