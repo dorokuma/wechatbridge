@@ -1322,10 +1322,13 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             if vector_on:
                 need = max(0, max_items - len(injected))
                 if need > 0:
+                    eligible_reasons = (
+                        ("max_items", "empty_budget") if evicted else ("max_items",)
+                    )
                     restored = sorted(
                         (c for c in evaluated
                          if c["id"] in protected and not c["admitted"]
-                         and c.get("reject_reason") == "max_items"),
+                         and c.get("reject_reason") in eligible_reasons),
                         key=lambda x: (x["final_score"], x["ts"]), reverse=True,
                     )[:need]
                     for c in restored:

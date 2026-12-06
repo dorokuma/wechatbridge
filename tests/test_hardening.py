@@ -11161,6 +11161,43 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(by_id[vec]["admitted"])
         self.assertEqual(by_id[vec]["reject_reason"], "deadline")
 
+    def test_tail_deadline_restores_budget_evicted_keyword_after_vector_drop(self):
+        """Round-4 should-fix: a protected keyword hit marked empty_budget by
+        a higher-scoring vector in the first _format_block must be restored
+        when tail deadline evicts that vector and frees budget."""
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        now = time.time()
+        kw = self._insert("路由器配置甲乙丙丁", "最好回复", ts=now - 8000)
+        vec_reply = "漏" * 26 + "ab"  # 80 UTF-8 bytes; keeps first block <= 240B
+        vec = self._insert("完全无关的高分向量句", vec_reply, ts=now - 4000)
+        self._seed_embedding("turn", vec, [1.0] + [0.0] * 7)
+        self._fill_recent(10)
+        self._enable_vector(0.95, rerank=False)
+
+        orig_format = self.rec._format_block
+
+        def expire_after_format(cands, deadline):
+            res = orig_format(cands, deadline)
+            deadline.end = 0.0
+            return res
+
+        with mock.patch.object(self.rec.config, "recall_budget_bytes", 240, create=True), \
+             mock.patch.object(self.rec.config, "recall_max_items", 2, create=True), \
+             mock.patch.object(self.rec, "_format_block", side_effect=expire_after_format):
+            blk = self.rec.memory_context_provider(
+                self.PromptContext(user_text="路由器配置甲乙丙丁", backend="agy"))
+        self.assertIsNotNone(blk)
+        self.assertIn("最好回复", blk.text)
+        self.assertNotIn(vec_reply, blk.text)
+        snap = self.rec.get_last_recall()
+        by_id = {c["turn_id"]: c for c in snap["candidates"]}
+        self.assertTrue(by_id[kw]["admitted"])
+        self.assertEqual(by_id[kw]["reject_reason"], "")
+        self.assertFalse(by_id[vec]["admitted"])
+        self.assertEqual(by_id[vec]["reject_reason"], "deadline")
+
     def test_no_numpy_vector_hits_use_bounded_owner_filtered_scan(self):
         """Reviewer should-fix #3: no-numpy _vector_hits must go through the
         bounded (limit=512) python_candidates with owner_type filtering.
