@@ -12446,8 +12446,10 @@ class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(os.path.getsize(idx_path), 500)
             self.assertEqual(self.ri.lookup_ref_message("budget-9"), "字" * 40)
 
-    def test_11_multipara_and_batch_ref_stripped_from_recall_query(self):
+    async def test_11_multipara_and_batch_ref_stripped_from_recall_query(self):
+        from wechatbridge import main as mm
         from wechatbridge import memory_recall
+        from wechatbridge.ilink import SendResult
         from wechatbridge.message_flow import _extract_ref_text, _format_ref_prompt
 
         body = "".join(chr(0x4E00 + i) for i in range(300))
@@ -12476,6 +12478,86 @@ class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("[引用消息]", stripped)
         self.assertNotIn(body[:20], stripped)
         self.assertIn("只追问贝塔蓝方案", stripped)
+
+        # Regression (oracle-r2 #1): batch where message 1 has a quoted message
+        # with empty user_text (text-only or image-only), followed by message 2
+        # "只追问贝塔蓝方案". Must form a `\n\n` boundary so _strip_noise
+        # does not swallow the user's follow-up.
+        prompts = []
+
+        async def _fake_gate(_c, _u, _ctx, p, **_kw):
+            prompts.append(p)
+            return "ok", []
+
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client.download_and_decrypt_media = AsyncMock(return_value=png)
+
+        with mock.patch.object(mm.config, "progress_notice", False), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=_fake_gate), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)):
+            # (a) Text-only empty-body quote + follow-up text
+            await mm._process_batch_body(client, [
+                self._quote_msg("ref-multi", ""),
+                {
+                    "from_user_id": "u1",
+                    "context_token": "ctx-follow-1",
+                    "item_list": [{"type": 1, "text_item": {"text": "只追问贝塔蓝方案"}}],
+                },
+            ])
+            # (b) Image-only empty-caption quote + follow-up text
+            await mm._process_batch_body(client, [
+                {
+                    "from_user_id": "u1",
+                    "context_token": "ctx-img-1",
+                    "item_list": [{
+                        "type": 2,
+                        "image_item": {"media": {
+                            "aes_key": "AAAAAAAAAAAAAAAAAAAAAA==",
+                            "encrypt_query_param": "q-ref-img",
+                        }},
+                        "ref_msg": {"message_item": {"type": 0, "msg_id": "ref-multi"}},
+                    }],
+                },
+                {
+                    "from_user_id": "u1",
+                    "context_token": "ctx-follow-2",
+                    "item_list": [{"type": 1, "text_item": {"text": "只追问贝塔蓝方案"}}],
+                },
+            ])
+
+        body_tris = {body[i:i + 3] for i in range(len(body) - 2)}
+        self.assertEqual(len(prompts), 2)
+        for p in prompts:
+            self.assertIn("[引用消息]", p)
+            self.assertIn(body[:150], p)
+            self.assertIn(body[150:], p)
+            self.assertIn("只追问贝塔蓝方案", p)
+
+            p_stripped = memory_recall._strip_noise(p)
+            self.assertNotIn("[引用消息]", p_stripped)
+            self.assertNotIn(body[:20], p_stripped)
+            self.assertNotIn(body[150:170], p_stripped)
+            self.assertIn("只追问贝塔蓝方案", p_stripped)
+
+            q_total, q_terms, _ = memory_recall._analyze_query(p)
+            self.assertEqual(q_total, 57 + len("只追问贝塔蓝方案"))
+            self.assertTrue(
+                any(t in q_terms for t in ("追问贝", "问贝塔", "贝塔蓝", "塔蓝方", "蓝方案")),
+                q_terms,
+            )
+            self.assertTrue(body_tris.isdisjoint(q_terms))
+            with mock.patch.object(memory_recall, "_MAX_QUERY_TERMS", 64):
+                _, full_terms, _ = memory_recall._analyze_query(p)
+            self.assertIn("贝塔蓝", full_terms)
+            self.assertIn("蓝方案", full_terms)
+            self.assertTrue(body_tris.isdisjoint(full_terms))
 
 
 if __name__ == "__main__":

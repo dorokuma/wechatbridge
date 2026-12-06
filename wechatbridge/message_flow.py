@@ -495,7 +495,7 @@ async def _process_batch_body(
                 user_text, session_dir, extra_roots=extra_roots
             )
         if ref_text:
-            composed = _format_ref_prompt(ref_text, user_text) if user_text else f"[引用消息]\n{ref_text}"
+            composed = _format_ref_prompt(ref_text, user_text) if user_text else f"[引用消息]\n{ref_text}\n"
         else:
             composed = user_text
         if image_media:
