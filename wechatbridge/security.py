@@ -151,6 +151,12 @@ def _iter_live_magpie_keys() -> list:
         getattr(config, "magpie_api_key", "") or "",
         os.environ.get("WECHATBRIDGE_MAGPIE_API_KEY", "") or "",
         os.environ.get("MAGPIE_API_KEY", "") or "",
+        # v1.19.0: embedding / rerank keys must be redacted by the same
+        # text/artifact scanner chain as the Magpie key.
+        getattr(config, "gemini_api_key", "") or "",
+        os.environ.get("WECHATBRIDGE_GEMINI_API_KEY", "") or "",
+        getattr(config, "openai_embed_api_key", "") or "",
+        os.environ.get("WECHATBRIDGE_OPENAI_EMBED_API_KEY", "") or "",
     ):
         k = k.strip()
         if k and k not in keys:

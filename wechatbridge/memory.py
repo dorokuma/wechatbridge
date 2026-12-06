@@ -17,10 +17,13 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 
+from . import memory_embed as embed
 from . import memory_recall as recall
 from . import memory_store as store
+from . import memory_vector as vector
 from . import security
 from .config import config
 from .media import MediaItem
@@ -33,6 +36,38 @@ logger = logging.getLogger("wechatbridge.memory")
 
 _hooks_registered = False
 _PROVIDER = recall.memory_context_provider
+
+# v1.19.0 (oracle O-4): track in-flight background ingest threads so teardown
+# never closes httpx clients / SQLite connections under a live embed request.
+# ``shutdown_background`` cancels asyncio tasks but CANNOT stop an already
+# running asyncio.to_thread, so teardown must join these explicitly.
+_ingest_inflight = 0
+_ingest_condition = threading.Condition()
+
+
+def _enter_ingest() -> bool:
+    """Register an in-flight ingest so teardown can join it."""
+    with _ingest_condition:
+        globals()["_ingest_inflight"] += 1
+        return True
+
+
+def _exit_ingest() -> None:
+    with _ingest_condition:
+        globals()["_ingest_inflight"] -= 1
+        _ingest_condition.notify_all()
+
+
+def wait_for_ingest(timeout_s: float = 5.0) -> bool:
+    """Wait until every in-flight ingest thread has left (bounded)."""
+    deadline = time.monotonic() + timeout_s
+    with _ingest_condition:
+        while globals()["_ingest_inflight"] > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _ingest_condition.wait(remaining)
+    return True
 
 
 def _now() -> float:
@@ -58,7 +93,18 @@ def setup_memory() -> None:
         return
     if store.db_exists():
         store.seed_epoch_floor()
-    register_context_provider(_PROVIDER)
+    # A prior teardown in this process may have set the vector shutdown flag;
+    # re-registering the hooks must reopen vector ingest (reviewer #5).
+    vector._shutdown = False
+    # v1.19.0: the recall provider gets its own outer timeout. In the default
+    # ``none`` configuration the timeout stays 2.0s (never regress the v1.18
+    # sqlite busy_timeout window); only vector mode widens the budget (O-6).
+    provider = getattr(config, "embed_provider", "none")
+    if provider == "none":
+        timeout_s = 2.0
+    else:
+        timeout_s = max(2.0, float(getattr(config, "recall_timeout_s", 3.0)) + 0.5)
+    register_context_provider(_PROVIDER, timeout_s=timeout_s)
     register_post_run_hook(_post_run_hook)
     _hooks_registered = True
     logger.info("persistent memory enabled")
@@ -73,7 +119,23 @@ def teardown_memory() -> None:
         clear_context_providers()
     finally:
         clear_post_run_hooks()
-        store.close_all_memory_connections()
+        # v1.19.0 (oracle O-3): signal the shutdown flag FIRST so no new
+        # background embed I/O starts, then stop + JOIN every reindex worker
+        # BEFORE closing any connection or client. If a thread is still in
+        # flight we leave the connection to the OS at process exit rather than
+        # close it under a live cursor (WAL corruption / httpx RuntimeError).
+        vector._shutdown = True
+        # Stop the reindex jobs AND wait for in-flight ingest threads with a
+        # shared 5.0s ceiling; close only when BOTH have fully drained.
+        reindex_stopped = vector.stop_all_reindex_jobs(timeout=5.0)
+        ingest_stopped = wait_for_ingest(timeout_s=5.0)
+        if reindex_stopped and ingest_stopped:
+            embed.close_http_clients()
+            recall.invalidate_vector_state()
+            vector.invalidate_cache()
+            store.close_all_memory_connections()
+        else:
+            logger.warning("memory teardown: vector work still active; deferred close")
         _hooks_registered = False
         logger.info("persistent memory disabled")
 
@@ -208,11 +270,99 @@ def _persist_epoch_floor(target: int) -> None:
         logger.warning("epoch persist failed (isolated): %s", type(sys.exc_info()[1]).__name__)
 
 
+def _vector_stopped() -> bool:
+    """True during process teardown; checked before any background embed I/O."""
+    return bool(getattr(vector, "_shutdown", False))
+
+
+def _ingest_turn_vectors_sync(
+    conn, base: str, turn_id: int, user_text: str, reply_text: str,
+    media_items: tuple, sha_by_ord: dict, now: float,
+) -> int:
+    """Compute + persist text/image vectors for one ingested turn.
+
+    Runs INSIDE the same background worker as the text/media insert, but in a
+    fully isolated try/except: any failure only logs WARNING and leaves the
+    already-committed text/media rows intact (the row stays eligible for a
+    later ``/memory reindex``). Returns the number of vectors written.
+    """
+    if _vector_stopped() or getattr(config, "embed_provider", "none") == "none":
+        return 0
+    # NOTE: image-only filtering happens on the archived-media lookup below
+    # (``AND kind = 'image'``); ordinary files still archive + turn_media as
+    # usual and are simply never sent to embed_image (reviewer #2).
+    embedder = embed.get_embedder()
+    model, dim = embedder.model_id, embedder.dim
+    if not model or dim <= 0:
+        return 0
+    # Daily-cap guard: skip vector work (no partial spend) when exhausted.
+    try:
+        if not embed.can_spend_tokens(conn):
+            return 0
+    except Exception as e:
+        logger.warning("vector ingest budget check failed: %s", type(e).__name__)
+        return 0
+    written = 0
+    # Turn text vector: user question + reply keypoints, byte-capped.
+    text = f"{user_text}\n{reply_text}".encode("utf-8")[:8192].decode("utf-8", errors="ignore")
+    try:
+        vec = (embedder.embed_text([text]) or [None])[0]
+        blob = embed.pack_f32(vec, dim) if vec else None
+        if blob is not None:
+            oid = str(int(turn_id))
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings"
+                "(owner_type,owner_id,model,dim,vec,created) VALUES(?,?,?,?,?,?)",
+                ("turn", oid, model, int(dim), blob, now),
+            )
+            vector.upsert_embedding(
+                (os.path.abspath(os.path.join(base, "memory.db")), "turn", model, int(dim)),
+                oid, vec,
+            )
+            written += 1
+    except Exception as e:
+        logger.warning("turn vector ingest failed: %s", type(e).__name__)
+    # New image vectors: only for image-capable embedders and non-sensitive
+    # archived paths.
+    if embedder.supports_image and sha_by_ord:
+        media_root = os.path.join(base, "media")
+        for sha in sha_by_ord.values():
+            if _vector_stopped():
+                break
+            try:
+                row = conn.execute(
+                    "SELECT rel_path, mime FROM media "
+                    "WHERE sha256 = ? AND kind = 'image'", (sha,)
+                ).fetchone()
+                if not row or not row[0]:
+                    continue
+                path = os.path.join(media_root, row[0])
+                if security.is_sensitive_artifact_path(path, ""):
+                    continue
+                vec = embedder.embed_image(path, row[1] or "")
+                blob = embed.pack_f32(vec, dim) if vec else None
+                if blob is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO embeddings"
+                        "(owner_type,owner_id,model,dim,vec,created) VALUES(?,?,?,?,?,?)",
+                        ("media", sha, model, int(dim), blob, now),
+                    )
+                    vector.upsert_embedding(
+                        (os.path.abspath(os.path.join(base, "memory.db")), "media", model, int(dim)),
+                        sha, vec,
+                    )
+                    written += 1
+            except Exception as e:
+                logger.warning("media vector ingest failed: %s", type(e).__name__)
+    return written
+
+
 def _ingest_turn_sync(p: dict) -> None:
     """Run in a worker thread: write the turn + media to SQLite."""
     started = time.monotonic()
     now = float(p.get("ts") or _now())
     count_media = 0
+    _enter_ingest()
     try:
         base = store.ensure_memory_dirs(p["instance"])
         db_path = os.path.join(base, "memory.db")
@@ -242,6 +392,7 @@ def _ingest_turn_sync(p: dict) -> None:
         )
         turn_id = cur.lastrowid
         media_root = os.path.join(base, "media")
+        sha_by_ord: dict = {}
         for item in p["media"]:
             if getattr(item, "kind", "") == "voice":
                 continue  # voice is transcript-only, already in user_text
@@ -278,14 +429,29 @@ def _ingest_turn_sync(p: dict) -> None:
                 "INSERT OR IGNORE INTO turn_media(turn_id, sha256, ord) VALUES(?,?,?)",
                 (turn_id, sha, count_media),
             )
+            sha_by_ord[count_media] = sha
             count_media += 1
         store.evict_media_lru(media_root, conn)
+        # v1.19.0: vector enrichment is a SEPARATE isolated step AFTER all
+        # text/media rows are safely in SQLite. It never blocks or discards
+        # the committed turn; failures leave the row for /memory reindex.
+        vector_count = 0
+        try:
+            vector_count = _ingest_turn_vectors_sync(
+                conn, base, turn_id, p["user_text"], p["reply_text"],
+                tuple(p["media"]), sha_by_ord, now,
+            )
+        except Exception as e:
+            logger.warning("vector ingest isolated failure: %s", type(e).__name__)
         logger.info(
-            "memory_ingest turn_id=%d epoch=%d media=%d elapsed_ms=%.1f",
-            turn_id, target_epoch, count_media, (time.monotonic() - started) * 1000,
+            "memory_ingest turn_id=%d epoch=%d media=%d vectors=%d elapsed_ms=%.1f",
+            turn_id, target_epoch, count_media, vector_count,
+            (time.monotonic() - started) * 1000,
         )
     except Exception:
         logger.warning("memory ingest failed (isolated): %s", type(sys.exc_info()[1]).__name__)
+    finally:
+        _exit_ingest()
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +470,76 @@ def _cleanup_orphan_media(conn) -> None:
                 os.unlink(os.path.join(base, "media", rel))
             except OSError:
                 pass
+        # v1.19.0: drop the orphan's media vectors in the same pass.
+        conn.execute("DELETE FROM embeddings WHERE owner_type = 'media' AND owner_id = ?", (sha,))
         conn.execute("DELETE FROM media WHERE sha256 = ?", (sha,))
+
+
+def _vector_status(conn=None) -> dict:
+    """Vector model / dimension / index coverage / reindex / daily usage."""
+    provider = getattr(config, "embed_provider", "none")
+    model = ""
+    dim = 0
+    if provider != "none":
+        try:
+            e = embed.get_embedder()
+            model, dim = e.model_id, e.dim
+        except Exception:
+            pass
+    indexed_turns = 0
+    indexed_media = 0
+    if conn is not None and model and dim > 0:
+        try:
+            indexed_turns = int(conn.execute(
+                "SELECT COUNT(*) FROM embeddings WHERE owner_type='turn' AND model=? AND dim=?",
+                (model, int(dim)),
+            ).fetchone()[0])
+            indexed_media = int(conn.execute(
+                "SELECT COUNT(*) FROM embeddings WHERE owner_type='media' AND model=? AND dim=?",
+                (model, int(dim)),
+            ).fetchone()[0])
+        except Exception:
+            pass
+    ri = vector.get_reindex_status()
+    try:
+        budget = embed.get_daily_token_stats(conn=conn) if conn is not None else embed.get_daily_token_stats()
+    except Exception:
+        budget = {"day": "", "used": 0, "limit": int(getattr(config, "embed_daily_token_limit", 500000) or 0)}
+    return {
+        "embed_provider": provider,
+        "embed_model": model,
+        "embed_dim": int(dim),
+        "rerank_enabled": bool(getattr(config, "recall_rerank_enabled", False)),
+        "indexed_turns": indexed_turns,
+        "indexed_media": indexed_media,
+        "reindex_running": bool(ri.get("running")),
+        "reindex_processed": int(ri.get("processed", 0)),
+        "reindex_total": int(ri.get("total", 0)),
+        "reindex_stopped": bool(ri.get("stopped")),
+        "tokens_day": budget.get("day", ""),
+        "tokens_used": int(budget.get("used", 0)),
+        "tokens_limit": int(budget.get("limit", 0)),
+    }
+
+
+def memory_reindex(stop: bool = False) -> dict:
+    """Start / stop / report a background reindex job (slash-command seam).
+
+    ``stop=True`` signals the active job; otherwise a new job is started unless
+    one is already running. Always returns a status dict (no user content).
+    """
+    if stop:
+        vector.stop_reindex()
+        return vector.get_reindex_status()
+    started = vector.start_reindex(rate_limit_s=0.05)
+    status = vector.get_reindex_status()
+    status.update(started)
+    return status
+
+
+def run_reindex_sync() -> dict:
+    """Run a synchronous reindex to completion (deployment backfill seam)."""
+    return vector.run_reindex_sync()
 
 
 def recall_status() -> dict:
@@ -318,6 +553,7 @@ def recall_status() -> dict:
             "image_hamming": int(getattr(config, "recall_image_hamming", 6)),
             "exclude_recent_turns": int(getattr(config, "recall_exclude_recent_turns", 10)),
             "exclude_recent_minutes": int(getattr(config, "recall_exclude_recent_minutes", 30)),
+            **_vector_status(),
         }
     conn = store.get_connection()
     return {
@@ -330,6 +566,7 @@ def recall_status() -> dict:
         "image_hamming": int(getattr(config, "recall_image_hamming", 6)),
         "exclude_recent_turns": int(getattr(config, "recall_exclude_recent_turns", 10)),
         "exclude_recent_minutes": int(getattr(config, "recall_exclude_recent_minutes", 30)),
+        **_vector_status(conn),
     }
 
 
@@ -343,12 +580,13 @@ def set_recall_enabled(enabled: bool) -> None:
 def memory_stats() -> dict:
     if not store.db_exists():
         return {"turns": 0, "media": 0, "media_bytes": 0, "epoch": 1,
-                "db_bytes": 0, "recall_enabled": "on"}
+                "db_bytes": 0, "recall_enabled": "on", **_vector_status()}
     conn = store.get_connection()
     stats = store.get_stats(conn)
     dbp = store.db_path_for_instance()
     stats["db_bytes"] = os.path.getsize(dbp) if os.path.isfile(dbp) else 0
     stats["recall_enabled"] = str(store.get_meta("recall_enabled", "on", conn))
+    stats.update(_vector_status(conn))
     return stats
 
 
@@ -359,6 +597,8 @@ def memory_forget(keyword: str = "", turn_id: int | None = None) -> int:
     if turn_id is not None:
         deleted = store.forget_turns([turn_id], conn)
         _cleanup_orphan_media(conn)  # shared with keyword mode
+        recall.invalidate_vector_state()  # drop recall provider's stale matrix
+        vector.invalidate_cache(store.db_path_for_instance())  # + any other cache
         return deleted
     if not keyword:
         return 0
@@ -370,6 +610,8 @@ def memory_forget(keyword: str = "", turn_id: int | None = None) -> int:
     ids = [r[0] for r in rows]
     deleted = store.forget_turns(ids, conn)
     _cleanup_orphan_media(conn)
+    recall.invalidate_vector_state()  # drop recall provider's stale matrix
+    vector.invalidate_cache(store.db_path_for_instance())  # + any other cache
     return deleted
 
 
@@ -378,6 +620,8 @@ def memory_wipe() -> None:
     if not store.db_exists():
         return
     store.wipe_memory()
+    recall.invalidate_vector_state()  # drop recall provider's stale matrix
+    vector.invalidate_cache(store.db_path_for_instance())  # + any other cache
 
 
 def last_recall() -> dict:

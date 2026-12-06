@@ -1,0 +1,546 @@
+"""L2.7 vector matrix cache, pure-Python cosine fallback and reindex engine (v1.19.0).
+
+Depends on ``config`` / ``memory_embed`` / ``memory_store``; ``numpy`` is loaded
+lazily only when embedding is enabled, so the default install pays zero import
+and memory cost.  All writes to a cache row happen under a per-cache lock; the
+matmul runs on a COPIED snapshot OUTSIDE the lock (oracle O-2), so resizing the
+shared ndarray can never race a concurrent search.
+
+All embedding vectors are L2-normalised at write time, so cosine similarity is
+a plain dot product clamped to [-1, 1].
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import sqlite3
+import threading
+import time
+import weakref
+
+from . import memory_embed as embed
+from . import memory_store as store
+from .config import config
+
+logger = logging.getLogger("wechatbridge.memory.vector")
+
+_np = None
+_np_lock = threading.Lock()
+
+
+def _get_np():
+    """Lazily import numpy (None when unavailable or disabled)."""
+    global _np
+    if _np is None:
+        with _np_lock:
+            if _np is None:
+                try:
+                    import numpy as _numpy
+                    _np = _numpy
+                except ImportError:
+                    _np = False  # sentinel: tried and unavailable
+    return _np if _np is not False else None
+
+
+class VectorIndexCache:
+    """Thread-safe per-(db, owner_type, model, dim) float32 matrix cache."""
+
+    def __init__(self, max_rows: int | None = None):
+        self.max_rows = int(max_rows or getattr(config, "embed_cache_max_rows", 20000) or 20000)
+        # Each cache entry is guarded by its OWN lock. The lock covers resize,
+        # alive_mask, invalidate and the snapshot copy; matmul runs outside.
+        self._entries: dict[tuple, dict] = {}
+        self._guard = threading.Lock()
+        # Register for process-wide invalidation / incremental upsert so the
+        # async ingest path can reach a cache created by the recall provider.
+        with _all_caches_lock:
+            _all_caches.add(self)
+
+    def _entry(self, key: tuple, create: bool = True) -> dict | None:
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None and create:
+                entry = {
+                    "lock": threading.Lock(), "matrix": None, "size": 0,
+                    "ids": [], "alive": [],
+                    # ``_loaded`` is False until _load_from_db has read the FULL
+                    # row set. An entry created by an incremental upsert is only
+                    # a partial view (oracle O-2 / reviewer #2). ``_pyvecs`` is
+                    # the numpy-free unit-vector snapshot, index-aligned to ids.
+                    "_loaded": False, "_pyvecs": [],
+                }
+                self._entries[key] = entry
+            return entry
+
+    def invalidate_cache(self, key: tuple | None = None, db_path: str | None = None) -> None:
+        """Drop one key or (when key is None) every entry for a db."""
+        if key is not None:
+            with self._guard:
+                self._entries.pop(key, None)
+            return
+        if db_path is None:
+            with self._guard:
+                self._entries.clear()
+            return
+        abs_path = os.path.abspath(db_path)
+        with self._guard:
+            stale = [k for k in self._entries if k[0] == abs_path]
+            for k in stale:
+                self._entries.pop(k, None)
+
+    def _load_from_db(self, key: tuple, conn=None) -> None:
+        db_path, owner_type, model, dim = key
+        conn = conn or store.get_connection(db_path)
+        # Keep the NEWEST `max_rows` rows (bounded load must not keep the
+        # oldest prefix: that makes recently-written vectors permanently
+        # unreachable for the life of the process). The extra fetch slack lets
+        # us drop rows displaced by pre-load upserts without cutting off a
+        # just-upserted id (oracle finding 2).
+        fetch_limit = max(self.max_rows * 2, self.max_rows + 64)
+        rows = conn.execute(
+            "SELECT owner_id, vec FROM embeddings "
+            "WHERE owner_type = ? AND model = ? AND dim = ? ORDER BY created DESC LIMIT ?",
+            (owner_type, model, int(dim), int(fetch_limit)),
+        ).fetchall()
+        np = _get_np()
+        # rows arrive newest-first; keep that order so truncation keeps newest.
+        ids: list[str] = []
+        vecs: list[list[float]] = []
+        for owner_id, blob in rows:
+            unit = embed.unpack_f32(blob, dim)
+            if unit is None:
+                continue
+            ids.append(str(owner_id))
+            vecs.append(unit)
+        entry = self._entry(key)
+        with entry["lock"]:
+            # Pre-load upserts are authoritative: a SELECT may return a stale
+            # BLOB for an id that was updated (and upserted) while fetchall was
+            # in flight. Overwrite the snapshot entry for any such id so the
+            # newer in-memory vector wins (oracle finding 3). Pre-loaded ids
+            # are ALSO placed first so truncation evicts the oldest DB rows,
+            # never a just-upserted row (oracle finding 2).
+            pre_ids = list(entry.get("ids", []))
+            pre_vecs = list(entry.get("_pyvecs", []))
+            db_ids, db_vecs = ids, vecs
+            ids, vecs = [], []
+            seen: set[str] = set()
+            for oid, vec in zip(pre_ids, pre_vecs):
+                if oid in seen:
+                    continue
+                seen.add(oid)
+                ids.append(oid)
+                vecs.append(vec)
+            for oid, vec in zip(db_ids, db_vecs):
+                if oid in seen:
+                    # Stale DB snapshot for an id whose newer vector was
+                    # upserted before load: keep the upserted value.
+                    continue
+                seen.add(oid)
+                ids.append(oid)
+                vecs.append(vec)
+            limit = min(len(vecs), self.max_rows)
+            ids = ids[:limit]
+            vecs = vecs[:limit]
+            if np is not None:
+                matrix = np.zeros((max(1, limit), int(dim)), dtype=np.float32)
+                if vecs:
+                    matrix[: min(len(vecs), limit)] = np.asarray(vecs[:limit], dtype=np.float32)
+            else:
+                matrix = None
+            entry["matrix"] = matrix
+            entry["size"] = limit
+            entry["ids"] = ids
+            entry["alive"] = [True] * limit
+            entry["_loaded"] = True
+            # Keep unit vectors alongside ids for the numpy-free dot-product
+            # path (``search_top_k`` reads this snapshot under the lock).
+            entry["_pyvecs"] = vecs
+
+    def search_top_k(self, key: tuple, q_vec: list[float], k: int = 16, conn=None) -> list[tuple[str, float]]:
+        """Return ``[(owner_id, cosine)]`` for the top-k rows of a key."""
+        entry = self._entry(key)
+        # A cache entry may have been created by an incremental upsert BEFORE
+        # the first recall; it is only a partial view until loaded from db.
+        with entry["lock"]:
+            # Never infer 'loaded' from size>0: an upsert before the first
+            # recall raises size while the db still holds older, unseen rows.
+            loaded = bool(entry.get("_loaded", False))
+        if not loaded:
+            self._load_from_db(key, conn=conn)
+        np = _get_np()
+        if np is not None:
+            # Snapshot INSIDE the lock; gemm OUTSIDE (oracle O-2).
+            with entry["lock"]:
+                size = entry["size"]
+                mat = entry["matrix"][:size].copy()
+                ids = list(entry["ids"][:size])
+            if size == 0:
+                return []
+            scores = mat @ np.asarray(q_vec, dtype=np.float32)
+            order = np.argsort(-scores)[:k]
+            return [(ids[int(i)], float(min(1.0, max(-1.0, float(scores[int(i)]))))) for i in order]
+        # Pure Python fallback: dot product on a SNAPSHOT of the normalised
+        # unit vectors, taken under the lock (no shared list mutation).
+        with entry["lock"]:
+            ids = list(entry["ids"][: entry["size"]])
+            rows = list(entry.get("_pyvecs", [])[: entry["size"]])
+        scored = []
+        for owner_id, vec in zip(ids, rows):
+            score = sum(a * b for a, b in zip(q_vec, vec))
+            scored.append((owner_id, min(1.0, max(-1.0, score))))
+        scored.sort(key=lambda t: -t[1])
+        return scored[:k]
+
+    def upsert_embedding(self, key: tuple, owner_id: str, vec: list[float]) -> None:
+        """Append or replace one normalised vector in the cache (under lock)."""
+        unit = embed.l2_normalize(vec)
+        dim = int(key[3])
+        if unit is None or len(unit) != dim:
+            return
+        entry = self._entry(key)
+        np = _get_np()
+        with entry["lock"]:
+            ids = entry["ids"]
+            pyvecs = entry["_pyvecs"]  # dict subscript, never getattr(dict)
+            if owner_id in ids:
+                idx = ids.index(owner_id)
+            else:
+                idx = len(ids)
+                ids.append(owner_id)
+            if idx < len(pyvecs):
+                pyvecs[idx] = unit
+            else:
+                pyvecs.append(unit)
+            if np is not None:
+                matrix = entry["matrix"]
+                if matrix is None or idx >= matrix.shape[0]:
+                    # Grow by 1.25x under the lock; never resize in place while
+                    # another thread might hold a view.
+                    cap = max(64, int((len(ids) * 1.25) + 1))
+                    new = np.zeros((cap, dim), dtype=np.float32)
+                    if matrix is not None and entry["size"]:
+                        new[: entry["size"]] = matrix[: entry["size"]]
+                    matrix = new
+                    entry["matrix"] = matrix
+                matrix[idx] = np.asarray(unit, dtype=np.float32)
+            # size MUST track the appended row in BOTH numpy and pure-Python
+            # paths, otherwise the numpy-free dot product zips stale vectors.
+            entry["size"] = max(entry["size"], idx + 1)
+            if idx >= len(entry["alive"]):
+                entry["alive"].append(True)
+            else:
+                entry["alive"][idx] = True
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python bounded cosine search (no numpy; candidate pool explicitly given)
+# ---------------------------------------------------------------------------
+def python_cosine_top_k(
+    q_vec: list[float], owner_ids: list[str], blobs: list[bytes], dim: int, k: int = 16
+) -> list[tuple[str, float]]:
+    """Bounded pure-Python cosine over an explicit candidate pool."""
+    scored: list[tuple[str, float]] = []
+    for owner_id, blob in zip(owner_ids, blobs):
+        vec = embed.unpack_f32(blob, dim)
+        if vec is None:
+            continue
+        score = sum(a * b for a, b in zip(q_vec, vec))
+        scored.append((str(owner_id), min(1.0, max(-1.0, score))))
+    scored.sort(key=lambda t: -t[1])
+    return scored[:k]
+
+
+def python_candidates(
+    conn, model: str, dim: int, explicit_ids: list[str] | None = None,
+    limit: int = 512, owner_type: str | None = None,
+) -> tuple[list[str], list[bytes]]:
+    """Gather ``explicit_ids UNION newest `limit``` same-model vectors.
+
+    When ``owner_type`` is given, both the bounded scan and the explicit-id
+    lookups are restricted to that owner type so turn and media vectors never
+    leak into one another's candidate pool.
+    """
+    where = "WHERE model = ? AND dim = ?"
+    args: list = [model, int(dim)]
+    if owner_type:
+        where += " AND owner_type = ?"
+        args.append(owner_type)
+    rows = conn.execute(
+        "SELECT owner_id, vec FROM embeddings " + where +
+        " ORDER BY created DESC LIMIT ?",
+        tuple(args) + (int(limit),),
+    ).fetchall()
+    ids: list[str] = []
+    blobs: list[bytes] = []
+    seen: set[str] = set()
+    for owner_id, blob in rows:
+        key = str(owner_id)
+        if key not in seen:
+            ids.append(key)
+            blobs.append(bytes(blob))
+            seen.add(key)
+    for oid in explicit_ids or []:
+        key = str(oid)
+        if key in seen:
+            continue
+        explicit_where = "owner_id = ? AND model = ? AND dim = ?"
+        explicit_args: list = [key, model, int(dim)]
+        if owner_type:
+            explicit_where += " AND owner_type = ?"
+            explicit_args.append(owner_type)
+        row = conn.execute(
+            "SELECT vec FROM embeddings WHERE " + explicit_where + " LIMIT 1",
+            tuple(explicit_args),
+        ).fetchone()
+        if row:
+            ids.append(key)
+            blobs.append(bytes(row[0]))
+            seen.add(key)
+    return ids, blobs
+
+
+# ---------------------------------------------------------------------------
+# Process-wide cache registry (module-level invalidate / incremental upsert)
+# ---------------------------------------------------------------------------
+_all_caches_lock = threading.Lock()
+_all_caches: "weakref.WeakSet[VectorIndexCache]" = weakref.WeakSet()
+
+
+def invalidate_cache(db_path: str | None = None) -> None:
+    """Drop every live cache (optionally only those for one db).
+
+    Called after forget / wipe / teardown so deleted rows can never survive in
+    an in-memory matrix (persistent-memory red line 1 & 3).
+    """
+    with _all_caches_lock:
+        caches = list(_all_caches)
+    for cache in caches:
+        cache.invalidate_cache(db_path=db_path)
+
+
+def upsert_embedding(key: tuple, owner_id: str, vec: list[float]) -> None:
+    """Incrementally push one vector into every registered cache for ``key``."""
+    with _all_caches_lock:
+        caches = list(_all_caches)
+    for cache in caches:
+        cache.upsert_embedding(key, owner_id, vec)
+
+
+# ---------------------------------------------------------------------------
+# Reindex controller: one row per transaction, rate-limited, interruptible
+# ---------------------------------------------------------------------------
+# Set by memory.teardown_memory() before stopping jobs; the async ingest
+# worker checks it via memory._vector_stopped() before starting any embed I/O.
+_shutdown = False
+
+_jobs: dict[str, dict] = {}
+_jobs_lock = threading.Lock()
+
+
+def _db_key(db_path: str) -> str:
+    return os.path.abspath(db_path)
+
+
+def stop_all_reindex_jobs(timeout_s: float = 5.0, timeout: float | None = None) -> bool:
+    """Signal every job to stop and JOIN each thread before connections close.
+
+    Returns True only when every in-flight job thread actually exited inside
+    the join window. ``teardown_memory`` closes SQLite connections ONLY when
+    this is True (oracle O-3); a still-running thread is left to the OS.
+    ``timeout`` is accepted as an alias of ``timeout_s``.
+    """
+    if timeout is not None:
+        timeout_s = float(timeout)
+    with _jobs_lock:
+        jobs = list(_jobs.values())
+    for job in jobs:
+        job["stop"].set()
+    all_stopped = True
+    for job in jobs:
+        thread = job.get("thread")
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            # Never close connections while a job still holds one; on timeout
+            # we simply leave the in-flight thread to the OS at process exit.
+            thread.join(timeout=timeout_s)
+            if thread.is_alive():
+                all_stopped = False
+    return all_stopped
+
+
+def stop_reindex(db_path: str | None = None) -> dict:
+    """Signal one (or all) reindex jobs to stop."""
+    key = _db_key(db_path or store.db_path_for_instance())
+    with _jobs_lock:
+        jobs = [_jobs.get(key)] if key in _jobs else list(_jobs.values())
+    for job in jobs:
+        if job:
+            job["stop"].set()
+    return {"stopping": True}
+
+
+def get_reindex_status(db_path: str | None = None) -> dict:
+    key = _db_key(db_path or store.db_path_for_instance())
+    with _jobs_lock:
+        job = _jobs.get(key)
+    if not job:
+        return {"running": False, "processed": 0, "total": 0, "stopped": False}
+    return {
+        "running": job.get("thread") is not None and job["thread"].is_alive(),
+        "processed": job.get("processed", 0),
+        "total": job.get("total", 0),
+        "stopped": job["stop"].is_set(),
+    }
+
+
+def _missing_rows(conn, model: str, dim: int) -> list[tuple[str, str]]:
+    """Return ``[(owner_type, owner_id)]`` for turns/media missing this vector."""
+    rows = conn.execute(
+        "SELECT 'turn' AS t, CAST(id AS TEXT) AS oid, user_text AS txt FROM turns "
+        "UNION ALL SELECT 'media', sha256, '' FROM media WHERE kind = 'image'"
+    ).fetchall()
+    missing = []
+    for owner_type, owner_id, _txt in rows:
+        row = conn.execute(
+            "SELECT 1 FROM embeddings WHERE owner_type = ? AND owner_id = ? "
+            "AND model = ? AND dim = ?",
+            (owner_type, owner_id, model, int(dim)),
+        ).fetchone()
+        if not row:
+            missing.append((owner_type, owner_id))
+    return missing
+
+
+def run_reindex_sync(
+    db_path: str | None = None,
+    stop_event: threading.Event | None = None,
+    rate_limit_s: float = 0.0,
+    progress: dict | None = None,
+) -> dict:
+    """Recompute missing vectors; one row per transaction, interruptible.
+
+    Returns ``{processed, total, interrupted}``. Never raises on per-row
+    failures: a bad row is skipped with a WARNING and reindex continues.
+    """
+    db_path = os.path.abspath(db_path or store.db_path_for_instance())
+    provider = getattr(config, "embed_provider", "none")
+    embedder = embed.get_embedder()
+    model = embedder.model_id
+    dim = embedder.dim
+    if provider == "none" or not model or dim <= 0:
+        return {"processed": 0, "total": 0, "interrupted": False, "skipped": True}
+    conn = store.get_connection(db_path)
+    try:
+        missing = _missing_rows(conn, model, dim)
+    except sqlite3.Error as e:
+        logger.warning("reindex scan failed: %s", type(e).__name__)
+        return {"processed": 0, "total": 0, "interrupted": True}
+    total = len(missing)
+    processed = 0
+    interrupted = False
+    for idx, (owner_type, owner_id) in enumerate(missing):
+        # Shutdown and daily budget are checked BEFORE any network request:
+        # a spent budget stops reindex exactly where the recall path stops.
+        if _shutdown or (stop_event is not None and stop_event.is_set()):
+            interrupted = True
+            break
+        try:
+            if not embed.can_spend_tokens(conn):
+                interrupted = True
+                break
+        except sqlite3.Error:
+            # Budget table unreadable -> degrade conservatively (stop) rather
+            # than blow through the daily cap on the most expensive path.
+            interrupted = True
+            break
+        if rate_limit_s > 0 and idx:
+            time.sleep(rate_limit_s)
+        if _shutdown or (stop_event is not None and stop_event.is_set()):
+            interrupted = True
+            break
+        try:
+            if owner_type == "turn":
+                row = conn.execute(
+                    "SELECT user_text, reply_text FROM turns WHERE id = ?", (int(owner_id),)
+                ).fetchone()
+                if not row:
+                    continue
+                text = f"{row[0]}\n{row[1]}"[:_TEXT_CAP]
+                vec = (embedder.embed_text([text]) or [None])[0]
+            else:
+                media_dir = os.path.join(os.path.dirname(db_path), "media")
+                row = conn.execute(
+                    "SELECT rel_path, mime FROM media WHERE sha256 = ?", (owner_id,)
+                ).fetchone()
+                if not row or not row[0] or not embedder.supports_image:
+                    continue
+                vec = embedder.embed_image(os.path.join(media_dir, row[0]), row[1] or "")
+            blob = embed.pack_f32(vec, dim) if vec else None
+            if blob is not None:
+                # ONE row per transaction (oracle O-7): never hold a write
+                # lock across the network request or a batch of rows.
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO embeddings"
+                        "(owner_type, owner_id, model, dim, vec, created) VALUES(?,?,?,?,?,?)",
+                        (owner_type, owner_id, model, int(dim), blob, time.time()),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+                # Make the freshly written vector visible to an ALREADY-LOADED
+                # hot cache in this process (reviewer #5 / oracle O-3): without
+                # this, recall keeps using its old matrix until restart.
+                upsert_embedding((db_path, owner_type, model, int(dim)), owner_id, vec)
+            processed += 1
+        except Exception as e:
+            logger.warning("reindex row failed: %s", type(e).__name__)
+        if progress is not None:
+            progress["processed"] = processed
+            progress["total"] = total
+    return {"processed": processed, "total": total, "interrupted": interrupted}
+
+
+_TEXT_CAP = 8192
+
+
+def start_reindex(
+    db_path: str | None = None, rate_limit_s: float = 0.0
+) -> dict:
+    """Start a background reindex job (idempotent while one is running)."""
+    key = _db_key(db_path or store.db_path_for_instance())
+    # All admission checks + the full job registration happen under ONE lock,
+    # so stop_all_reindex_jobs cannot miss a just-created thread (reviewer #5).
+    with _jobs_lock:
+        existing = _jobs.get(key)
+        if existing and existing.get("thread") and existing["thread"].is_alive():
+            return {"started": False, "already_running": True}
+        if _shutdown or getattr(config, "embed_provider", "none") == "none":
+            return {"started": False, "skipped": True}
+        stop = threading.Event()
+        job = {"stop": stop, "thread": None, "processed": 0, "total": 0}
+        thread = threading.Thread(
+            target=lambda: _reindex_runner(key, stop, rate_limit_s, job),
+            name=f"wcb-reindex-{key[-8:]}", daemon=True,
+        )
+        job["thread"] = thread  # assigned INSIDE the lock (reviewer #5)
+        _jobs[key] = job
+    thread.start()
+    return {"started": True}
+
+
+def _reindex_runner(key: str, stop: threading.Event, rate_limit_s: float,
+                    job: dict) -> None:
+    try:
+        job["thread"] = threading.current_thread()
+        result = run_reindex_sync(
+            db_path=key, stop_event=stop, rate_limit_s=rate_limit_s, progress=job
+        )
+        job["processed"] = result.get("processed", 0)
+        job["total"] = result.get("total", 0)
+    except Exception as e:
+        logger.warning("reindex worker failed: %s", type(e).__name__)

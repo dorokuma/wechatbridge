@@ -23,13 +23,20 @@ v1.18.1 corrections:
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import re
 import sqlite3
+import stat
+import sys
+import threading
 import time
 
+from . import memory_embed as embed
 from . import memory_store as store
+from . import memory_vector as vector
+from . import security
 from .config import config
 from .media import MediaItem
 from .prompting import ContextBlock, PromptContext
@@ -82,6 +89,45 @@ _STOP_TRIGRAMS = frozenset({
 _LOW_INFO_CHARS = frozenset("的了是在有和与及把被让给向从到对为着过吗呢吧啊呀哦哈这那你我他她它个们")
 
 _last_recall: dict = {}
+
+# Monotonic per-process recall generation. Every provider invocation bumps it;
+# a late-arriving staged write checks its captured generation before touching
+# ``recall/`` so it can never overwrite the next turn's files (oracle O-6).
+_recall_generation = 0
+_recall_generation_lock = threading.Lock()
+
+
+def _next_recall_generation() -> int:
+    global _recall_generation
+    with _recall_generation_lock:
+        _recall_generation += 1
+        return _recall_generation
+
+
+def _effective_backend(ctx: PromptContext) -> str:
+    """Resolve the live backend even though ``ctx.backend`` is empty online.
+
+    ``assemble_prompt`` runs BEFORE ``main`` writes ``rec.backend``, so the
+    runtime context has an empty backend; fall back to the main module's
+    ``_get_backend()`` (prefs) and finally config. Never imports a backend.
+    """
+    backend = getattr(ctx, "backend", "") or ""
+    if backend:
+        return backend
+    try:
+        main_mod = sys.modules.get("wechatbridge.main")
+        if main_mod is not None and hasattr(main_mod, "_get_backend"):
+            backend = str(main_mod._get_backend() or "")
+    except Exception:
+        backend = ""
+    if backend:
+        return backend
+    try:
+        from . import prefs
+        backend = str(prefs.load_prefs().get("backend") or "")
+    except Exception:
+        backend = ""
+    return backend or str(getattr(config, "backend", "agy") or "agy")
 
 
 def _now() -> float:
@@ -247,6 +293,51 @@ def _final_score(base_score: float, ts: float, half_life_days: float,
                  now: float) -> float:
     """Bounded ordering multiplier: 1.0 (now) .. 0.7 (infinitely old)."""
     return base_score * (0.7 + 0.3 * _decay(ts, half_life_days, now))
+
+
+# ---------------------------------------------------------------------------
+# Three-way RRF fusion (v1.19.0; only when embed_provider != 'none')
+# ---------------------------------------------------------------------------
+_RRF_K = 60
+
+
+def _annotate_source(cands: list[dict], source: str,
+                     quality_fn) -> None:
+    """Record each candidate's 1-based rank + raw quality within ONE source.
+
+    Ranks are by source quality descending. ``quality_fn(c)`` returns the
+    cross-source-comparable quality in [0, 1] (base score / cosine).
+    """
+    if not cands:
+        return
+    ordered = sorted(cands, key=lambda c: float(quality_fn(c)), reverse=True)
+    max_q = max((float(quality_fn(c)) for c in ordered), default=0.0)
+    denom = max_q if max_q > 1e-9 else 1.0
+    for idx, c in enumerate(ordered, start=1):
+        per = c.setdefault("_rrf", {})
+        # Normalise quality WITHIN this modality so text/dHash/cosine scores
+        # are comparable; keep rank for the standard RRF reciprocal term.
+        per[source] = (idx, min(1.0, max(0.0, float(quality_fn(c)) / denom)))
+
+
+def _apply_rrf(cands: dict, now: float, half_life: float) -> None:
+    """Fuse keyword/dHash/vector sources into ``final_score`` via RRF.
+
+    ``rrf(c) = sum(1 / (K + rank_s(c)))``. It is combined with the best
+    modality-normalised quality (``max_q``) and ONE time-decay factor;
+    candidate base scores are NOT decayed again here (no double decay).
+    Only admitted candidates are re-scored; admission itself is untouched.
+    """
+    for c in cands.values():
+        per = c.get("_rrf") or {}
+        if not per or not c["admitted"]:
+            continue
+        rrf = sum(1.0 / (_RRF_K + rank) for rank, _q in per.values())
+        max_q = max((q for _rank, q in per.values()), default=0.0)
+        decay_once = 0.7 + 0.3 * _decay(c["ts"], half_life, now)
+        fused = min(1.0, rrf * _RRF_K * max_q * decay_once)
+        c["final_score"] = fused
+        c["score"] = fused
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +626,370 @@ def _image_candidates(ctx: PromptContext, conn: sqlite3.Connection, win: dict,
 
 
 # ---------------------------------------------------------------------------
+# Vector recall (v1.19.0, only when embed_provider != "none")
+# ---------------------------------------------------------------------------
+def _modality_thresholds(modality: str) -> tuple[float, float]:
+    """Return ``(low, high)`` for a query/target modality pair."""
+    if modality == "image_image":
+        return (
+            float(getattr(config, "recall_vec_image_low", 0.62)),
+            float(getattr(config, "recall_vec_image_high", 0.78)),
+        )
+    if modality == "cross":
+        return (
+            float(getattr(config, "recall_vec_cross_low", 0.33)),
+            float(getattr(config, "recall_vec_cross_high", 0.40)),
+        )
+    return (
+        float(getattr(config, "recall_vec_text_low", 0.58)),
+        float(getattr(config, "recall_vec_text_high", 0.75)),
+    )
+
+
+def _qa_turn(conn, tid: int) -> tuple | None:
+    return conn.execute(
+        "SELECT id, ts, epoch, user_text, reply_text FROM turns WHERE id = ?",
+        (int(tid),),
+    ).fetchone()
+
+
+def _vector_hits(
+    conn, q_vec: list[float], owner_type: str, model: str, dim: int,
+    win: dict, now: float, half_life: float, modality: str,
+    sub_deadline: float, fuzzy: list[dict], out: dict,
+) -> None:
+    """Search one embedding pool, classify by modality thresholds, merge."""
+    key = (os.path.abspath(store.db_path_for_instance()), owner_type, model, dim)
+    cache = getattr(_vector_state, "cache", None)
+    if cache is None:
+        cache = vector.VectorIndexCache()
+        _vector_state.cache = cache
+    if vector._get_np() is None:
+        # numpy-free production path: bounded SQL scan (newest 512 rows of
+        # this owner type) + pure-Python cosine. Never load the whole 20000-row
+        # cache matrix and loop over it in Python (reviewer finding 3).
+        c_ids, c_blobs = vector.python_candidates(
+            conn, model, dim, owner_type=owner_type, limit=512,
+        )
+        hits = vector.python_cosine_top_k(q_vec, c_ids, c_blobs, dim, k=16)
+    else:
+        # numpy path keeps the matrix cache + lock-free matmul unchanged.
+        hits = cache.search_top_k(key, q_vec, k=16, conn=conn)
+    low, high = _modality_thresholds(modality)
+    for owner_id, cosine in hits:
+        if time.monotonic() >= sub_deadline:
+            break
+        if cosine < low:
+            continue
+        # Map owner -> turn id. Turn vectors carry the id directly; media
+        # vectors carry the sha256, which links through turn_media.
+        if owner_type == "turn":
+            tids = [int(owner_id)] if str(owner_id).isdigit() else []
+        else:
+            tids = [
+                int(r[0]) for r in conn.execute(
+                    "SELECT turn_id FROM turn_media WHERE sha256 = ?", (str(owner_id),)
+                ).fetchall()
+            ]
+        for tid in tids:
+            row = _qa_turn(conn, tid)
+            if row is None:
+                continue
+            excluded = win["is_excluded"](int(row[0]), float(row[1]), int(row[2]))
+            if excluded:
+                continue
+            rel_path = ""
+            if owner_type == "media":
+                mr = conn.execute(
+                    "SELECT rel_path FROM media WHERE sha256 = ?", (str(owner_id),)
+                ).fetchone()
+                rel_path = str(mr[0]) if mr else ""
+            cand = _new_candidate(
+                int(row[0]), float(row[1]), int(row[2]),
+                str(row[3]), str(row[4]), "语义相关", cosine,
+                now, half_life, cosine >= high, "" if cosine >= high else "fuzzy_rerank",
+                rel_path=rel_path,
+            )
+            cand["cosine"] = round(float(cosine), 3)
+            cand["modality"] = modality
+            prev = out.get(tid)
+            if prev is None or cosine > float(prev.get("cosine", 0.0)):
+                out[tid] = cand
+            if low <= cosine < high and tid in out:
+                fuzzy.append(out[tid])
+
+
+class _VectorState:
+    cache = None
+
+
+_vector_state = _VectorState()
+
+
+def invalidate_vector_state() -> None:
+    """Drop in-memory vector caches (called on forget/wipe/teardown)."""
+    cache = getattr(_vector_state, "cache", None)
+    if cache is not None:
+        cache.invalidate_cache()
+    _vector_state.cache = None
+
+
+def _vector_candidates(
+    ctx: PromptContext, conn, win: dict, dl: _Deadline,
+    now: float, half_life: float,
+) -> tuple[dict, list[dict]]:
+    """Return (admitted vector candidates, fuzzy candidates for rerank).
+
+    Uses an INDEPENDENT sub-deadline so a vector timeout never marks ``dl``
+    expired (oracle O-4). Keyword/dHash results already locked in are safe.
+    """
+    out: dict[int, dict] = {}
+    fuzzy: list[dict] = []
+    provider = getattr(config, "embed_provider", "none")
+    if provider == "none":
+        return out, fuzzy
+    # Cost guard: a spent daily budget degrades silently to keyword recall.
+    try:
+        if not embed.can_spend_tokens(conn):
+            return out, fuzzy
+    except Exception as e:
+        logger.warning("token budget check failed: %s", type(e).__name__)
+        return out, fuzzy
+    embedder = embed.get_embedder()
+    if not embedder.model_id or embedder.dim <= 0:
+        return out, fuzzy
+    model, dim = embedder.model_id, embedder.dim
+    remaining = dl.end - time.monotonic()
+    if remaining <= 0.2:
+        return out, fuzzy
+    # Independent sub-deadline: cap 1.6s, leave 0.2s headroom (oracle O-4/O-6).
+    sub_end = time.monotonic() + min(1.6, remaining - 0.2)
+
+    # Effective semantic gate: pure chit-chat (<3 effective chars) makes no
+    # vector request (saves API cost, kills greeting false positives).
+    total_effective, _terms, _spans = _analyze_query(ctx.user_text)
+    text_vec = None
+    if total_effective >= 3:
+        try:
+            timeout = max(0.05, min(5.0, sub_end - time.monotonic()))
+            text_vec = (embedder.embed_text([ctx.user_text], timeout_s=timeout) or [None])[0]
+        except Exception as e:
+            logger.warning("text embedding failed: %s", type(e).__name__)
+    image_vec = None
+    if embedder.supports_image:
+        for item in ctx.media_items:
+            if getattr(item, "kind", "") != "image":
+                continue
+            path = getattr(item, "local_path", "")
+            if not path or security.is_sensitive_artifact_path(path, ""):
+                continue
+            try:
+                timeout = max(0.05, min(5.0, sub_end - time.monotonic()))
+                image_vec = embedder.embed_image(path, getattr(item, "mime", ""), timeout_s=timeout)
+            except Exception as e:
+                logger.warning("image embedding failed: %s", type(e).__name__)
+            break
+    if text_vec is None and image_vec is None:
+        return out, fuzzy
+
+    if text_vec is not None:
+        _vector_hits(conn, text_vec, "turn", model, dim, win, now, half_life,
+                     "text_text", sub_end, fuzzy, out)
+        _vector_hits(conn, text_vec, "media", model, dim, win, now, half_life,
+                     "cross", sub_end, fuzzy, out)
+    if image_vec is not None:
+        _vector_hits(conn, image_vec, "media", model, dim, win, now, half_life,
+                     "image_image", sub_end, fuzzy, out)
+        _vector_hits(conn, image_vec, "turn", model, dim, win, now, half_life,
+                     "cross", sub_end, fuzzy, out)
+    # Deduplicate the fuzzy list against itself (a turn may hit both pools).
+    seen_fuzzy: set[int] = set()
+    fuzzy = [c for c in fuzzy if not (c["id"] in seen_fuzzy or seen_fuzzy.add(c["id"]))]
+    return out, fuzzy
+
+
+def _rerank_fuzzy(
+    ctx: PromptContext, fuzzy: list[dict], dl: _Deadline,
+) -> dict[str, bool]:
+    """One batched Flash-Lite verdict; any failure conservatively rejects."""
+    reranker = embed.get_reranker()
+    if reranker is None or not fuzzy:
+        return {}
+    remaining = dl.end - time.monotonic()
+    if remaining <= 0.15:
+        return {}
+    timeout = max(0.05, min(5.0, remaining - 0.15, 1.2))
+    candidates = [
+        {
+            "id": str(c["id"]),
+            "user_snippet": c.get("user_text", ""),
+            "reply_snippet": c.get("reply_text", ""),
+            "has_image": bool(c.get("rel_path")),
+        }
+        for c in sorted(fuzzy, key=lambda c: c.get("cosine", 0.0), reverse=True)
+    ]
+    return reranker.rerank_batch(ctx.user_text, candidates, timeout_s=timeout)
+
+
+# ---------------------------------------------------------------------------
+# Recall media staging (session-local recall/, dir_fd + O_NOFOLLOW, O-12)
+# ---------------------------------------------------------------------------
+def _stage_recalled_media(cands: list[dict], generation: int, ctx: PromptContext) -> None:
+    """Copy admitted archived media into ``<session_dir>/recall/`` atomically.
+
+    Opens the target dir with ``O_DIRECTORY | O_NOFOLLOW`` and uses ``dir_fd``
+    for the temp file and ``os.replace`` so a concurrent symlink swap cannot
+    redirect a copy outside the session (oracle O-12). A symlink directory
+    abandons ALL media for this turn (text only). ``utime`` failure drops the
+    single file (oracle O-5). Late generations never write (oracle O-6).
+    """
+    if not cands:
+        return
+    try:
+        session_dir = get_session_dir()
+    except Exception:
+        return
+    if not session_dir:
+        return
+    recall_dir = os.path.join(session_dir, "recall")
+    try:
+        lst = os.lstat(recall_dir)
+        if stat.S_ISLNK(lst.st_mode):
+            logger.warning("recall dir is a symlink; skipping media staging")
+            return
+        if not stat.S_ISDIR(lst.st_mode):
+            os.mkdir(recall_dir, 0o700)
+    except FileNotFoundError:
+        try:
+            os.mkdir(recall_dir, 0o700)
+        except OSError:
+            return
+    except OSError:
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(recall_dir, flags)
+    except OSError:
+        # A symlink that appeared between lstat and open -> text only.
+        logger.warning("recall dir open refused; skipping media staging")
+        return
+    # Per-round overwrite: clear PRIOR rounds' regular files in recall/ before
+    # staging this round, but only when our generation is still current (a
+    # late write from a superseded round must never clean up a newer round).
+    with _recall_generation_lock:
+        if generation != _recall_generation:
+            os.close(dir_fd)
+            return
+        try:
+            for name in os.listdir(dir_fd):
+                if name.startswith(".tmp."):
+                    continue  # an in-flight temp file from another thread
+                try:
+                    est = os.lstat(name, dir_fd=dir_fd)
+                    if stat.S_ISREG(est.st_mode):
+                        os.unlink(name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    now = time.time()
+    mem_dir = store.memory_dir()
+    try:
+        conn = store.get_connection()
+    except Exception:
+        conn = None
+    backend = ""
+    try:
+        backend = _effective_backend(ctx)
+    except Exception:
+        backend = "agy"
+    inbound_count = len(getattr(ctx, "media_items", ()) or ())
+    max_attach = 2 if backend == "pig" else 99
+    if backend == "pig":
+        max_attach = max(0, min(2, 8 - inbound_count))
+    slot = 0
+    try:
+        for c in cands:
+            if not c.get("admitted") or not c.get("rel_path"):
+                continue
+            # Late-arriving generation: never write into the next turn's dir.
+            with _recall_generation_lock:
+                if generation != _recall_generation:
+                    return
+            src = os.path.join(mem_dir, "media", c["rel_path"])
+            try:
+                st = os.lstat(src)
+                if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                    continue
+                if st.st_size > int(getattr(config, "max_inbound_file_bytes", 20 * 1024 * 1024)):
+                    continue
+                if security.is_sensitive_artifact_path(os.path.realpath(src), session_dir):
+                    continue
+            except OSError:
+                continue
+            sha_name = os.path.basename(c["rel_path"])
+            # media.rel_path is ``<sha[:2]>/<sha>`` (no extension): derive the
+            # safe extension from the archived mime type, not the hex sha.
+            mime = ""
+            if conn is not None:
+                try:
+                    mr = conn.execute(
+                        "SELECT mime FROM media WHERE sha256 = ?", (sha_name,)
+                    ).fetchone()
+                    mime = str(mr[0]) if mr else ""
+                except Exception:
+                    pass
+            ext = {
+                "image/jpeg": ".jpg", "image/jpg": ".jpg",
+                "image/png": ".png", "image/gif": ".gif",
+                "image/webp": ".webp",
+            }.get(mime.lower(), ".bin")
+            stem = sha_name[:12]
+            tmp_name = f".tmp.{os.getpid()}.{threading.get_ident()}.{slot}"
+            dst_name = f"{slot + 1:02d}_{stem}{ext}"
+            try:
+                wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(tmp_name, wflags, 0o600, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                with open(src, "rb") as rf, os.fdopen(fd, "wb", closefd=True) as wf:
+                    while True:
+                        chunk = rf.read(1 << 20)
+                        if not chunk:
+                            break
+                        wf.write(chunk)
+                # mtime strictly older than the grok scan cutoff; failure =>
+                # drop this file (oracle O-5), never os.replace.
+                try:
+                    os.utime(tmp_name, (now - 60.0, now - 60.0), dir_fd=dir_fd)
+                except OSError:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                    continue
+                # Re-check generation UNDER THE LOCK immediately before the
+                # atomic rename (reviewer #7): a late round must never publish
+                # into the next turn's recall/ dir.
+                with _recall_generation_lock:
+                    if generation != _recall_generation:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                        return
+                    os.replace(tmp_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except OSError:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                continue
+            recall_rel = f"recall/{dst_name}"
+            c["recall_rel"] = recall_rel
+            image_ok = ext in (".jpg", ".jpeg", ".png", ".gif", ".webp")
+            c["recall_at"] = image_ok and backend in ("agy", "pig", "codex", "grok") and slot < max_attach
+            slot += 1
+    finally:
+        os.close(dir_fd)
+
+
+# ---------------------------------------------------------------------------
 # Formatting
 # ---------------------------------------------------------------------------
 def _format_block(cands: list[dict], dl: _Deadline) -> str:
@@ -546,9 +1001,11 @@ def _format_block(cands: list[dict], dl: _Deadline) -> str:
             c["admitted"] = False
             c["reject_reason"] = "empty_budget"
         return ""
-    mem_dir = store.memory_dir()
     for c in cands:
-        if dl.expired():
+        # In vector mode a deadline may expire DURING optional vector/rerank/
+        # staging work. Keyword/dHash candidates locked in before that work
+        # carry ``_protected`` and must still be rendered (oracle O-5).
+        if dl.expired() and not c.get("_protected"):
             c["admitted"] = False
             c["reject_reason"] = "deadline"
             continue
@@ -559,9 +1016,13 @@ def _format_block(cands: list[dict], dl: _Deadline) -> str:
         reply = c.get("reply_text", "")
         if reply:
             head += "  回复要点：" + _truncate_utf8(reply, _MAX_SNIPPET_REPLY_BYTES)
-        rel = c.get("rel_path", "")
-        if rel and os.path.isfile(os.path.join(mem_dir, "media", rel)):
-            head += f"（媒体路径：memory/media/{rel}）"
+        recall_rel = c.get("recall_rel", "")
+        if recall_rel:
+            if c.get("recall_at"):
+                # Half-width spaces keep ``)`` from gluing to the @token.
+                head += f"（历史附图： @{recall_rel} ）"
+            else:
+                head += f"（媒体路径：{recall_rel}）"
         full = "\n".join(lines + [head])
         if len(full.encode("utf-8")) > budget:
             c["admitted"] = False
@@ -583,6 +1044,9 @@ def _diag_candidate(c: dict) -> dict:
         "coverage_ratio": round(float(c.get("coverage_ratio", 0.0)), 3),
         "score": round(float(c["final_score"]), 3),
         "final_score": round(float(c["final_score"]), 3),
+        "cosine": round(float(c["cosine"]), 3) if "cosine" in c else None,
+        "modality": str(c.get("modality", "")),
+        "rerank": str(c.get("rerank", "")),
         "admitted": bool(c["admitted"]),
         "reject_reason": str(c.get("reject_reason", "")),
     }
@@ -598,7 +1062,17 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
     INFO logs never contain user content; only counters are recorded.
     """
     global _last_recall
-    dl = _Deadline()
+    # v1.19.0: vector path gets a longer per-provider deadline; the default
+    # "none" path keeps EXACTLY 1.5s so v1.18.1 scores stay byte-identical.
+    vector_on = getattr(config, "embed_provider", "none") != "none"
+    if vector_on:
+        configured = float(getattr(config, "recall_timeout_s", 3.0) or 3.0)
+        # Respect an explicit test monkeypatch of _DEADLINE_S (kept at 1.5 in
+        # default prod), otherwise use the configured vector deadline.
+        dl = _Deadline(configured if _DEADLINE_S == 1.5 else None)
+    else:
+        dl = _Deadline()
+    generation = _next_recall_generation()
     now = _now()
     _last_recall = {"ts": now, "injected": False, "reason": "", "candidates": []}
     try:
@@ -634,16 +1108,28 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
         half_life = float(getattr(config, "recall_half_life_days", 90.0))
 
         total_effective, terms, span_terms = _analyze_query(ctx.user_text)
+        # Keyword/dHash admission is LOCKED IN below. These ids must survive
+        # any later vector/rerank merge, deadline expiry or staging work.
+        keyword_admitted_ids: set[int] = set()
         cands: dict[int, dict] = {}
         if terms:
-            for c in _text_candidates(
+            text_cands = list(_text_candidates(
                 conn, terms, span_terms, total_effective, win, dl,
                 now, half_life, min_coverage,
-            ):
+            ))
+            if vector_on:
+                _annotate_source(text_cands, "keyword", lambda c: c["base_score"])
+            for c in text_cands:
                 prev = cands.get(c["id"])
                 if prev is None or (c["admitted"] and not prev["admitted"]):
                     cands[c["id"]] = c
-        for c in _image_candidates(ctx, conn, win, dl, now, half_life):
+        keyword_admitted_ids.update(
+            c["id"] for c in cands.values() if c["admitted"]
+        )
+        img_cands = list(_image_candidates(ctx, conn, win, dl, now, half_life))
+        if vector_on:
+            _annotate_source(img_cands, "image", lambda c: c["base_score"])
+        for c in img_cands:
             prev = cands.get(c["id"])
             if prev is None:
                 cands[c["id"]] = c
@@ -659,6 +1145,9 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             ]
             prev["reason"] = " / ".join(dict.fromkeys(reasons)) if reasons else prev["reason"]
             prev["diag_reason"] = prev["reason"]
+            # Carry the dHash source's RRF rank onto the merged candidate.
+            if c.get("_rrf"):
+                prev.setdefault("_rrf", {}).update(c["_rrf"])
             prev["rel_path"] = prev.get("rel_path") or c.get("rel_path", "")
             prev["admitted"] = admitted
             if admitted:
@@ -683,6 +1172,95 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             elif c["admitted"]:
                 prev["final_score"] = c["final_score"]
             prev["score"] = prev["final_score"]
+        # dHash admissions also count as locked-in keyword-tier results.
+        keyword_admitted_ids.update(
+            c["id"] for c in cands.values() if c["admitted"]
+        )
+
+        # --- v1.19.0 vector path ------------------------------------------
+        # Steps 1 (keyword/dHash) are already LOCKED IN above. A vector or
+        # rerank failure NEVER marks `dl` expired, so we can always fall back
+        # to the locked-in candidates (oracle O-4).
+        if vector_on and not dl.expired():
+            try:
+                vec_cands, fuzzy = _vector_candidates(
+                    ctx, conn, win, dl, now, half_life,
+                )
+                verdicts = _rerank_fuzzy(ctx, fuzzy, dl)
+                # Annotate the vector source for three-way RRF fusion.
+                _annotate_source(
+                    list(vec_cands.values()), "vector",
+                    lambda c: float(c.get("cosine", 0.0)),
+                )
+                for tid, vc in vec_cands.items():
+                    # A fuzzy candidate is admitted only with an explicit YES.
+                    if vc.get("reject_reason") == "fuzzy_rerank":
+                        if verdicts.get(str(tid), False):
+                            vc["admitted"] = True
+                            vc["reject_reason"] = ""
+                            vc["rerank"] = "yes"
+                        else:
+                            vc["admitted"] = False
+                            vc["reject_reason"] = "rerank_rejected"
+                            vc["rerank"] = "no"
+                    prev = cands.get(tid)
+                    if prev is None:
+                        cands[tid] = vc
+                        continue
+                    # NEVER replace a locked-in keyword/dHash candidate with a
+                    # vector row (reviewer #1 / oracle fatal #1): a vector in
+                    # the fuzzy zone with rerank off/NO/timeout must not turn
+                    # an already-admitted memory into a rejection. Merge every
+                    # field instead of ``cands[tid] = vc``.
+                    prev_admitted = bool(prev["admitted"])
+                    vc_admitted = bool(vc["admitted"])
+                    merged_admitted = prev_admitted or vc_admitted
+                    admitted_reasons = [
+                        r for r, ok in ((prev.get("reason", ""), prev_admitted),
+                                        (vc.get("reason", ""), vc_admitted)) if ok and r
+                    ]
+                    if admitted_reasons:
+                        prev["reason"] = " / ".join(dict.fromkeys(admitted_reasons))
+                        prev["diag_reason"] = prev["reason"]
+                    prev["admitted"] = merged_admitted
+                    if merged_admitted:
+                        prev["reject_reason"] = ""
+                    else:
+                        prev["reject_reason"] = (
+                            prev.get("reject_reason") or vc.get("reject_reason")
+                            or "below_threshold"
+                        )
+                    # Keep the keyword-tier rel_path / coverage (do not lose the
+                    # archived-media link just because a vector also hit).
+                    prev["rel_path"] = prev.get("rel_path") or vc.get("rel_path", "")
+                    prev["covered_chars"] = max(
+                        int(prev.get("covered_chars", 0)),
+                        int(vc.get("covered_chars", 0)),
+                    )
+                    prev["coverage_ratio"] = max(
+                        float(prev.get("coverage_ratio", 0.0)),
+                        float(vc.get("coverage_ratio", 0.0)),
+                    )
+                    # Retain vector diagnostics without ever letting them veto.
+                    if "cosine" in vc:
+                        prev["cosine"] = vc["cosine"]
+                    if vc.get("modality"):
+                        prev["modality"] = vc["modality"]
+                    if vc.get("rerank"):
+                        prev["rerank"] = vc["rerank"]
+                    # Only an ADMITTED vector source may enter RRF. A fuzzy
+                    # vector left unadmitted (rerank off/NO/timeout) must not
+                    # lift a weak keyword hit above a stronger pure-keyword
+                    # result and squeeze it out of the default top-3. The
+                    # vector's other diagnostics are still retained above.
+                    if vc_admitted and vc.get("_rrf"):
+                        prev.setdefault("_rrf", {}).update(vc["_rrf"])
+                # Three-way RRF re-scores ONLY when the vector path is active;
+                # the 'none' path above keeps its exact v1.18.1 scores.
+                _apply_rrf(cands, now, half_life)
+            except Exception as e:
+                # A vector-stage failure leaves keyword/dHash results intact.
+                logger.warning("vector recall degraded: %s", type(e).__name__)
 
         evaluated = list(cands.values())
         ready = sorted(
@@ -695,19 +1273,81 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
             c["admitted"] = False
             c["reject_reason"] = "max_items"
 
+        # Stage archived media into the session-local recall/ dir. This is a
+        # best-effort step: any failure keeps the pure-text block intact.
+        _stage_recalled_media(selected, generation, ctx)
+
+        # Keyword/dHash candidates locked in BEFORE vector/rerank/staging are
+        # protected from a deadline that expires during those optional steps
+        # (oracle O-5): only NEW vector-only candidates may be dropped.
+        # The protected set is taken from the PRE-TRUNCATION candidate pool:
+        # deriving it from `selected` alone loses any locked-in keyword hit
+        # that a higher-scoring vector squeezed out of the top-max_items slot.
+        protected = frozenset(
+            c["id"] for c in evaluated
+            if c["id"] in keyword_admitted_ids
+        ) if vector_on else frozenset()
+        for c in selected:
+            c["_protected"] = c["id"] in protected
         block_text = _format_block(selected, dl)
         # Final deadline check BEFORE snapshotting diagnostics: if time ran
         # out (possibly after _format_block), every still-admitted candidate
         # must be marked `deadline` so /recall last never shows "admitted"
         # alongside a top-level `deadline` reason (reviewer #4 / oracle S2).
+        # Protected keyword/dHash hits are the exception (oracle O-5).
         # Sample once so the branch below and the reason resolution agree (D2).
         timed_out = dl.expired()
         if timed_out:
+            # Drop newly-admitted (vector-only) survivors; a locked-in hit
+            # survives even if it was truncated out of `selected` by a vector
+            # that has just been dropped for the deadline. Restore those
+            # truncated keyword/dHash hits from the pre-truncation pool so a
+            # stale vector can never turn a keyword recall into an empty block.
+            evicted = False
             for c in selected:
-                if c["admitted"]:
+                if c["id"] not in protected:
+                    if (
+                        c["admitted"]
+                        or c.get("reject_reason") == "deadline"
+                        or c.get("recall_rel")
+                    ):
+                        evicted = True
                     c["admitted"] = False
                     c["reject_reason"] = "deadline"
-            injected = []
+                    c["_protected"] = False
+                    c.pop("recall_rel", None)
+                    c.pop("recall_at", None)
+            injected = [c for c in selected if c["admitted"]]
+            restored: list[dict] = []
+            if vector_on:
+                need = max(0, max_items - len(injected))
+                if need > 0:
+                    eligible_reasons = (
+                        ("max_items", "empty_budget") if evicted else ("max_items",)
+                    )
+                    restored = sorted(
+                        (c for c in evaluated
+                         if c["id"] in protected and not c["admitted"]
+                         and c.get("reject_reason") in eligible_reasons),
+                        key=lambda x: (x["final_score"], x["ts"]), reverse=True,
+                    )[:need]
+                    for c in restored:
+                        c["admitted"] = True
+                        c["reject_reason"] = ""
+                        c["_protected"] = True
+                if restored:
+                    injected = sorted(
+                        injected + restored,
+                        key=lambda x: (x["final_score"], x["ts"]), reverse=True,
+                    )
+            if injected:
+                if evicted or restored:
+                    for c in injected:
+                        c.pop("recall_rel", None)
+                        c.pop("recall_at", None)
+                    _stage_recalled_media(injected, generation, ctx)
+                block_text = _format_block(injected, dl)
+                injected = [c for c in injected if c["admitted"]]
         else:
             injected = [c for c in selected if c["admitted"]]
 

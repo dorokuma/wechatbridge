@@ -21,7 +21,7 @@ _ORIG_OS = _os_module
 
 _SNAPSHOT_SKIP_DIR_NAMES = frozenset({
     ".codex", ".pig", ".pi", ".git", "__pycache__", "node_modules",
-    "venv", ".venv", "cache", ".cache",
+    "venv", ".venv", "cache", ".cache", "recall",
 })
 
 
