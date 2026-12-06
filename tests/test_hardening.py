@@ -12559,6 +12559,55 @@ class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
             self.assertIn("蓝方案", full_terms)
             self.assertTrue(body_tris.isdisjoint(full_terms))
 
+        # Regression (oracle-r3 #1): adjacent [引用消息] blocks in a batch
+        # (msg 1 empty-body quote + msg 2 quoted follow-up) must both be
+        # stripped by _strip_noise without leaving the second block behind.
+        body2 = "".join(chr(0x5000 + i) for i in range(200))
+        self.ri.record_ref_message("ref-multi-2", body2)
+        adj_prompts = []
+
+        async def _fake_gate_adj(_c, _u, _ctx, p, **_kw):
+            adj_prompts.append(p)
+            return "ok", []
+
+        with mock.patch.object(mm.config, "progress_notice", False), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=_fake_gate_adj), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)):
+            await mm._process_batch_body(client, [
+                self._quote_msg("ref-multi", ""),
+                self._quote_msg("ref-multi-2", "只追问贝塔蓝方案"),
+            ])
+
+        self.assertEqual(len(adj_prompts), 1)
+        p_adj = adj_prompts[0]
+        self.assertEqual(p_adj.count("[引用消息]"), 2)
+        self.assertIn(body[:150], p_adj)
+        self.assertIn(body2, p_adj)
+        self.assertIn("只追问贝塔蓝方案", p_adj)
+
+        p_adj_stripped = memory_recall._strip_noise(p_adj)
+        self.assertEqual(p_adj_stripped.count("[引用消息]"), 0)
+        self.assertNotIn(body[:20], p_adj_stripped)
+        self.assertNotIn(body[150:170], p_adj_stripped)
+        self.assertNotIn(body2[:20], p_adj_stripped)
+        self.assertNotIn(body2, p_adj_stripped)
+        self.assertIn("只追问贝塔蓝方案", p_adj_stripped)
+
+        body2_tris = {body2[i:i + 3] for i in range(len(body2) - 2)}
+        adj_total, adj_terms, _ = memory_recall._analyze_query(p_adj)
+        self.assertEqual(adj_total, 57 + len("只追问贝塔蓝方案"))
+        self.assertTrue(body_tris.isdisjoint(adj_terms))
+        self.assertTrue(body2_tris.isdisjoint(adj_terms))
+        with mock.patch.object(memory_recall, "_MAX_QUERY_TERMS", 64):
+            _, adj_full_terms, _ = memory_recall._analyze_query(p_adj)
+        self.assertIn("贝塔蓝", adj_full_terms)
+        self.assertIn("蓝方案", adj_full_terms)
+        self.assertTrue(body_tris.isdisjoint(adj_full_terms))
+        self.assertTrue(body2_tris.isdisjoint(adj_full_terms))
+
 
 if __name__ == "__main__":
     unittest.main()
