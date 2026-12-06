@@ -15,7 +15,7 @@
 [![CI](https://github.com/dorokuma/wechatbridge/actions/workflows/tests.yml/badge.svg)](https://github.com/dorokuma/wechatbridge/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square&labelColor=18181b)](https://github.com/dorokuma/wechatbridge/blob/main/LICENSE)
 
-[Quick Start](#quick-start) · [Highlights](#highlights) · [Commands](#chat-commands) · [Configuration](#more-details) · [简体中文](https://github.com/dorokuma/wechatbridge/blob/main/README.zh-CN.md)
+[Quick Start](#quick-start) · [Highlights](#highlights) · [Commands](#chat-commands) · [Persistent Memory](#persistent-memory) · [Configuration](#more-details) · [简体中文](https://github.com/dorokuma/wechatbridge/blob/main/README.zh-CN.md)
 
 </div>
 
@@ -37,10 +37,12 @@ flowchart LR
 | | |
 |---|---|
 | 📱 **Scan & connect in seconds** | Official iLink long-poll on your personal WeChat — free, no public IP, no enterprise WeChat account |
-| 🔀 **5 backends, hot-swap** | `/backend` switches `agy` / `codex` / `grok` / `dsh` / `pig` at runtime — no restart, per-user workspace & history |
+| 🔀 **5 backends, hot-swap** | `/backend` switches `agy` / `codex` / `grok` / `dsh` / `pig` at runtime — no restart, per-instance workspace & session history |
+| 🧠 **Persistent memory** | Local keyword + same-image dHash recall, optional multimodal vector recall (paraphrase, text↔image search) and fuzzy-zone LLM review — off by default, isolated per instance |
+| 💬 **Quoted replies & smart chunking** | WeChat quoted replies resolve original text via a lightweight `msg_id` index (covering chunked long replies and self-quotes, independent of the memory toggle); long code blocks auto-close and reopen across chunks |
 | 🎤 **Full duplex media** | Voice auto-transcribed; images/files fed straight to the agent; generated files come back over encrypted CDN (100MB cap) |
 | 🛡️ **Danger gate** | Your *prompt* is keyword-checked (`rm -rf /`, `mkfs`…) and needs a confirm token before it runs — it does not gate the agent's own tool calls afterward, so trusted users only |
-| ⚡ **Concurrent & RAM-friendly** | Per-user serial queue, global concurrency cap, built-in systemd cgroup memory-limit template |
+| ⚡ **Concurrent & RAM-friendly** | Single-user serial queue with built-in systemd cgroup memory-limit template |
 | 🐍 **One `pip` away** | Plain Python — `pipx` / `uv` or run from source; expired QR codes auto-refresh without exiting |
 
 ## Quick Start
@@ -99,7 +101,7 @@ Unsupported or TUI-only commands either get a polite refusal or are passed throu
 
 <a id="persistent-memory"></a>
 
-## Persistent Memory (v1.19.0)
+## Persistent Memory
 
 When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** memory of your turns in `~/.local/share/wechatbridge/<instance>/memory/memory.db` (SQLite WAL) plus archived media under `memory/media/`. Before each reply it automatically recalls a few genuinely relevant past turns and injects a small, conservative snippet into the prompt; after each reply the turn is ingested asynchronously.
 
@@ -154,7 +156,7 @@ Everything else you might need, tucked away.
 <details>
 <summary><b>Backend Setup (agy / codex / grok / dsh / pig)</b></summary>
 
-Install at least one backend CLI and sign in once on the host. `agy` is the default; switch anytime per user with `/backend`, or set the global default with `WECHATBRIDGE_BACKEND`.
+Install at least one backend CLI and sign in once on the host. `agy` is the default; switch anytime with `/backend`, or set the global default with `WECHATBRIDGE_BACKEND`.
 
 | Backend | CLI | Auth | Notes |
 |---|---|---|---|
@@ -166,7 +168,7 @@ Install at least one backend CLI and sign in once on the host. `agy` is the defa
 
 Key env knobs: `AGY_BIN_PATH` / `GROK_BIN_PATH` / `CODEX_BIN_PATH` / `DSH_BIN_PATH` / `PIG_BIN_PATH` (binary paths), `AGY_TIMEOUT` / `DSH_TIMEOUT` / `PIG_TIMEOUT` (run timeouts), `WECHATBRIDGE_MAGPIE_BASE_URL` (pig upstream, `https://` or loopback only), `WECHATBRIDGE_DSH_HOME` / `WECHATBRIDGE_HOST_HOME` (credential & profile home resolution for service-user deployments).
 
-Each WeChat user runs with `HOME` pointed at their own session directory — model, effort, mode and persona are remembered per backend; auth files like `~/.codex/auth.json` are symlinked in from the host and atomically copied back when the CLI refreshes them, so renewed tokens are never clobbered.
+Each instance runs with `HOME` pointed at its isolated session directory — model, effort, mode and persona are remembered per backend; auth files like `~/.codex/auth.json` are symlinked in from the host and atomically copied back when the CLI refreshes them, so renewed tokens are never clobbered.
 
 </details>
 
@@ -191,11 +193,11 @@ Config file load order: `$WECHATBRIDGE_ENV_FILE` → `$XDG_CONFIG_HOME/wechatbri
 | `DSH_TIMEOUT` | `600` | dsh CLI run timeout in seconds |
 | `WECHATBRIDGE_DSH_MEMORY_TURNS` | `10` | dsh backend: recent user+assistant turns injected as context |
 | `WECHATBRIDGE_DSH_MEMORY_CHARS` | `6000` | dsh backend: max chars of injected memory context |
-| `WECHATBRIDGE_DSH_RESUME` | `false` | dsh backend: true persistent-session mode (one resumed session per user); requires the dsh-bridge-runner plugin in the headless profile; skips windowed memory |
+| `WECHATBRIDGE_DSH_RESUME` | `false` | dsh backend: true persistent-session mode (one resumed session per instance); requires the dsh-bridge-runner plugin in the headless profile; skips windowed memory |
 | `WECHATBRIDGE_DSH_HOME` | _empty_ | explicit `DSH_HOME` for the dsh child; set = dedicated home + auto session cleanup, unset = fall back to `WECHATBRIDGE_HOST_HOME/.dsh` or `~/.dsh` |
 | `WECHATBRIDGE_HOST_HOME` | _empty_ | host home override for service-user deployments; fallback base for `~/.grok`, `~/.codex`, `~/.dsh` |
 | `WECHATBRIDGE_DSH_STATE_DIR` | _derived_ | bridge-private dsh state dir (memory JSONL + persistent session IDs; default `~/.local/share/wechatbridge/<instance>/dsh_state`) |
-| `WECHATBRIDGE_BACKEND` | `agy` | global default backend (`agy` / `grok` / `codex` / `dsh` / `pig`; `/backend` overrides per user) |
+| `WECHATBRIDGE_BACKEND` | `agy` | global default backend (`agy` / `grok` / `codex` / `dsh` / `pig`; `/backend` overrides at runtime) |
 | `WECHATBRIDGE_INSTANCE` | `default` | instance name; state / session / QR paths derive from it |
 | `AGY_TIMEOUT` | `600` | CLI run timeout in seconds (agy / grok / codex) |
 | `WECHATBRIDGE_MAX_OUTBOUND_BYTES` | `104857600` | max file size sent back to WeChat (100 MB) |
@@ -305,7 +307,7 @@ What the bridge actually enforces — read this before exposing it to anyone:
 - **Auto-approve CLIs.** agy runs with `--dangerously-skip-permissions`, grok with `--always-approve` (unless planning mode), dsh tools have no host path restrictions. Only give this bot to people you trust — it is not a multi-tenant sandbox.
 - **The danger gate matches keywords**, not intent. Defaults catch `rm -rf /`, pipe-to-shell, `mkfs`, `format c:` and a few heavy Chinese phrases — a bare "delete" is *not* gated. Customize via `WECHATBRIDGE_CONFIRM_KEYWORDS`; confirm with `WECHATBRIDGE_CONFIRM_TOKEN` (default `y`) within `WECHATBRIDGE_PENDING_TTL`.
 - **Inbound media:** size-capped (default 20 MB), streamed, CDN hosts allowlisted, AES-128-ECB decrypt; a missing `aes_key` returns a clear error.
-- **Outbound artifacts:** only from the allowed per-user tree, `realpath`-checked, capped at `WECHATBRIDGE_MAX_OUTBOUND_BYTES`. The credential scanner also blocks files containing host OAuth tokens or `MAGPIE_API_KEY` material.
+- **Outbound artifacts:** only from the allowed session tree, `realpath`-checked, capped at `WECHATBRIDGE_MAX_OUTBOUND_BYTES`. The credential scanner also blocks files containing host OAuth tokens or `MAGPIE_API_KEY` material.
 - **Concurrency:** strictly serial — the bridge serves one user, so messages are handled one at a time (a queued message waits for the running one; no "busy" reply).
 - **Isolation:** the child process runs with `HOME` (and `USERPROFILE` on Windows) pointed at the session dir; common secret-style env vars are stripped before spawning.
 - **Retention:** session temps and dialogue history use separate TTLs (`WECHATBRIDGE_SESSION_RETENTION_DAYS`, `WECHATBRIDGE_HISTORY_RETENTION_DAYS`); prefs and auth survive. Runtime dirs prefer `0700`, token/QR files `0600` (Unix; Windows relies on NTFS ACLs).
