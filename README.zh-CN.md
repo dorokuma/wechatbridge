@@ -15,7 +15,7 @@
 [![CI](https://github.com/dorokuma/wechatbridge/actions/workflows/tests.yml/badge.svg)](https://github.com/dorokuma/wechatbridge/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square&labelColor=18181b)](https://github.com/dorokuma/wechatbridge/blob/main/LICENSE)
 
-[快速开始](#快速开始) · [核心特性](#核心特性) · [常用指令](#常用指令) · [更多配置](#更多配置与运维) · [English](README.md)
+[快速开始](#快速开始) · [核心特性](#核心特性) · [常用指令](#常用指令) · [持久记忆](#持久记忆) · [更多配置](#更多配置与运维) · [English](README.md)
 
 </div>
 
@@ -37,10 +37,12 @@ flowchart LR
 | | |
 |---|---|
 | 📱 **扫码即连** | 官方 iLink 长轮询，个人微信直接用——免费、零公网 IP、零企业微信资质 |
-| 🔀 **5 套后端热切换** | `/backend` 在 `agy` / `codex` / `grok` / `dsh` / `pig` 间秒切——免重启，工作区与历史按微信用户隔离 |
+| 🔀 **5 套后端热切换** | `/backend` 在 `agy` / `codex` / `grok` / `dsh` / `pig` 间秒切——免重启，按实例隔离的工作区与会话历史 |
+| 🧠 **持久记忆** | 本地关键词 + 同图 dHash，按需开启多模态向量召回（换说法、以文搜图 / 以图搜文）与模糊区 LLM 复核，默认关闭且按实例隔离 |
+| 💬 **引用还原与智能分片** | 微信引用回复按 `msg_id` 轻量索引还原原文（覆盖长回复分片与自引用，独立于记忆开关），长代码块跨分片自动闭合续开 |
 | 🎤 **全媒体双向收发** | 语音自动转文字、图片/文件直喂 Agent、AI 生成的文件经加密 CDN 自动发回微信（默认上限 100MB） |
 | 🛡️ **高危命令闸门** | 仅对**你发的 prompt** 做关键词检查（`rm -rf /`、`mkfs`…），命中需回复确认口令才放行——不拦截 Agent 随后自行发起的工具执行，只适合可信用户 |
-| ⚡ **并发与小内存友好** | 单用户串行队列、内置 systemd cgroup 内存保护模板 |
+| ⚡ **并发与小内存友好** | 单用户串行队列、防并发冲撞与内置 systemd cgroup 内存保护模板 |
 | 🐍 **一条命令装好** | 纯 Python，`pipx` / `uv` 或源码启动都行；二维码过期自动刷新不退出 |
 
 ## 快速开始
@@ -99,7 +101,7 @@ wechatbridge
 
 <a id="持久记忆"></a>
 
-## 持久记忆（v1.19.0）
+## 持久记忆
 
 启用 `WECHATBRIDGE_MEMORY=on` 后，桥会在**实例私有**目录 `~/.local/share/wechatbridge/<实例>/memory/memory.db`（SQLite WAL）中保存你的历史轮次，媒体归档在 `memory/media/`。每次回复前自动从历史里召回少量真正相关的内容注入提示词；回复后异步入库。
 
@@ -155,7 +157,7 @@ wechatbridge
 <details>
 <summary><b>各后端配置说明（agy / codex / grok / dsh / pig）</b></summary>
 
-至少装一个后端 CLI 并在宿主机登录一次。默认 `agy`；随时可在微信里用 `/backend` 按用户切换，全局默认用 `WECHATBRIDGE_BACKEND` 设。
+至少装一个后端 CLI 并在宿主机登录一次。默认 `agy`；随时可在微信里用 `/backend` 切换，全局默认用 `WECHATBRIDGE_BACKEND` 设。
 
 | 后端 | CLI | 认证 | 说明 |
 |---|---|---|---|
@@ -167,7 +169,7 @@ wechatbridge
 
 常用环境变量：`AGY_BIN_PATH` / `GROK_BIN_PATH` / `CODEX_BIN_PATH` / `DSH_BIN_PATH` / `PIG_BIN_PATH`（二进制路径）、`AGY_TIMEOUT` / `DSH_TIMEOUT` / `PIG_TIMEOUT`（执行超时）、`WECHATBRIDGE_MAGPIE_BASE_URL`（pig 上游，仅允许 `https://` 或回环 `http://`）、`WECHATBRIDGE_DSH_HOME` / `WECHATBRIDGE_HOST_HOME`（服务用户部署时的凭证与 profile 目录解析）。
 
-每个微信用户运行时 `HOME` 指到自己的会话目录——模型、推理强度、模式和人格按后端分别记忆；`~/.codex/auth.json` 这类凭证以软链挂进会话目录，CLI 刷新 token 时桥会原子写回宿主，新凭证不会被旧副本覆盖。
+运行时 `HOME` 指到该实例隔离的会话目录——模型、推理强度、模式和人格按后端分别记忆；`~/.codex/auth.json` 这类凭证以软链挂进会话目录，CLI 刷新 token 时桥会原子写回宿主，新凭证不会被旧副本覆盖。
 
 </details>
 
@@ -192,11 +194,11 @@ wechatbridge
 | `DSH_TIMEOUT` | `600` | dsh CLI 执行超时秒数 |
 | `WECHATBRIDGE_DSH_MEMORY_TURNS` | `10` | dsh 后端：注入上下文的最近对话轮数（user+assistant 对） |
 | `WECHATBRIDGE_DSH_MEMORY_CHARS` | `6000` | dsh 后端：注入记忆上下文的字符上限 |
-| `WECHATBRIDGE_DSH_RESUME` | `false` | dsh 后端：常驻会话模式（每用户一个会话持续恢复）；需在 headless profile 挂载 dsh-bridge-runner 插件；启用时跳过窗口记忆 |
+| `WECHATBRIDGE_DSH_RESUME` | `false` | dsh 后端：常驻会话模式（每实例一个会话持续恢复）；需在 headless profile 挂载 dsh-bridge-runner 插件；启用时跳过窗口记忆 |
 | `WECHATBRIDGE_DSH_HOME` | _空_ | 传给 dsh 子进程的显式 `DSH_HOME`；显式设置 = 专用目录+自动会话清理，未设 = 回退 `WECHATBRIDGE_HOST_HOME/.dsh` 或 `~/.dsh` |
 | `WECHATBRIDGE_HOST_HOME` | _空_ | 宿主主目录覆盖（服务用户部署用）；`~/.grok`、`~/.codex`、`~/.dsh` 的回退基准 |
 | `WECHATBRIDGE_DSH_STATE_DIR` | _派生_ | 桥私有 dsh 状态目录（记忆 JSONL 与持久会话 ID；默认 `~/.local/share/wechatbridge/<实例名>/dsh_state`） |
-| `WECHATBRIDGE_BACKEND` | `agy` | 全局默认后端（`agy` / `grok` / `codex` / `dsh` / `pig`，可被 `/backend` 按用户覆盖） |
+| `WECHATBRIDGE_BACKEND` | `agy` | 全局默认后端（`agy` / `grok` / `codex` / `dsh` / `pig`，可被 `/backend` 运行时覆盖） |
 | `WECHATBRIDGE_INSTANCE` | `default` | 实例名；state / 会话 / 二维码路径由它派生 |
 | `AGY_TIMEOUT` | `600` | CLI 执行超时秒数（agy / grok / codex） |
 | `WECHATBRIDGE_MAX_OUTBOUND_BYTES` | `104857600` | 回传微信文件大小上限（100 MB） |
@@ -306,7 +308,7 @@ launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist
 - **CLI 自动批准。** agy 带 `--dangerously-skip-permissions`，grok 带 `--always-approve`（planning 模式除外），dsh 的工具无宿主路径约束。只给你信任的人用，这不是多租户沙箱。
 - **危险闸门是关键词匹配**，不识别意图。默认盯 `rm -rf /`、管道进 shell、`mkfs`、`format c:` 和少量重型中文句式——一个单独的「删除」*不会*拦。列表用 `WECHATBRIDGE_CONFIRM_KEYWORDS` 自定义；确认口令 `WECHATBRIDGE_CONFIRM_TOKEN`（默认 `y`），时限 `WECHATBRIDGE_PENDING_TTL`。
 - **入站媒体：** 大小上限（默认 20 MB）、流式下载、CDN 域名白名单、AES-128-ECB 解密；缺 `aes_key` 会明确报错。
-- **出站产物：** 只从用户允许目录发出，经 `realpath` 校验，不超过 `WECHATBRIDGE_MAX_OUTBOUND_BYTES`。凭据扫描还会拦下含宿主 OAuth token 或 `MAGPIE_API_KEY` 内容的文件。
+- **出站产物：** 只从会话允许目录发出，经 `realpath` 校验，不超过 `WECHATBRIDGE_MAX_OUTBOUND_BYTES`。凭据扫描还会拦下含宿主 OAuth token 或 `MAGPIE_API_KEY` 内容的文件。
 - **并发：** 严格串行——桥只服务一个用户，消息一条条处理（排队的消息等上一条跑完，不再回「忙」）。
 - **隔离：** 子进程 `HOME`（Windows 另设 `USERPROFILE`）指到会话目录；常见密钥类环境变量在拉起子进程前剥掉。
 - **清理：** 会话临时文件与对话历史用不同 TTL（`WECHATBRIDGE_SESSION_RETENTION_DAYS`、`WECHATBRIDGE_HISTORY_RETENTION_DAYS`）；偏好和登录态不按此删。运行目录倾向 `0700`，token/二维码倾向 `0600`（Unix；Windows 依赖 NTFS ACL）。
