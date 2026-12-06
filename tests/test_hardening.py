@@ -11000,6 +11000,167 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
         kw_row = next(c for c in snap["candidates"] if c["turn_id"] == kw)
         self.assertTrue(kw_row["admitted"], kw_row)
 
+    def test_tail_deadline_restores_media_staging_and_clears_evicted_vector_image(self):
+        """Oracle-r3 #1: restoring a truncated exact-sha image hit on tail
+        deadline must stage its own image into recall/ and remove any evicted
+        vector image staged before the deadline tripped."""
+        from PIL import Image
+        import hashlib
+        from wechatbridge.media import MediaItem
+
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        self._conn().execute("DELETE FROM media")
+        self._conn().execute("DELETE FROM turn_media")
+
+        def _archive_jpg(name, turn_id, *, checkerboard=False):
+            src = os.path.join(self.td.name, name)
+            img = Image.new("RGB", (32, 32), (210, 20, 20))
+            if checkerboard:
+                px = img.load()
+                for yy in range(32):
+                    for xx in range(32):
+                        px[xx, yy] = (0, 0, 0) if (xx // 4 + yy // 4) % 2 else (255, 255, 255)
+            img.save(src, "JPEG")
+            with open(src, "rb") as sf:
+                sha = hashlib.sha256(sf.read()).hexdigest()
+            rel = self.ms.archive_media(src, self.media_root, sha)
+            self._conn().execute(
+                "INSERT INTO media(sha256,kind,mime,size,rel_path,dhash,first_seen,last_used) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (sha, "image", "image/jpeg", os.path.getsize(src), rel,
+                 self.ms.compute_image_dhash(src), time.time(), time.time()),
+            )
+            self._conn().execute(
+                "INSERT INTO turn_media(turn_id,sha256,ord) VALUES(?,?,0)",
+                (turn_id, sha),
+            )
+            return src, sha
+
+        kw_tid = self._insert("一张旧照片", "图片回复要点", ts=time.time() - 400 * 86400)
+        kw_src, kw_sha = _archive_jpg("kw.jpg", kw_tid, checkerboard=False)
+        vec_tid = self._insert("无关向量照片", "向量回复泄漏", ts=time.time() - 3600)
+        vec_src, vec_sha = _archive_jpg("vec.jpg", vec_tid, checkerboard=True)
+        self.assertGreater(
+            self.ms.hamming_hex(
+                self.ms.compute_image_dhash(vec_src),
+                self.ms.compute_image_dhash(kw_src)), 6,
+        )
+        self._seed_embedding("media", vec_sha, [1.0] + [0.0] * 7)
+        self._fill_recent(10)
+        self._enable_vector(0.90, rerank=False)
+
+        real_candidates = self.rec._vector_candidates
+        real_expired = self.rec._Deadline.expired
+        state = {"expired": False}
+
+        def cond_expired(dl):
+            return state["expired"] or real_expired(dl)
+
+        def candidates_then_expire(*a, **k):
+            result = real_candidates(*a, **k)
+            state["expired"] = True
+            return result
+
+        inbound = MediaItem(kind="image", local_path=kw_src, sha256=kw_sha)
+        with mock.patch.object(self.rec.config, "recall_max_items", 1, create=True), \
+             mock.patch.object(self.rec, "_vector_candidates", side_effect=candidates_then_expire), \
+             mock.patch.object(self.rec._Deadline, "expired", cond_expired):
+            blk = self.rec.memory_context_provider(
+                self.PromptContext(user_text="abcdefghijk", backend="agy", media_items=[inbound]))
+        self.assertIsNotNone(blk)
+        expected_name = f"01_{kw_sha[:12]}.jpg"
+        self.assertIn("图片回复要点", blk.text)
+        self.assertIn(f"@recall/{expected_name}", blk.text)
+        self.assertNotIn("向量回复泄漏", blk.text)
+        self.assertNotIn(vec_sha[:12], blk.text)
+        recall_dir = os.path.join(self.session, "recall")
+        self.assertEqual(os.listdir(recall_dir), [expected_name])
+        snap = self.rec.get_last_recall()
+        by_id = {c["turn_id"]: c for c in snap["candidates"]}
+        self.assertTrue(by_id[kw_tid]["admitted"])
+        self.assertEqual(by_id[kw_tid]["reject_reason"], "")
+        self.assertFalse(by_id[vec_tid]["admitted"])
+        self.assertEqual(by_id[vec_tid]["reject_reason"], "deadline")
+
+    def test_tail_deadline_partial_restore_preserves_max_items_and_clean_reason(self):
+        """Reviewer-r3 #2 / Oracle-r3 #2: partial-slot restoration only admits
+        the remaining slots, leaves surplus truncated hits as max_items, and
+        sets restored reject_reason='' (never 'None')."""
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        now = time.time()
+        kw1 = self._insert("路由器配置甲乙丙", "回复一", ts=now - 7200)
+        kw2 = self._insert("路由器配置甲乙", "回复二", ts=now - 14400)
+        kw3 = self._insert("路由器配置甲", "回复三", ts=now - 21600)
+        vec = self._insert("完全无关的高分向量", "向量回复泄漏", ts=now - 3600)
+        self._seed_embedding("turn", vec, [1.0] + [0.0] * 7)
+        self._fill_recent(10)
+        self._enable_vector(0.95, rerank=False)
+
+        orig_format = self.rec._format_block
+
+        def expire_before_format(cands, deadline):
+            deadline.end = 0.0
+            return orig_format(cands, deadline)
+
+        with mock.patch.object(self.rec.config, "recall_max_items", 2, create=True), \
+             mock.patch.object(self.rec, "_format_block", side_effect=expire_before_format):
+            blk = self.rec.memory_context_provider(
+                self.PromptContext(user_text="路由器配置甲乙丙", backend="agy"))
+        self.assertIsNotNone(blk)
+        self.assertIn("回复一", blk.text)
+        self.assertIn("回复二", blk.text)
+        self.assertNotIn("回复三", blk.text)
+        self.assertNotIn("向量回复泄漏", blk.text)
+        snap = self.rec.get_last_recall()
+        by_id = {c["turn_id"]: c for c in snap["candidates"]}
+        self.assertFalse(by_id[vec]["admitted"])
+        self.assertEqual(by_id[vec]["reject_reason"], "deadline")
+        self.assertTrue(by_id[kw1]["admitted"])
+        self.assertEqual(by_id[kw1]["reject_reason"], "")
+        self.assertTrue(by_id[kw2]["admitted"])
+        self.assertEqual(by_id[kw2]["reject_reason"], "")
+        self.assertFalse(by_id[kw3]["admitted"])
+        self.assertEqual(by_id[kw3]["reject_reason"], "max_items")
+
+    def test_tail_deadline_after_format_without_restored_strips_vector_line(self):
+        """Oracle-r3 #3: when deadline trips right after _format_block returns
+        and restored is empty, block_text must still be recomputed without the
+        deadline-rejected vector line."""
+        self.rec.invalidate_vector_state()
+        self._conn().execute("DELETE FROM embeddings")
+        self._conn().execute("DELETE FROM turns")
+        now = time.time()
+        kw = self._insert("唯一关键词路由器配置又出问题了", "关键词回复", ts=now - 7200)
+        vec = self._insert("完全无关的高分向量句子", "向量回复泄漏", ts=now - 3600)
+        self._seed_embedding("turn", vec, [1.0] + [0.0] * 7)
+        self._fill_recent(10)
+        self._enable_vector(0.90, rerank=False)
+
+        orig_format = self.rec._format_block
+
+        def expire_after_format(cands, deadline):
+            res = orig_format(cands, deadline)
+            deadline.end = 0.0
+            return res
+
+        with mock.patch.object(self.rec.config, "recall_max_items", 2, create=True), \
+             mock.patch.object(self.rec, "_format_block", side_effect=expire_after_format):
+            blk = self.rec.memory_context_provider(
+                self.PromptContext(user_text="唯一关键词路由器配置又出问题了", backend="agy"))
+        self.assertIsNotNone(blk)
+        self.assertIn("关键词回复", blk.text)
+        self.assertNotIn("向量回复泄漏", blk.text)
+        snap = self.rec.get_last_recall()
+        by_id = {c["turn_id"]: c for c in snap["candidates"]}
+        self.assertTrue(by_id[kw]["admitted"])
+        self.assertEqual(by_id[kw]["reject_reason"], "")
+        self.assertFalse(by_id[vec]["admitted"])
+        self.assertEqual(by_id[vec]["reject_reason"], "deadline")
+
     def test_no_numpy_vector_hits_use_bounded_owner_filtered_scan(self):
         """Reviewer should-fix #3: no-numpy _vector_hits must go through the
         bounded (limit=512) python_candidates with owner_type filtering.
@@ -11306,15 +11467,15 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_non_image_attachment_never_embeds_image(self):
-        """Reviewer should-fix #2: a kind='file' attachment must archive +
-        record in turn_media as usual, but must never call embed_image.
-        """
+        """Reviewer should-fix #2 / r3 must-fix #1: a kind='file' attachment
+        must archive + record in turn_media and embed the turn text, but must
+        never call embed_image."""
         from wechatbridge.media import MediaItem
         # Create a small file artifact to attach as kind='file'.
         fp = os.path.join(self.td.name, "notes.txt")
         with open(fp, "wb") as f:
             f.write(b"just some notes\n")
-        calls = {"image": 0}
+        calls = {"text": 0, "image": 0}
 
         class SpyEmbedder:
             model_id = "wave3-model"
@@ -11322,21 +11483,25 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
             supports_image = True
 
             def embed_text(self, texts, timeout_s=None):
+                calls["text"] += 1
                 return [[0.25, 0.25, 0.25, 0.25] for _ in texts]
 
             def embed_image(self, path, mime, timeout_s=None):
                 calls["image"] += 1
                 return [0.25, 0.25, 0.25, 0.25]
 
+        self._enable_vector_embedder(fail=False)
         item = MediaItem(kind="file", local_path=fp, mime="text/plain")
         with mock.patch.object(self.me, "get_embedder", lambda: SpyEmbedder()):
             self.mem._ingest_turn_sync(self._payload(media=(item,)))
         conn = self._conn()
-        # The file is still archived and linked; only embed_image is skipped.
+        # The file is still archived and linked; turn text embeds once,
+        # while embed_image is never called.
         self.assertGreaterEqual(
             conn.execute("SELECT COUNT(*) FROM media WHERE kind='file'").fetchone()[0], 1)
         self.assertGreaterEqual(
             conn.execute("SELECT COUNT(*) FROM turn_media").fetchone()[0], 1)
+        self.assertEqual(calls["text"], 1, "turn text embedding must actually run")
         self.assertEqual(calls["image"], 0, "non-image attachments must not call embed_image")
 
     def test_reindex_stop_interrupts(self):

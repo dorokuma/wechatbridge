@@ -1297,35 +1297,54 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
         # Protected keyword/dHash hits are the exception (oracle O-5).
         # Sample once so the branch below and the reason resolution agree (D2).
         timed_out = dl.expired()
-        injected = [c for c in selected if c["admitted"]]
         if timed_out:
             # Drop newly-admitted (vector-only) survivors; a locked-in hit
             # survives even if it was truncated out of `selected` by a vector
             # that has just been dropped for the deadline. Restore those
             # truncated keyword/dHash hits from the pre-truncation pool so a
             # stale vector can never turn a keyword recall into an empty block.
+            evicted = False
             for c in selected:
                 if c["id"] not in protected:
+                    if (
+                        c["admitted"]
+                        or c.get("reject_reason") == "deadline"
+                        or c.get("recall_rel")
+                    ):
+                        evicted = True
                     c["admitted"] = False
                     c["reject_reason"] = "deadline"
                     c["_protected"] = False
+                    c.pop("recall_rel", None)
+                    c.pop("recall_at", None)
             injected = [c for c in selected if c["admitted"]]
+            restored: list[dict] = []
             if vector_on:
-                restored = sorted(
-                    (c for c in evaluated
-                     if c["id"] in protected and not c["admitted"]),
-                    key=lambda x: (x["final_score"], x["ts"]), reverse=True,
-                )[:max_items]
-                for c in restored:
-                    c["admitted"] = True
-                    c["reject_reason"] = None
-                    c["_protected"] = True
+                need = max(0, max_items - len(injected))
+                if need > 0:
+                    restored = sorted(
+                        (c for c in evaluated
+                         if c["id"] in protected and not c["admitted"]
+                         and c.get("reject_reason") == "max_items"),
+                        key=lambda x: (x["final_score"], x["ts"]), reverse=True,
+                    )[:need]
+                    for c in restored:
+                        c["admitted"] = True
+                        c["reject_reason"] = ""
+                        c["_protected"] = True
                 if restored:
                     injected = sorted(
                         injected + restored,
                         key=lambda x: (x["final_score"], x["ts"]), reverse=True,
-                    )[:max_items]
-                    block_text = _format_block(injected, dl)
+                    )
+            if injected:
+                if evicted or restored:
+                    for c in injected:
+                        c.pop("recall_rel", None)
+                        c.pop("recall_at", None)
+                    _stage_recalled_media(injected, generation, ctx)
+                block_text = _format_block(injected, dl)
+                injected = [c for c in injected if c["admitted"]]
         else:
             injected = [c for c in selected if c["admitted"]]
 
