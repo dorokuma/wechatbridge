@@ -14,6 +14,7 @@ from __future__ import annotations
 import sys
 import asyncio
 import os
+import re
 import time
 import uuid
 import logging
@@ -180,6 +181,8 @@ def _extract_ref_text(msg: dict) -> str:
         )
     except Exception:
         logger.debug("引用消息清洗失败，按原文截断处理", exc_info=True)
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
+    body = re.sub(r"\n{2,}", "\n", body)
     if len(body) > _REF_TEXT_MAX:
         body = body[:_REF_TEXT_MAX] + "…"
     return body

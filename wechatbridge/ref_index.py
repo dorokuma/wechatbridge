@@ -34,7 +34,8 @@ logger = logging.getLogger("wechatbridge")
 
 MAX_ENTRIES = 2000
 _MAX_STORE_TEXT_CHARS = 1500
-_MAX_INDEX_FILE_BYTES = 4 * 1024 * 1024
+_MAX_INDEX_FILE_BYTES = 16 * 1024 * 1024
+_MAX_WRITE_BYTES = 12 * 1024 * 1024
 _MAX_CACHED_BUCKETS = 64
 _INDEX_FORMAT_VERSION = 1
 
@@ -76,7 +77,14 @@ def _bucket_put(bucket_key: str, bucket: OrderedDict[str, str]) -> None:
         _caches.popitem(last=False)
 
 
-def _load_bucket_from_disk(path: str, cap: int) -> OrderedDict[str, str]:
+def _load_bucket_from_disk(path: str, cap: int) -> tuple[OrderedDict[str, str] | None, bool]:
+    """Load bucket from *path*, returning ``(bucket, writable)``.
+
+    Missing, empty, non-UTF-8, or corrupt-JSON files yield ``(OrderedDict(), True)``
+    so lookups degrade to ``""`` and the next write can self-heal.  Oversized,
+    non-regular, or unreadable files (``OSError`` / ``ELOOP``) yield ``(None, False)``
+    so callers neither poison the hot cache nor overwrite the file on disk.
+    """
     bucket: OrderedDict[str, str] = OrderedDict()
     fd = -1
     fd_owned = False
@@ -85,16 +93,18 @@ def _load_bucket_from_disk(path: str, cap: int) -> OrderedDict[str, str]:
         fd_owned = True
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return bucket
-        if st.st_size <= 0 or st.st_size > _MAX_INDEX_FILE_BYTES:
-            return bucket
-        with os.fdopen(fd, "r", encoding="utf-8", closefd=True) as f:
+            return None, False
+        if st.st_size > _MAX_INDEX_FILE_BYTES:
+            return None, False
+        if st.st_size <= 0:
+            return bucket, True
+        with os.fdopen(fd, "rb", closefd=True) as f:
             fd_owned = False
-            raw = f.read(_MAX_INDEX_FILE_BYTES + 1)
+            raw_bytes = f.read(_MAX_INDEX_FILE_BYTES + 1)
     except FileNotFoundError:
-        return bucket
+        return bucket, True
     except OSError:
-        return bucket
+        return None, False
     finally:
         if fd_owned and fd >= 0:
             try:
@@ -102,18 +112,21 @@ def _load_bucket_from_disk(path: str, cap: int) -> OrderedDict[str, str]:
             except OSError:
                 pass
 
-    if len(raw) > _MAX_INDEX_FILE_BYTES:
-        return bucket
+    if len(raw_bytes) > _MAX_INDEX_FILE_BYTES:
+        return None, False
+    if not raw_bytes:
+        return bucket, True
     try:
+        raw = raw_bytes.decode("utf-8")
         data = json.loads(raw)
-    except (ValueError, TypeError):
-        return bucket
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return bucket, True
 
     if not isinstance(data, dict) or data.get("version") != _INDEX_FORMAT_VERSION:
-        return bucket
+        return bucket, True
     entries = data.get("entries")
     if not isinstance(entries, list):
-        return bucket
+        return bucket, True
 
     for item in entries:
         if (
@@ -129,20 +142,38 @@ def _load_bucket_from_disk(path: str, cap: int) -> OrderedDict[str, str]:
                 bucket[k] = v
                 while len(bucket) > cap:
                     bucket.popitem(last=False)
-    return bucket
+    return bucket, True
 
 
-def _save_bucket_to_disk(path: str, bucket: OrderedDict[str, str]) -> None:
+def _serialize_bucket_bounded(bucket: OrderedDict[str, str]) -> bytes:
+    """Serialize *bucket* as compact UTF-8 JSON within ``_MAX_WRITE_BYTES``."""
+    while True:
+        payload = {
+            "version": _INDEX_FORMAT_VERSION,
+            "entries": [[k, v] for k, v in bucket.items()],
+        }
+        raw_bytes = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        excess = len(raw_bytes) - _MAX_WRITE_BYTES
+        if excess <= 0 or not bucket:
+            return raw_bytes
+        freed = 0
+        while bucket and freed < excess:
+            k, v = bucket.popitem(last=False)
+            freed += len(
+                json.dumps([k, v], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ) + 1
+
+
+def _save_bucket_to_disk(path: str, bucket: OrderedDict[str, str]) -> bool:
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path) or "."
     tmp_path = f"{abs_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    payload = {
-        "version": _INDEX_FORMAT_VERSION,
-        "entries": [[k, v] for k, v in bucket.items()],
-    }
     fd = -1
     fd_owned = False
     try:
+        raw_bytes = _serialize_bucket_bounded(bucket)
         os.makedirs(parent, mode=0o700, exist_ok=True)
         os.chmod(parent, 0o700)
         fd = os.open(
@@ -151,17 +182,19 @@ def _save_bucket_to_disk(path: str, bucket: OrderedDict[str, str]) -> None:
             0o600,
         )
         fd_owned = True
-        with os.fdopen(fd, "w", encoding="utf-8", closefd=True) as f:
+        with os.fdopen(fd, "wb", closefd=True) as f:
             fd_owned = False
-            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+            f.write(raw_bytes)
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, abs_path)
+        return True
     except Exception:
         logger.debug("ref_index persist failed (degraded)", exc_info=True)
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
+        return False
     finally:
         if fd_owned and fd >= 0:
             try:
@@ -190,16 +223,16 @@ def _prepare_stored_text(text: str) -> str:
     return cleaned
 
 
-def record_ref_message(msg_id: str, text: str, *, max_entries: int | None = None) -> None:
+def record_ref_message(msg_id: str, text: str, *, max_entries: int | None = None) -> bool:
     """Record ``msg_id -> text`` in the active instance's bounded ref index."""
     if msg_id is None or text is None:
-        return
+        return False
     mid = str(msg_id).strip()
     if not mid:
-        return
+        return False
     cleaned = _prepare_stored_text(text)
     if not cleaned:
-        return
+        return False
     raw_cap = MAX_ENTRIES if max_entries is None else max_entries
     cap = max(1, int(raw_cap))
     try:
@@ -208,15 +241,20 @@ def record_ref_message(msg_id: str, text: str, *, max_entries: int | None = None
             bucket_key = os.path.realpath(path)
             bucket = _caches.get(bucket_key)
             if bucket is None:
-                bucket = _load_bucket_from_disk(path, cap)
+                loaded, writable = _load_bucket_from_disk(path, cap)
+                if not writable or loaded is None:
+                    return False
+                bucket = loaded
             bucket.pop(mid, None)
             bucket[mid] = cleaned
             while len(bucket) > cap:
                 bucket.popitem(last=False)
+            persisted = _save_bucket_to_disk(path, bucket)
             _bucket_put(bucket_key, bucket)
-            _save_bucket_to_disk(path, bucket)
+            return persisted
     except Exception:
         logger.debug("ref_index record failed (degraded)", exc_info=True)
+        return False
 
 
 def lookup_ref_message(msg_id: str) -> str:
@@ -233,7 +271,10 @@ def lookup_ref_message(msg_id: str) -> str:
             bucket = _caches.get(bucket_key)
             if bucket is None:
                 cap = max(1, int(MAX_ENTRIES))
-                bucket = _load_bucket_from_disk(path, cap)
+                loaded, writable = _load_bucket_from_disk(path, cap)
+                if not writable or loaded is None:
+                    return ""
+                bucket = loaded
                 _bucket_put(bucket_key, bucket)
             else:
                 _caches.move_to_end(bucket_key)

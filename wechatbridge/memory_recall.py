@@ -155,7 +155,7 @@ def _strip_noise(text: str) -> str:
         return ""
     s = re.sub(r"@[^\s]+", " ", text)
     s = re.sub(r"https?://\S+", " ", s)
-    s = re.sub(r"^\[引用消息\].*?(?:\n\n|$)", " ", s, flags=re.S)
+    s = re.sub(r"(?:^|\n)\[引用消息\].*?(?:\n\n|$)", "\n", s, flags=re.S)
     for scaffold in ("请描述这张图片的内容", "请分析这个文件", "请描述图片", "请分析文件"):
         s = s.replace(scaffold, " ")
     return s.strip()

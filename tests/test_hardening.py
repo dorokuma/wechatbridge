@@ -12296,12 +12296,34 @@ class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
         after_fds = set(os.listdir("/proc/self/fd"))
         self.assertEqual(len(after_fds), len(before_fds))
 
-        # Oversized file (> _MAX_INDEX_FILE_BYTES) degrades silently
+        # Oversized file (> _MAX_INDEX_FILE_BYTES) degrades silently without
+        # poisoning hot cache or overwriting the existing file on write.
         os.rmdir(idx_path)
+        oversized_len = self.ri._MAX_INDEX_FILE_BYTES + 1
         with open(idx_path, "wb") as f:
-            f.write(b"x" * (self.ri._MAX_INDEX_FILE_BYTES + 1))
+            f.write(b"x" * oversized_len)
         self.ri.clear_ref_index_cache()
         self.assertEqual(self.ri.lookup_ref_message("any"), "")
+        self.assertNotIn(os.path.realpath(idx_path), self.ri._caches)
+        self.assertFalse(self.ri.record_ref_message("new-id", "should-not-overwrite"))
+        self.assertEqual(os.path.getsize(idx_path), oversized_len)
+
+        # (a) Non-UTF-8 corrupt bytes degrade cleanly and self-heal on next record
+        with open(idx_path, "wb") as f:
+            f.write(b"\xff\xfe\xfd")
+        self.ri.clear_ref_index_cache()
+        self.assertEqual(self.ri.lookup_ref_message("any"), "")
+        self.assertTrue(self.ri.record_ref_message("healed-1", "损坏后自动自愈"))
+        self.ri.clear_ref_index_cache()
+        self.assertEqual(self.ri.lookup_ref_message("healed-1"), "损坏后自动自愈")
+
+        # Transient OSError during load must neither cache empty nor overwrite file
+        self.ri.clear_ref_index_cache()
+        with mock.patch.object(self.ri.os, "open", side_effect=PermissionError("transient")):
+            self.assertEqual(self.ri.lookup_ref_message("healed-1"), "")
+            self.assertNotIn(os.path.realpath(idx_path), self.ri._caches)
+            self.assertFalse(self.ri.record_ref_message("other-id", "must-not-clobber"))
+        self.assertEqual(self.ri.lookup_ref_message("healed-1"), "损坏后自动自愈")
 
     def test_7_works_when_memory_disabled(self):
         from wechatbridge.message_flow import _extract_ref_text
@@ -12399,6 +12421,61 @@ class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             await client.http_client.aclose()
+
+    def test_10_full_2000_chinese_entries_persist_and_enforce_write_budget(self):
+        payload_text = "中" * 700
+        for i in range(2000):
+            self.ri.record_ref_message(f"id-{i}", payload_text)
+
+        self.ri.clear_ref_index_cache()
+        self.assertEqual(self.ri.lookup_ref_message("id-0"), payload_text)
+
+        self.ri.record_ref_message("new-id", "仅此一条")
+        self.assertEqual(self.ri.lookup_ref_message("id-1"), payload_text)
+        self.assertEqual(self.ri.lookup_ref_message("new-id"), "仅此一条")
+        self.ri.clear_ref_index_cache()
+        self.assertEqual(self.ri.lookup_ref_message("id-1"), payload_text)
+        self.assertEqual(self.ri.lookup_ref_message("new-id"), "仅此一条")
+
+        # Write byte budget FIFO eviction keeps file <= _MAX_WRITE_BYTES
+        idx_path = self.cfg_mod.config.instance_path("ref_index")
+        with mock.patch.object(self.ri, "_MAX_WRITE_BYTES", 500):
+            self.ri.clear_ref_index_cache()
+            for i in range(10):
+                self.ri.record_ref_message(f"budget-{i}", "字" * 40)
+            self.assertLessEqual(os.path.getsize(idx_path), 500)
+            self.assertEqual(self.ri.lookup_ref_message("budget-9"), "字" * 40)
+
+    def test_11_multipara_and_batch_ref_stripped_from_recall_query(self):
+        from wechatbridge import memory_recall
+        from wechatbridge.message_flow import _extract_ref_text, _format_ref_prompt
+
+        body = "".join(chr(0x4E00 + i) for i in range(300))
+        quoted_raw = f"段首内容\n\n{body[:150]}\r\n\r\n{body[150:]}"
+        self.ri.record_ref_message("ref-multi", quoted_raw)
+
+        ref_text = _extract_ref_text(self._quote_msg("ref-multi", "只追问贝塔蓝方案"))
+        self.assertNotIn("\n\n", ref_text)
+        self.assertNotIn("\r", ref_text)
+        self.assertIn(body[:150], ref_text)
+        self.assertIn(body[150:], ref_text)
+
+        prompt = _format_ref_prompt(ref_text, "只追问贝塔蓝方案")
+        total, terms, _spans = memory_recall._analyze_query(prompt)
+        self.assertEqual(total, len("只追问贝塔蓝方案"))
+        self.assertIn("贝塔蓝", terms)
+        self.assertIn("蓝方案", terms)
+        self.assertFalse(any(ch in "".join(terms) for ch in body))
+
+        batch_prompt = (
+            "以下是用户按时间顺序连续发送的多条消息，后面的消息可能更正或补充前面的内容，"
+            "请结合全部内容（如有冲突以后面为准）一次性回答：\n"
+            + prompt
+        )
+        stripped = memory_recall._strip_noise(batch_prompt)
+        self.assertNotIn("[引用消息]", stripped)
+        self.assertNotIn(body[:20], stripped)
+        self.assertIn("只追问贝塔蓝方案", stripped)
 
 
 if __name__ == "__main__":
