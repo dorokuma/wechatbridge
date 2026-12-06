@@ -585,7 +585,7 @@ config = AppConfig()
 # Directory-valued kinds: the configured path IS a directory and must exist
 # with tight perms.  File-valued kinds: only the parent directory is created.
 _DIR_KINDS = ("data", "sessions", "dsh_state", "scratch", "memory")
-_FILE_KINDS = ("state", "qrcode", "qrcode_url", "pending_replies")
+_FILE_KINDS = ("state", "qrcode", "qrcode_url", "pending_replies", "ref_index")
 _INSTANCE_KINDS = _DIR_KINDS + _FILE_KINDS
 
 
@@ -603,6 +603,8 @@ def instance_path(self, kind: str) -> str:
         return os.path.join(_instance_data_dir_for(self.instance), "scratch")
     if kind == "memory":
         return os.path.join(_instance_data_dir_for(self.instance), "memory")
+    if kind == "ref_index":
+        return os.path.join(_instance_data_dir_for(self.instance), "ref_index.json")
     if kind == "sessions":
         return self.session_base_dir
     if kind == "dsh_state":
