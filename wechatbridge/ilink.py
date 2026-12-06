@@ -23,6 +23,7 @@ import httpx
 
 from .config import config
 from .formatting import split_message_chunks
+from .ref_index import record_ref_message
 
 logger = logging.getLogger("ilink")
 
@@ -804,12 +805,14 @@ class ILinkClient:
             if not send_succeeded(caption_result):
                 logger.warning("send_media: caption send failed, continuing with media")
 
+        media_ref_summary = "[图片]" if media_type == 1 else f"[文件] {filename}"
         return await self.send_media_message(
             to_user_id=to_user_id,
             baseurl=baseurl,
             bot_token=bot_token,
             context_token=context_token,
             item=item,
+            ref_summary=media_ref_summary,
         )
 
     async def _post_sendmessage_with_retry(
@@ -820,6 +823,7 @@ class ILinkClient:
         to_user_id: str,
         log_label: str = "sendmessage",
         max_attempts: int = 5,
+        ref_summary: str = "",
     ) -> SendResult:
         """Helper to POST to /sendmessage with exponential backoff + jitter retry strategy.
 
@@ -872,6 +876,12 @@ class ILinkClient:
                     log_label, to_user_id, attempt, max_attempts,
                     message_id, ret,
                 )
+                mid = "" if message_id is None else str(message_id).strip()
+                if mid and ref_summary:
+                    try:
+                        record_ref_message(mid, ref_summary)
+                    except Exception:
+                        logger.debug("record_ref_message failed on outbound", exc_info=True)
                 return SendResult.OK
 
             except httpx.HTTPStatusError as e:
@@ -923,6 +933,7 @@ class ILinkClient:
         bot_token: str,
         context_token: str,
         item: dict,
+        ref_summary: str = "",
     ) -> SendResult:
         """Send a media message (image/file/voice/video) via iLink sendmessage."""
         url = f"{baseurl}/ilink/bot/sendmessage"
@@ -940,8 +951,23 @@ class ILinkClient:
             },
             "base_info": _build_base_info(),
         }
+        summary = ref_summary.strip() if isinstance(ref_summary, str) else ""
+        if not summary and isinstance(item, dict):
+            itype = item.get("type")
+            if itype == 2 or isinstance(item.get("image_item"), dict):
+                summary = "[图片]"
+            elif itype == 4 or isinstance(item.get("file_item"), dict):
+                fi = item.get("file_item")
+                fname = fi.get("file_name", "") if isinstance(fi, dict) else ""
+                fname = fname.strip() if isinstance(fname, str) else ""
+                summary = f"[文件] {fname}" if fname else "[文件]"
         return await self._post_sendmessage_with_retry(
-            url=url, headers=headers, body=body, to_user_id=to_user_id, log_label="send_media_message"
+            url=url,
+            headers=headers,
+            body=body,
+            to_user_id=to_user_id,
+            log_label="send_media_message",
+            ref_summary=summary,
         )
 
     async def send_message(
@@ -990,7 +1016,12 @@ class ILinkClient:
             }
             label = "send_message" if len(chunks) == 1 else f"send_message[{idx + 1}/{len(chunks)}]"
             chunk_result = await self._post_sendmessage_with_retry(
-                url=url, headers=headers, body=body, to_user_id=to_user_id, log_label=label
+                url=url,
+                headers=headers,
+                body=body,
+                to_user_id=to_user_id,
+                log_label=label,
+                ref_summary=chunk,
             )
             if chunk_result is not SendResult.OK:
                 result = chunk_result

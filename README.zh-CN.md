@@ -225,7 +225,7 @@ sudo systemctl restart wechatbridge
 curl -fsSL https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/update.sh | sudo bash
 ```
 
-数据放在 `~/.local/share/wechatbridge/<实例名>/`（会话、SQLite 历史、二维码、登录态），升级不动它。升 **major** 或 **minor** 前，先查 [`CHANGELOG.md`](CHANGELOG.md) 里的破坏性变更。
+数据放在 `~/.local/share/wechatbridge/<实例名>/`（会话、SQLite 历史、引用消息索引 `ref_index.json`、二维码、登录态），升级不动它。升 **major** 或 **minor** 前，先查 [`CHANGELOG.md`](CHANGELOG.md) 里的破坏性变更。
 
 **Linux（systemd）：**
 

@@ -31,6 +31,7 @@ from .outbox import flush_pending_replies, remember_context_token, send_media_to
 from .outbound_artifacts import send_artifacts_back
 from .postrun import current_turn
 from .prompting import current_record as _current_record
+from .ref_index import lookup_ref_message, record_ref_message
 from .slash_meta import _HANDLED, _handle_slash
 from .result import RunResult
 from . import __version__  # noqa: F401
@@ -158,6 +159,18 @@ def _extract_ref_text(msg: dict) -> str:
         body = title if isinstance(title, str) else ""
     body = body.strip()
     if not body:
+        ref_mid = mi.get("msg_id") if mi else None
+        if ref_mid is None or not str(ref_mid).strip():
+            ref_mid = ref.get("msg_id")
+        if ref_mid is not None:
+            ref_mid_s = str(ref_mid).strip()
+            if ref_mid_s:
+                try:
+                    body = lookup_ref_message(ref_mid_s).strip()
+                except Exception:
+                    logger.debug("引用消息 ID 索引查询失败", exc_info=True)
+                    body = ""
+    if not body:
         return ""
 
     # @path injection defence: sanitise against the session/extra roots.
@@ -274,6 +287,50 @@ def _record_source_msg_ids(rec, msgs) -> None:
         pass  # frozen/legacy record: best-effort only
 
 
+def _record_inbound_ref_ids(msg: dict, parts: tuple) -> None:
+    """Index inbound ``message_id`` and item ``msg_id`` for quote-by-id lookup."""
+    if not isinstance(msg, dict) or not parts:
+        return
+    text, image_media, file_media, file_name, voice_text, has_voice = parts[:6]
+    image_count = parts[8] if len(parts) > 8 else 0
+    summary = text.strip() if isinstance(text, str) else ""
+    if not summary:
+        if image_media is not None or image_count > 0:
+            summary = "[图片]"
+        elif file_media is not None or (isinstance(file_name, str) and file_name.strip()):
+            fname = file_name.strip() if isinstance(file_name, str) else ""
+            summary = f"[文件] {fname}" if fname else "[文件]"
+        elif has_voice:
+            vt = voice_text.strip() if isinstance(voice_text, str) else ""
+            summary = f"[语音] {vt}" if vt else "[语音]"
+    if not summary:
+        return
+
+    seen: set[str] = set()
+    ids: list[str] = []
+    top_mid = msg.get("message_id")
+    if top_mid is not None:
+        s = str(top_mid).strip()
+        if s and s not in seen:
+            seen.add(s)
+            ids.append(s)
+    item_list = msg.get("item_list")
+    if isinstance(item_list, list):
+        for item in item_list:
+            if isinstance(item, dict):
+                imid = item.get("msg_id")
+                if imid is not None:
+                    s = str(imid).strip()
+                    if s and s not in seen:
+                        seen.add(s)
+                        ids.append(s)
+    for mid in ids:
+        try:
+            record_ref_message(mid, summary)
+        except Exception:
+            logger.debug("record_ref_message failed on inbound", exc_info=True)
+
+
 async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
     """Message body of process_message (runs under the progress watcher).
 
@@ -382,7 +439,9 @@ async def _process_batch_body(
         m_ctx = m.get("context_token", "")
         if m_ctx:
             remember_context_token(m_ctx, from_user)
-        text, image_media, file_media, file_name, voice_text, has_voice, _, media_count, _ic, ref_text = _extract_msg_parts(m)
+        parts_m = _extract_msg_parts(m)
+        _record_inbound_ref_ids(m, parts_m)
+        text, image_media, file_media, file_name, voice_text, has_voice, _, media_count, _ic, ref_text = parts_m
         if media_count > 1:
             has_multi_media = True
             logger.info("批量多附件消息 from=%s count=%d", from_user, media_count)
@@ -587,7 +646,9 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     from_user = msg.get("from_user_id", "")
     context_token = msg.get("context_token", "")
 
-    text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, _ic, ref_text = _extract_msg_parts(msg)
+    parts_m = _extract_msg_parts(msg)
+    _record_inbound_ref_ids(msg, parts_m)
+    text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, _ic, ref_text = parts_m
 
     # Seam 3: enrich the current turn record with structured fields.  The
     # prompt (user_text) is filled in later once media/ref composition happens.

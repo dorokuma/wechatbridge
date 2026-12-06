@@ -5,6 +5,13 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.19.1] - 2026-12-06
+
+### Fixed
+
+- **引用消息在真实 iLink 报文中失效（按 `msg_id` 还原原文）**：微信 iLink 在用户引用历史消息（尤其是引用机器人回复）时下发 `ref_msg.message_item`（`type=0`），仅含 `msg_id` 而无 `text_item` / `title`，导致原 `_extract_ref_text` 返回空串。现新增实例级轻量索引 `wechatbridge/ref_index.py`（`~/.local/share/wechatbridge/<实例>/ref_index.json`，独立于 `WECHATBRIDGE_MEMORY` 开关），出站经 `ilink.py` 发送成功（含长回复拆片每段、`outbox` 补发、斜杠卡片、图片/文件）与入站收消息（单条及批量，`message_id` 与 `item.msg_id`）均自动写入 `msg_id -> 原文/媒体摘要`；`_extract_ref_text` 在直出字段均为空时按 `msg_id` 回查，命中后经 `@path` 清洗与 `_REF_TEXT_MAX` 截断拼入 `[引用消息]`。
+- **实例隔离与安全边界**：索引采用内存热缓存（`OrderedDict` 上限 2000 条 FIFO/LRU 淘汰，热命中零磁盘 I/O）+ `0700` 目录 / `0600` `O_EXCL|O_NOFOLLOW` 原子落盘 + `O_RDONLY|O_NOFOLLOW` + `fstat` 校验与 4 MiB 上限；写入前经 `security.redact_sensitive_text` 脱敏且 INFO 日志不打印引用正文，损坏/缺失/符号链接/未命中静默降级，不阻塞事件循环。
+
 ## [1.19.0] - 2026-12-05
 
 ### Added

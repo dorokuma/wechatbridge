@@ -224,7 +224,7 @@ sudo systemctl restart wechatbridge
 curl -fsSL https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/update.sh | sudo bash
 ```
 
-Your data (`~/.local/share/wechatbridge/<instance>/`: sessions, SQLite history, QR codes, login state) is never touched by upgrades. Before a **major** or **minor** bump, check [`CHANGELOG.md`](https://github.com/dorokuma/wechatbridge/blob/main/CHANGELOG.md) for breaking changes.
+Your data (`~/.local/share/wechatbridge/<instance>/`: sessions, SQLite history, quote index `ref_index.json`, QR codes, login state) is never touched by upgrades. Before a **major** or **minor** bump, check [`CHANGELOG.md`](https://github.com/dorokuma/wechatbridge/blob/main/CHANGELOG.md) for breaking changes.
 
 **Linux (systemd):**
 

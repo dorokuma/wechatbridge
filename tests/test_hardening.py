@@ -12054,5 +12054,352 @@ class TestV1190ImageInlineFd(unittest.TestCase):
         )
 
 
+class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
+    """v1.19.1: instance-scoped msg_id lookup for WeChat type=0 ref_msg."""
+
+    def setUp(self):
+        from wechatbridge import config as cfg_mod
+        from wechatbridge import ref_index as ri
+
+        self.cfg_mod = cfg_mod
+        self.ri = ri
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.session_dir = os.path.join(self.td.name, "session")
+        os.makedirs(self.session_dir, mode=0o700, exist_ok=True)
+        ri.clear_ref_index_cache()
+        self.addCleanup(ri.clear_ref_index_cache)
+        patches = [
+            mock.patch.object(
+                cfg_mod, "_instance_data_dir_for",
+                lambda inst: os.path.join(self.td.name, "data", inst),
+            ),
+            mock.patch.object(cfg_mod.config, "instance", "inst-v1191"),
+            mock.patch("wechatbridge.main.get_session_dir", lambda: self.session_dir),
+            mock.patch("wechatbridge.ref_index._orig_get_session_dir", lambda: self.session_dir),
+            mock.patch("wechatbridge.message_flow.get_session_dir", lambda: self.session_dir),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _quote_msg(self, ref_mid: str, text: str = "追问", *, top_level: bool = False) -> dict:
+        if top_level:
+            return {
+                "from_user_id": "u1",
+                "context_token": "ctx-q",
+                "item_list": [{"type": 1, "text_item": {"text": text}}],
+                "ref_msg": {"msg_id": ref_mid},
+            }
+        return {
+            "from_user_id": "u1",
+            "context_token": "ctx-q",
+            "item_list": [{
+                "type": 1,
+                "msg_id": "v1:4013513358733545072",
+                "ref_msg": {
+                    "message_item": {
+                        "type": 0,
+                        "create_time_ms": 1796547099000,
+                        "update_time_ms": 1796547099000,
+                        "is_completed": True,
+                        "msg_id": ref_mid,
+                        "button_item_list": [],
+                        "at_bot_username_list": [],
+                    }
+                },
+                "text_item": {"text": text},
+            }],
+        }
+
+    def _make_ilink_client(self, resp_factory):
+        from wechatbridge.ilink import ILinkClient
+
+        client = ILinkClient()
+        client.state.baseurl = "https://ilink.invalid"
+        client.state.bot_token = "bot-tok"
+        client.http_client.post = AsyncMock(side_effect=resp_factory)
+        return client
+
+    def _ok_resp(self, payload: dict):
+        r = MagicMock()
+        r.raise_for_status = MagicMock()
+        r.json.return_value = payload
+        return r
+
+    def test_1_real_capture_type0_lookup_and_direct_precedence(self):
+        from wechatbridge.message_flow import _extract_msg_parts, _extract_ref_text
+
+        self.ri.record_ref_message("7535264684780301960", "这是机器人之前回复的内容")
+        msg = self._quote_msg("7535264684780301960", "你能看到我的引用吗？")
+        self.assertEqual(_extract_ref_text(msg), "这是机器人之前回复的内容")
+        self.assertEqual(_extract_msg_parts(msg)[-1], "这是机器人之前回复的内容")
+
+        # Direct text_item/title still wins over msg_id index when both exist.
+        msg_direct = {
+            "item_list": [{
+                "type": 1,
+                "ref_msg": {
+                    "message_item": {
+                        "type": 1,
+                        "msg_id": "7535264684780301960",
+                        "text_item": {"text": "直接下发的原文"},
+                    }
+                },
+                "text_item": {"text": "收到"},
+            }]
+        }
+        self.assertEqual(_extract_ref_text(msg_direct), "直接下发的原文")
+
+    async def test_2_chunked_reply_and_media_record_individual_msg_ids(self):
+        from wechatbridge.ilink import SendResult
+        from wechatbridge.message_flow import _extract_ref_text
+
+        seq = iter([
+            self._ok_resp({"ret": -1, "message_id": "chunk_1"}),
+            self._ok_resp({"ret": -1, "message_id": "chunk_2"}),
+            self._ok_resp({"ret": 0, "message_id": "chunk_3"}),
+            self._ok_resp({"ret": 0, "message_id": "img_1"}),
+            self._ok_resp({"ret": 0, "message_id": "file_1"}),
+        ])
+        client = self._make_ilink_client(lambda *a, **kw: next(seq))
+        try:
+            with mock.patch.object(self.cfg_mod.config, "message_chunk_chars", 15):
+                res = await client.send_message(
+                    "u1",
+                    "第一段消息内容较长。\n\n第二段精确片段在这里。\n\n第三段消息结尾收束。",
+                    "ctx1",
+                    client.state.baseurl,
+                    client.state.bot_token,
+                )
+            self.assertIs(res, SendResult.OK)
+            self.assertEqual(
+                _extract_ref_text(self._quote_msg("chunk_2")),
+                "第二段精确片段在这里。",
+            )
+            self.assertEqual(
+                _extract_ref_text(self._quote_msg("chunk_1")),
+                "第一段消息内容较长。",
+            )
+            await client.send_media_message(
+                "u1", client.state.baseurl, client.state.bot_token, "ctx1",
+                {"type": 2, "image_item": {"media": {}}},
+            )
+            await client.send_media_message(
+                "u1", client.state.baseurl, client.state.bot_token, "ctx1",
+                {"type": 4, "file_item": {"file_name": "report.pdf", "media": {}}},
+            )
+            self.assertEqual(_extract_ref_text(self._quote_msg("img_1")), "[图片]")
+            self.assertEqual(_extract_ref_text(self._quote_msg("file_1")), "[文件] report.pdf")
+        finally:
+            await client.http_client.aclose()
+
+    async def test_3_inbound_self_quote_single_and_batch(self):
+        from wechatbridge import main as mm
+        from wechatbridge.ilink import SendResult
+        from wechatbridge.message_flow import _extract_ref_text
+
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+
+        async def _gate(_c, _u, _ctx, _p, **_kw):
+            return "ok", []
+
+        with mock.patch.object(mm.config, "progress_notice", False), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=_gate), \
+             mock.patch.object(mm, "send_to_user", new=AsyncMock(return_value=SendResult.OK)):
+            # Single message with both top-level message_id and item.msg_id (v1:...)
+            await mm._process_message_body(client, {
+                "from_user_id": "u1",
+                "context_token": "c1",
+                "message_id": "top_901",
+                "item_list": [{
+                    "type": 1,
+                    "msg_id": "v1:901",
+                    "text_item": {"text": "用户单条历史提问"},
+                    "ref_msg": {"title": "上上条引用"},
+                }],
+            })
+            # Multi-message batch (text + voice)
+            await mm._process_batch_body(client, [
+                {
+                    "from_user_id": "u1",
+                    "context_token": "c2",
+                    "message_id": "batch_top_1",
+                    "item_list": [{"type": 1, "msg_id": "v1:batch1", "text_item": {"text": "批量第一条"}}],
+                },
+                {
+                    "from_user_id": "u1",
+                    "context_token": "c3",
+                    "message_id": "batch_top_2",
+                    "item_list": [{"type": 3, "msg_id": "v1:batch2", "voice_item": {"text": "语音内容"}}],
+                },
+            ])
+
+        self.assertEqual(_extract_ref_text(self._quote_msg("top_901")), "用户单条历史提问")
+        self.assertEqual(_extract_ref_text(self._quote_msg("v1:901")), "用户单条历史提问")
+        self.assertEqual(_extract_ref_text(self._quote_msg("batch_top_1")), "批量第一条")
+        self.assertEqual(_extract_ref_text(self._quote_msg("v1:batch1")), "批量第一条")
+        self.assertEqual(_extract_ref_text(self._quote_msg("v1:batch2")), "[语音] 语音内容")
+
+    def test_4_restart_persistence_and_hot_cache_no_disk_io(self):
+        self.ri.record_ref_message("p-1", "重启后也要能查到")
+        # Hot cache hit must not perform disk I/O
+        with mock.patch.object(self.ri.os, "open", side_effect=AssertionError("disk read on hot hit")):
+            self.assertEqual(self.ri.lookup_ref_message("p-1"), "重启后也要能查到")
+
+        # Simulate process restart by clearing in-memory cache
+        self.ri.clear_ref_index_cache()
+        self.assertEqual(self.ri.lookup_ref_message("p-1"), "重启后也要能查到")
+
+    def test_5_bounded_eviction_moves_updates_to_tail(self):
+        with mock.patch.object(self.ri, "MAX_ENTRIES", 5):
+            for i in range(1, 8):
+                self.ri.record_ref_message(f"id-{i}", f"text-{i}")
+            self.assertEqual(self.ri.lookup_ref_message("id-1"), "")
+            self.assertEqual(self.ri.lookup_ref_message("id-2"), "")
+            self.assertEqual(self.ri.lookup_ref_message("id-3"), "text-3")
+            # Updating id-3 moves it to tail, so adding id-8 evicts id-4 instead.
+            self.ri.record_ref_message("id-3", "text-3-updated")
+            self.ri.record_ref_message("id-8", "text-8")
+            self.assertEqual(self.ri.lookup_ref_message("id-4"), "")
+            self.assertEqual(self.ri.lookup_ref_message("id-3"), "text-3-updated")
+            self.assertEqual(self.ri.lookup_ref_message("id-8"), "text-8")
+
+    def test_6_miss_and_corrupt_or_oversized_degrade_silently(self):
+        from wechatbridge.message_flow import _extract_ref_text
+
+        self.assertEqual(self.ri.lookup_ref_message("unknown-id"), "")
+        self.assertEqual(_extract_ref_text(self._quote_msg("unknown-id")), "")
+        self.assertEqual(_extract_ref_text(self._quote_msg("unknown-top", top_level=True)), "")
+
+        # Corrupt JSON
+        idx_path = self.cfg_mod.config.instance_path("ref_index")
+        os.makedirs(os.path.dirname(idx_path), mode=0o700, exist_ok=True)
+        with open(idx_path, "w", encoding="utf-8") as f:
+            f.write("{corrupt-json")
+        self.ri.clear_ref_index_cache()
+        self.assertEqual(self.ri.lookup_ref_message("any"), "")
+
+        # Non-regular file (directory) must not leak file descriptors
+        os.unlink(idx_path)
+        os.makedirs(idx_path)
+        before_fds = set(os.listdir("/proc/self/fd"))
+        for _ in range(10):
+            self.ri.clear_ref_index_cache()
+            self.assertEqual(self.ri.lookup_ref_message("any"), "")
+        after_fds = set(os.listdir("/proc/self/fd"))
+        self.assertEqual(len(after_fds), len(before_fds))
+
+        # Oversized file (> _MAX_INDEX_FILE_BYTES) degrades silently
+        os.rmdir(idx_path)
+        with open(idx_path, "wb") as f:
+            f.write(b"x" * (self.ri._MAX_INDEX_FILE_BYTES + 1))
+        self.ri.clear_ref_index_cache()
+        self.assertEqual(self.ri.lookup_ref_message("any"), "")
+
+    def test_7_works_when_memory_disabled(self):
+        from wechatbridge.message_flow import _extract_ref_text
+
+        with mock.patch.object(self.cfg_mod.config, "memory_enabled", False):
+            self.ri.record_ref_message("mem-off-1", "关闭记忆也照常还原")
+            self.assertEqual(
+                _extract_ref_text(self._quote_msg("mem-off-1")),
+                "关闭记忆也照常还原",
+            )
+            mem_dir = self.cfg_mod.config.instance_path("memory")
+            self.assertFalse(os.path.exists(mem_dir))
+
+    async def test_8_instance_isolation_redaction_perms_symlink_and_no_info_log(self):
+        from wechatbridge.message_flow import _extract_ref_text
+
+        marker_txt = "".join(["session", "-", "marker", "-", "99"]) * 2
+        with open(os.path.join(self.session_dir, "prefs.json"), "w", encoding="utf-8") as f:
+            f.write(marker_txt)
+        allowed_file = os.path.join(self.session_dir, "ok.txt")
+        with open(allowed_file, "w", encoding="utf-8") as f:
+            f.write("ok")
+        raw = f"关键内容 {marker_txt} 看 @{allowed_file} 和 @/etc/passwd"
+
+        with self.assertLogs("wechatbridge", level="INFO") as wcb_logs:
+            # Emit a benign anchor log so assertLogs passes when ref_index logs nothing at INFO
+            self.ri.logger.info("ref_index audit probe")
+            self.ri.record_ref_message("sec-1", raw)
+            restored = _extract_ref_text(self._quote_msg("sec-1"))
+
+        self.assertNotIn(marker_txt, restored)
+        self.assertIn("[REDACTED]", restored)
+        self.assertNotIn("@/etc/passwd", restored)
+        self.assertIn("[blocked-path]", restored)
+        self.assertIn(f"@{allowed_file}", restored)
+        for line in wcb_logs.output:
+            self.assertNotIn("关键内容", line)
+            self.assertNotIn(marker_txt, line)
+
+        # File permissions 0600 & parent dir 0700
+        idx_a = self.cfg_mod.config.instance_path("ref_index")
+        self.assertEqual(os.stat(os.path.dirname(idx_a)).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(idx_a).st_mode & 0o777, 0o600)
+
+        # Instance isolation
+        with mock.patch.object(self.cfg_mod.config, "instance", "inst-other"):
+            self.assertEqual(self.ri.lookup_ref_message("sec-1"), "")
+            idx_b = self.cfg_mod.config.instance_path("ref_index")
+            # Symlink defence: symlink at ref_index.json is ignored cleanly
+            os.makedirs(os.path.dirname(idx_b), mode=0o700, exist_ok=True)
+            decoy = os.path.join(self.td.name, "decoy.json")
+            with open(decoy, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "entries": [["sym-1", "绝不该读到"]]}, f)
+            os.symlink(decoy, idx_b)
+            self.ri.clear_ref_index_cache()
+            self.assertEqual(self.ri.lookup_ref_message("sym-1"), "")
+
+    async def test_9_e2e_process_message_outbound_then_real_capture_quote(self):
+        from wechatbridge import main as mm
+
+        prompts = []
+
+        async def _fake_gate(_client, _user, _ctx, prompt, **_kw):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return "第1轮机器人完整回复内容", []
+            return "第2轮收到引用", []
+
+        seq = iter([
+            self._ok_resp({"ret": 0, "message_id": "bot_reply_999"}),
+            self._ok_resp({"ret": 0, "message_id": "bot_reply_1000"}),
+        ])
+        client = self._make_ilink_client(lambda *a, **kw: next(seq))
+        try:
+            with mock.patch.object(mm.config, "progress_notice", False), \
+                 mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+                 mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+                 mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+                 mock.patch.object(mm, "gate_and_run", side_effect=_fake_gate):
+                # Turn 1: bot sends reply via real send_to_user -> real ILinkClient.send_message
+                await mm.process_message(client, {
+                    "from_user_id": "u1",
+                    "context_token": "ctx-1",
+                    "message_id": "u_msg_1",
+                    "item_list": [{"type": 1, "msg_id": "v1:1", "text_item": {"text": "第一轮问题"}}],
+                })
+                # Turn 2: user quotes bot's reply using real type=0 msg_id-only packet
+                await mm.process_message(client, self._quote_msg("bot_reply_999", "基于上面继续展开"))
+
+            self.assertEqual(len(prompts), 2)
+            self.assertEqual(prompts[0], "第一轮问题")
+            self.assertEqual(
+                prompts[1],
+                "[引用消息]\n第1轮机器人完整回复内容\n\n基于上面继续展开",
+            )
+        finally:
+            await client.http_client.aclose()
+
+
 if __name__ == "__main__":
     unittest.main()
