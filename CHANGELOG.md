@@ -5,6 +5,17 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-07
+
+### Added
+
+- **通用决策复核适配器（Google Decision 1 / Cloudflare Workers AI Clef / Jev / Magpie `/v1/systemone`）**：
+  - `wechatbridge/config.py` 新增 `WECHATBRIDGE_RECALL_RERANK_PROVIDER`（`auto` / `gemini` / `systemone`，默认 `auto`，大小写不敏感，非法值打 `WARNING` 回退 `auto`）、`WECHATBRIDGE_RECALL_RERANK_BASE_URL`（默认空，无 key 时放行局域网 HTTP，并记录 `recall_rerank_base_url_configured`）与 `WECHATBRIDGE_RECALL_RERANK_API_KEY`（默认空），保持 `WECHATBRIDGE_RECALL_RERANK_MODEL=gemini-decision-1` 与 `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD=0.5` 向后兼容。
+  - `wechatbridge/security.py` 的 `_iter_live_magpie_keys()` 纳入 `WECHATBRIDGE_RECALL_RERANK_API_KEY`（配置与环境变量），确保 `redact_sensitive_text` 自动脱敏且绝不泄漏至 prompt / 日志 / 记忆库 / `ref_index`。
+  - `wechatbridge/memory_embed.py` 扩展 `DecisionReranker(protocol="gemini-decisions" | "systemone")`：支持 System One / Clef / Jev 协议（基于 `urlsplit`/`urlunsplit` 操作 `path` 自动拼接 `/systemone` 或保留 `/systemone`、`/ai/run` 与 `/ai/run/...`；System One `noul` 问句去除 Gemini 专用 `criteria`；`/ai/run` 发送 `{"model", "input": {"state", "questions"}}`，其余发送 `{"model", "state", "questions"}`；非空 key 发送 `Authorization: Bearer` 且允许本地回环/无 key 局域网免 key；独立 `"systemone"` 连接池并由 `close_http_clients()` 统一关闭）、兼容单层 `result` 与嵌套 `result.result` 响应、`usage` 优先取解包体并回退外层/顶层（过滤 `bool` 与非有限值），以及异常脱敏静默退化 `{}`。
+  - `get_reranker()` 支持 `auto`（显式配置了 `WECHATBRIDGE_RECALL_RERANK_BASE_URL` 时路由至 `systemone`，校验失败 fail-closed 返回 `None` 绝不回落 Gemini；未配置则走 `gemini`）、显式 `systemone` / `gemini`、`systemone` 分支 `_validate_api_base_url` 安全校验（允许 `https://`、回环或无 key 局域网 `http://`，拒绝 userinfo）及默认模型回退 `"clef"`（面向 Cloudflare，接 Magpie 建议显式设 `group/classifier`）；`openai-compatible` 向量 + `systemone` 复核无 `WECHATBRIDGE_GEMINI_API_KEY` 时复核与 `/recall status` 正常工作。
+  - 同步更新双语 README 与 `deploy/wechatbridge.env.example`，补充新环境变量表及 3 种常见接入示例（含 Cloudflare `/ai/run` 与 Magpie 模型提示）。
+
 ## [1.20.0] - 2026-12-07
 
 ### Added
