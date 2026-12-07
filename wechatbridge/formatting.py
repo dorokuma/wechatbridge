@@ -103,12 +103,12 @@ _MD_FILE_LINK_EXTRACT_RE = re.compile(
 
 
 _FILE_URI_LINK_STRIP_RE = re.compile(
-    r"\[([^\]]+)\]\(file:///[^)]+\)"
+    r"\[([^\[\]]+)\]\(file:///[^)]+\)"
 )
 
 
 _FILE_URI_LINK_STRIP_FALLBACK_RE = re.compile(
-    r"\[([^\]]+)\]\((?:file:///|/|\.\.?/)[^)]+\)"
+    r"\[([^\[\]]+)\]\((?:file:///|/|\.\.?/)[^)]+\)"
 )
 
 
@@ -1117,7 +1117,7 @@ _FILE_LINK_TARGET_RE = re.compile(
 
 
 _FILE_LINK_TARGET_FALLBACK_RE = re.compile(
-    r"\[([^\]]+)\]\((?:file:///|/|\.\.?/)[^)]+\)"
+    r"\[([^\[\]]+)\]\((?:file:///|/|\.\.?/)[^)]+\)"
 )
 
 

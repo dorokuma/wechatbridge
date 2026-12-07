@@ -1121,28 +1121,28 @@ class TestCodexRunFakeCli(unittest.IsolatedAsyncioTestCase):
         self.assertIn(sd, captured[1])
 
     def test_fallback_scan_file_limit(self):
-        """When session_dir has >200 regular files, fallback scan returns empty."""
+        """When session_dir has >2000 regular files, fallback scan returns empty."""
         sd = get_session_dir()
         os.makedirs(sd, exist_ok=True)
-        for i in range(205):
+        for i in range(2005):
             with open(os.path.join(sd, f"f_{i}.txt"), "w") as f:
                 f.write("x")
         from wechatbridge.codex import _snapshot_regular_files
         snap = _snapshot_regular_files([sd])
-        self.assertEqual(snap, {}, ">200 files -> empty")
+        self.assertEqual(snap, {}, ">2000 files -> empty")
 
     def test_fallback_scan_dir_limit(self):
-        """When session_dir has >50 subdirectories, fallback scan returns empty."""
+        """When session_dir has >200 subdirectories, fallback scan returns empty."""
         sd = get_session_dir()
         os.makedirs(sd, exist_ok=True)
-        for i in range(55):
+        for i in range(205):
             d = os.path.join(sd, f"dir_{i}")
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, "file.txt"), "w") as f:
                 f.write("x")
         from wechatbridge.codex import _snapshot_regular_files
         snap = _snapshot_regular_files([sd])
-        self.assertEqual(snap, {}, ">50 dirs -> empty")
+        self.assertEqual(snap, {}, ">200 dirs -> empty")
 
     def test_fallback_scan_timeout(self):
         """When snapshot takes >2s, fallback scan returns empty."""

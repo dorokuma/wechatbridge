@@ -2,9 +2,11 @@
 
 Depends on ``config`` / ``memory_embed`` / ``memory_store``; ``numpy`` is loaded
 lazily only when embedding is enabled, so the default install pays zero import
-and memory cost.  All writes to a cache row happen under a per-cache lock; the
-matmul runs on a COPIED snapshot OUTSIDE the lock (oracle O-2), so resizing the
-shared ndarray can never race a concurrent search.
+and memory cost.  All writes to a cache row happen under a per-cache lock;
+``search_top_k`` takes a zero-copy reference snapshot under ``active_readers``
+gating OUTSIDE the lock, writers append strictly beyond ``mat[:size]`` and only
+COW-copy on overwrite or eviction when ``active_readers > 0``, so resizing or
+updating the shared ndarray can never race a concurrent search.
 
 All embedding vectors are L2-normalised at write time, so cosine similarity is
 a plain dot product clamped to [-1, 1].
@@ -137,15 +139,18 @@ class VectorIndexCache:
 
             entry = self._entry(key)
             with entry["lock"]:
-                # Pre-load upserts are authoritative: place them first and keep
-                # their newer vectors so stale DB BLOBs never win (oracle #2/#3).
+                # Pre-load upserts are authoritative: keep their newer vectors
+                # so stale DB BLOBs never win (oracle #2/#3), and store rows in
+                # oldest->newest order (DB rows reversed oldest->newest first,
+                # pre-load upserts in write order after) so index 0 is always
+                # oldest and matches upsert_embedding's eviction (oracle #1).
                 pre_size = entry["size"]
                 pre_ids = list(entry.get("ids", [])[:pre_size])
                 pre_mat = entry.get("matrix")
                 pre_pyvecs = list(entry.get("_pyvecs", [])[:pre_size])
-                final_ids: list[str] = []
-                seen: set[str] = set()
+                pre_keep_ids: list[str] = []
                 pre_keep_rows: list = []
+                seen: set[str] = set()
                 for idx_pre, oid in enumerate(pre_ids):
                     if oid in seen:
                         continue
@@ -156,41 +161,43 @@ class VectorIndexCache:
                     else:
                         continue
                     seen.add(oid)
-                    final_ids.append(oid)
+                    pre_keep_ids.append(oid)
                     pre_keep_rows.append(vec_row)
-                if len(final_ids) > self.max_rows:
-                    final_ids = final_ids[: self.max_rows]
-                    pre_keep_rows = pre_keep_rows[: self.max_rows]
+                if len(pre_keep_ids) > self.max_rows:
+                    pre_keep_ids = pre_keep_ids[-self.max_rows :]
+                    pre_keep_rows = pre_keep_rows[-self.max_rows :]
 
+                db_keep_ids: list[str] = []
                 db_keep_idx: list[int] = []
-                rem = self.max_rows - len(final_ids)
+                rem = self.max_rows - len(pre_keep_ids)
                 if rem > 0:
                     for idx_db, oid in enumerate(db_ids):
                         if oid in seen:
                             continue
                         seen.add(oid)
-                        final_ids.append(oid)
+                        db_keep_ids.append(oid)
                         db_keep_idx.append(idx_db)
                         rem -= 1
                         if rem <= 0:
                             break
+                db_keep_ids.reverse()
+                db_keep_idx.reverse()
 
+                final_ids = db_keep_ids + pre_keep_ids
                 limit = len(final_ids)
                 if limit == 0:
                     matrix = np.zeros((1, d), dtype=np.float32)
-                elif not pre_keep_rows and len(db_keep_idx) == len(db_ids) and db_mat.shape[0] == limit:
-                    matrix = db_mat
                 else:
                     matrix = np.zeros((limit, d), dtype=np.float32)
                     offset = 0
-                    if pre_keep_rows:
-                        matrix[: len(pre_keep_rows)] = np.vstack(pre_keep_rows)
-                        offset = len(pre_keep_rows)
                     if db_keep_idx:
-                        if len(db_keep_idx) == len(db_ids):
-                            matrix[offset:limit] = db_mat
+                        if len(db_keep_idx) == len(db_ids) and db_mat.shape[0] == len(db_keep_idx):
+                            matrix[: len(db_keep_idx)] = db_mat[::-1]
                         else:
-                            matrix[offset:limit] = db_mat[db_keep_idx]
+                            matrix[: len(db_keep_idx)] = db_mat[db_keep_idx]
+                        offset = len(db_keep_idx)
+                    if pre_keep_rows:
+                        matrix[offset:limit] = np.vstack(pre_keep_rows)
 
                 entry["matrix"] = matrix
                 entry["size"] = limit
@@ -216,30 +223,48 @@ class VectorIndexCache:
             # BLOB for an id that was updated (and upserted) while fetchall was
             # in flight. Overwrite the snapshot entry for any such id so the
             # newer in-memory vector wins (oracle finding 3). Pre-loaded ids
-            # are ALSO placed first so truncation evicts the oldest DB rows,
-            # never a just-upserted row (oracle finding 2).
-            pre_ids = list(entry.get("ids", []))
-            pre_vecs = list(entry.get("_pyvecs", []))
+            # are ALSO kept with priority so truncation evicts the oldest DB
+            # rows, never a just-upserted row (oracle finding 2). Store rows in
+            # oldest->newest order (reversed DB rows first, pre-load upserts in
+            # write order after) so index 0 is always oldest (oracle #1).
+            pre_size = entry["size"]
+            pre_ids = list(entry.get("ids", [])[:pre_size])
+            pre_vecs = list(entry.get("_pyvecs", [])[:pre_size])
             db_ids, db_vecs = ids, vecs
-            ids, vecs = [], []
+            pre_keep_ids: list[str] = []
+            pre_keep_vecs: list[list[float]] = []
             seen = set()
             for oid, vec in zip(pre_ids, pre_vecs):
                 if oid in seen:
                     continue
                 seen.add(oid)
-                ids.append(oid)
-                vecs.append(vec)
-            for oid, vec in zip(db_ids, db_vecs):
-                if oid in seen:
-                    # Stale DB snapshot for an id whose newer vector was
-                    # upserted before load: keep the upserted value.
-                    continue
-                seen.add(oid)
-                ids.append(oid)
-                vecs.append(vec)
-            limit = min(len(vecs), self.max_rows)
-            ids = ids[:limit]
-            vecs = vecs[:limit]
+                pre_keep_ids.append(oid)
+                pre_keep_vecs.append(vec)
+            if len(pre_keep_ids) > self.max_rows:
+                pre_keep_ids = pre_keep_ids[-self.max_rows :]
+                pre_keep_vecs = pre_keep_vecs[-self.max_rows :]
+
+            db_keep_ids: list[str] = []
+            db_keep_vecs: list[list[float]] = []
+            rem = self.max_rows - len(pre_keep_ids)
+            if rem > 0:
+                for oid, vec in zip(db_ids, db_vecs):
+                    if oid in seen:
+                        # Stale DB snapshot for an id whose newer vector was
+                        # upserted before load: keep the upserted value.
+                        continue
+                    seen.add(oid)
+                    db_keep_ids.append(oid)
+                    db_keep_vecs.append(vec)
+                    rem -= 1
+                    if rem <= 0:
+                        break
+            db_keep_ids.reverse()
+            db_keep_vecs.reverse()
+
+            ids = db_keep_ids + pre_keep_ids
+            vecs = db_keep_vecs + pre_keep_vecs
+            limit = len(vecs)
             entry["matrix"] = None
             entry["size"] = limit
             entry["ids"] = ids
@@ -322,11 +347,53 @@ class VectorIndexCache:
                 entry["id_to_idx"] = id_to_idx
             idx = id_to_idx.get(owner_id)
             is_overwrite = idx is not None
+            evicted = False
+            drop = 0
             if not is_overwrite:
+                if len(ids) >= self.max_rows:
+                    evicted = True
+                    drop = min(
+                        len(ids),
+                        max(len(ids) - self.max_rows + 1, max(1, self.max_rows // 10)),
+                    )
+                    ids = ids[drop:]
+                    entry["ids"] = ids
+                    id_to_idx = {oid: i for i, oid in enumerate(ids)}
+                    entry["id_to_idx"] = id_to_idx
+                    entry["alive"] = entry["alive"][drop:]
                 idx = len(ids)
                 ids.append(owner_id)
                 id_to_idx[owner_id] = idx
-            if np is None:
+            if evicted:
+                keep = len(ids) - 1
+                if np is None:
+                    pyvecs = entry["_pyvecs"][drop:]
+                    pyvecs.append(unit)
+                    entry["_pyvecs"] = pyvecs
+                else:
+                    entry["_pyvecs"] = []
+                    matrix = entry["matrix"]
+                    unit_arr = np.asarray(unit, dtype=np.float32)
+                    need_new = (
+                        matrix is None
+                        or entry["active_readers"] > 0
+                        or matrix.shape[0] > self.max_rows
+                        or keep + 1 > matrix.shape[0]
+                    )
+                    if need_new:
+                        cap = min(self.max_rows, max(64, int(len(ids) * 2) + 1))
+                        new_mat = np.zeros((cap, dim), dtype=np.float32)
+                        if matrix is not None and keep > 0:
+                            old_valid = min(keep, matrix.shape[0] - drop)
+                            if old_valid > 0:
+                                new_mat[:old_valid] = matrix[drop : drop + old_valid]
+                        new_mat[keep] = unit_arr
+                        entry["matrix"] = new_mat
+                    else:
+                        if keep > 0:
+                            matrix[:keep] = matrix[drop : drop + keep].copy()
+                        matrix[keep] = unit_arr
+            elif np is None:
                 pyvecs = entry["_pyvecs"]  # dict subscript, never getattr(dict)
                 if idx < len(pyvecs):
                     pyvecs[idx] = unit
@@ -337,12 +404,13 @@ class VectorIndexCache:
                 matrix = entry["matrix"]
                 unit_arr = np.asarray(unit, dtype=np.float32)
                 if matrix is None or idx >= matrix.shape[0]:
-                    # Grow by 2x under the lock; never resize in place while
-                    # another thread might hold a view.
-                    cap = max(64, int(len(ids) * 2) + 1)
+                    # Grow by 2x under the lock (capped at max_rows); never resize
+                    # in place while another thread might hold a view.
+                    cap = min(self.max_rows, max(64, int(len(ids) * 2) + 1))
                     new = np.zeros((cap, dim), dtype=np.float32)
                     if matrix is not None and entry["size"]:
-                        new[: entry["size"]] = matrix[: entry["size"]]
+                        copy_rows = min(entry["size"], cap)
+                        new[:copy_rows] = matrix[:copy_rows]
                     new[idx] = unit_arr
                     entry["matrix"] = new
                 elif is_overwrite and idx < entry["size"]:
@@ -359,9 +427,9 @@ class VectorIndexCache:
                     # Append into unused slot >= entry["size"]; readers only slice
                     # mat[:size], so this write never races with search_top_k.
                     matrix[idx] = unit_arr
-            # size MUST track the appended row in BOTH numpy and pure-Python
-            # paths, otherwise the numpy-free dot product zips stale vectors.
-            entry["size"] = max(entry["size"], idx + 1)
+            # size MUST match len(ids) in BOTH numpy and pure-Python paths so
+            # search_top_k and subsequent evictions stay aligned with ids.
+            entry["size"] = len(ids)
             if idx >= len(entry["alive"]):
                 entry["alive"].append(True)
             else:

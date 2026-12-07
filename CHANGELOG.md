@@ -5,6 +5,21 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-07
+
+### Added
+
+- **Gemini Decision 1 模糊区复核（`DecisionReranker`）**：新增基于 Gemini Decisions API（`POST /v1beta/decisions`）的 `DecisionReranker` 并设为默认复核实现，`WECHATBRIDGE_RECALL_RERANK_MODEL` 默认值升级为 `gemini-decision-1`（现有节点仅配置 `WECHATBRIDGE_RECALL_RERANK=on` 升级后自动切换，无需改 `.env`；显式设为 `gemini-flash-lite-latest` 仍自动走旧 `FlashLiteReranker` 保持 100% 向后兼容）。请求通过 `x-goog-api-key` 头鉴权并复用连接池，共享上下文经 `redact_sensitive_text` 脱敏且限制最多 6 条候选，问题映射为 `[A-Za-z0-9_-]{1,64}` 的 `noul` 映射项；新增 `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD`（默认 `0.5`，校验有限值且落在 `[0.05, 0.95]`，越界打 warning 回退 `0.5`）；`_token_count_usage` 兜底兼容 `usage.total_input_tokens`；HTTP 错误或超时静默退化返回 `{}` 且日志仅记状态码或异常类名、零密钥泄漏。
+
+### Fixed
+
+- **正则回溯 ReDoS 防护**：收紧 `formatting.py` 中 `_FILE_URI_LINK_STRIP_FALLBACK_RE` 与 `_FILE_LINK_TARGET_FALLBACK_RE` 的文本字符类（`[^\[\]]+`），避免未闭合方括号输入触发二次回溯耗时。
+- **会话兜底产物扫描上限与目录排除**：`artifacts._snapshot_regular_files` 扫描上限由 200 文件 / 50 目录提高至 2000 文件 / 200 目录，并跳过入站 `images/`、`files/` 目录避免消耗兜底配额。
+- **图片内联流式读取降峰值**：`memory_embed._image_inline_data` 在 `O_NOFOLLOW` + `fstat` 体积校验后改用 64 KiB 分块流式读取，消除超大图片预分配内存尖峰。
+- **媒体 LRU 淘汰短路**：`memory_store.evict_media_lru` 在总大小未超过 `memory_media_max_mb` 上限时直接返回 `0`，跳过无效全表排序查询。
+- **向量索引缓存严格有界与并发对齐**：`memory_vector.VectorIndexCache.upsert_embedding` 严格执行 `max_rows` 淘汰与预分配截断、`entry["size"]` 始终与 `len(ids)` 同步，并在 `active_readers > 0` 时按需 COW 复制矩阵防并发读取撕裂。
+- **凭据文件缓存并发护栏**：`security.redact_sensitive_text` 为 `_CRED_FILE_CACHE` 增加 `20 ms` 粗时钟护栏与读后 `fstat` 签名复核，防止缓存与并发写盘发生竞态。
+
 ## [1.19.2] - 2026-12-07
 
 ### Changed

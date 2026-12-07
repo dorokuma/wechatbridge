@@ -138,7 +138,8 @@ wechatbridge
 | `WECHATBRIDGE_OPENAI_EMBED_MODEL` | `nomic-embed-text` | OpenAI 兼容向量模型 |
 | `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | _空_ | Bearer key（空 = 不带 Authorization 头，供本地 Ollama） |
 | `WECHATBRIDGE_RECALL_RERANK` | `off` | 模糊区 LLM 复核开关 |
-| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-flash-lite-latest` | 复核模型 id |
+| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-decision-1` | 复核模型 id（`gemini-decision-1` 走 Decisions API；`gemini-flash-lite-latest` 走 Flash-Lite） |
+| `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD` | `0.5` | Decision 1 `noul` 概率判定阈值（`0.05`–`0.95`） |
 | `WECHATBRIDGE_RECALL_TIMEOUT_S` | `3.0` | 召回 provider 超时秒数（0.5–30） |
 | `WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT` | `500000` | 当日向量+复核 token 上限（0 = 不限） |
 | `WECHATBRIDGE_EMBED_CACHE_MAX_ROWS` | `20000` | 内存向量矩阵缓存软上限 |

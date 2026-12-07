@@ -63,6 +63,8 @@ _GROK_SKIP_DIR_NAMES = frozenset({
     ".venv",
     "cache",
     ".cache",
+    "images",
+    "files",
 })
 _GROK_SKIP_FILE_NAMES = frozenset({
     "prefs.json",
@@ -559,7 +561,7 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
     trees so bundled skill PDFs are not sent back.
 
     Bounded like the codex fallback: empty result if the walk exceeds
-    200 files, 50 directories, or 2 seconds. Traversal is fd-anchored on POSIX
+    2000 files, 200 directories, or 2 seconds. Traversal is fd-anchored on POSIX
     (``O_DIRECTORY | O_NOFOLLOW`` + ``os.scandir(fd)`` + ``os.stat(dir_fd=)``)
     so a symlink swapped in mid-walk is refused; non-POSIX falls back to a
     path walk retaining ``path_is_under``.
@@ -581,8 +583,8 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
     t_start = time.monotonic()
     file_count = 0
     dir_count = 0
-    max_files = 200
-    max_dirs = 50
+    max_files = 2000
+    max_dirs = 200
     max_scan_time = 2.0
 
     _FD_ANCHORED = (
@@ -794,7 +796,7 @@ def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, h
         display,
     )
     display = re.sub(
-        r"\[([^\]]+)\]\(file:///[^)]+\)",
+        r"\[([^\[\]]+)\]\(file:///[^)]+\)",
         r"[\1]",
         display,
     )

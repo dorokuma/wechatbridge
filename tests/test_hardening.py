@@ -726,6 +726,30 @@ class TestGrokSessionScanArtifacts(unittest.TestCase):
             )
             self.assertEqual(merged, [("a.pdf", p)])
 
+    def test_scan_skips_inbound_images_and_files_dirs_beyond_200_files(self):
+        from wechatbridge.grok import _scan_grok_session_artifacts
+
+        with tempfile.TemporaryDirectory() as session_dir:
+            images_dir = os.path.join(session_dir, "images")
+            files_dir = os.path.join(session_dir, "files")
+            os.makedirs(images_dir)
+            os.makedirs(files_dir)
+            for i in range(250):
+                with open(os.path.join(images_dir, f"in_{i:03d}.png"), "wb") as f:
+                    f.write(b"\x89PNG\r\n")
+            for i in range(10):
+                with open(os.path.join(files_dir, f"in_{i:02d}.txt"), "wb") as f:
+                    f.write(b"x")
+            out_pdf = os.path.join(session_dir, "report.pdf")
+            with open(out_pdf, "wb") as f:
+                f.write(b"%PDF-1.4")
+
+            arts = _scan_grok_session_artifacts(session_dir, since=time.time() - 10)
+            paths = {p for _, p in arts}
+            self.assertIn(os.path.realpath(out_pdf), paths)
+            self.assertFalse(any(os.path.realpath(images_dir) in p for p in paths))
+            self.assertFalse(any(os.path.realpath(files_dir) in p for p in paths))
+
 
 class TestGrokAuthPassthrough(unittest.TestCase):
     def test_apply_reinjects_xai_key(self):
@@ -4235,8 +4259,8 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
         naming the limit hit — artifacts are no longer silently dropped."""
         from wechatbridge import runner_common as rc
 
-        # file-count limit (>200 files)
-        for i in range(210):
+        # file-count limit (>2000 files)
+        for i in range(2010):
             with open(os.path.join(self.session, f"f{i}.txt"), "w"):
                 pass
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
@@ -4245,10 +4269,10 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
             any("file-count" in m for m in cm.output), msg=str(cm.output)
         )
 
-        # dir-count limit (>50 dirs)
+        # dir-count limit (>200 dirs)
         shutil.rmtree(self.session)
         os.makedirs(self.session)
-        for i in range(60):
+        for i in range(210):
             os.makedirs(os.path.join(self.session, f"d{i}"))
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(self._snapshot(), {})
@@ -4266,6 +4290,24 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
         self.assertTrue(
             any("scan-time" in m for m in cm.output), msg=str(cm.output)
         )
+
+    def test_inbound_images_dir_skipped_no_file_count_abort(self):
+        """Inbound images/ and files/ dirs must not consume fallback quota."""
+        img_dir = os.path.join(self.session, "images")
+        os.makedirs(img_dir, exist_ok=True)
+        for i in range(250):
+            with open(os.path.join(img_dir, f"in_{i}.png"), "wb") as f:
+                f.write(b"x")
+        t0 = time.time()
+        before = self._snapshot()
+        self.assertFalse(any("images" in p.split(os.sep) for p in before))
+        out_pdf = os.path.join(self.session, "deliverable.pdf")
+        with open(out_pdf, "wb") as f:
+            f.write(b"%PDF")
+        os.utime(out_pdf, (time.time() + 5, time.time() + 5))
+        with self.assertNoLogs("wechatbridge.runner", level="WARNING"):
+            arts = self._collect(before, t0)
+        self.assertEqual([n for n, _ in arts], ["deliverable.pdf"])
 
 
 class TestSendArtifactsBackZeroAndCap(unittest.IsolatedAsyncioTestCase):
@@ -8526,6 +8568,35 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rel, "")  # disk copy cleared
             self.assertEqual(dhash, "abcdef0123456789")  # metadata retained
 
+    def test_media_lru_eviction_skips_order_query_when_under_cap(self):
+        db = os.path.join(self.td.name, "under_cap.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        media_root = os.path.join(self.td.name, "media_uc")
+        src = os.path.join(self.td.name, "uc.bin")
+        with open(src, "wb") as f:
+            f.write(b"x" * 1024)
+        rel = self.ms.archive_media(src, media_root)
+        sha = rel.split("/")[1]
+        now = time.time()
+        conn.execute(
+            "INSERT INTO media(sha256,kind,size,rel_path,dhash,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (sha, "image", 1024, rel, "abcdef0123456789", now, now),
+        )
+        executed = []
+
+        class _ConnProxy:
+            def execute(self, sql, *args, **kwargs):
+                executed.append(sql)
+                return conn.execute(sql, *args, **kwargs)
+
+        with mock.patch.object(self.ms.config, "memory_media_max_mb", 1):
+            evicted = self.ms.evict_media_lru(media_root, _ConnProxy())
+        self.assertEqual(evicted, 0)
+        self.assertEqual(len(executed), 1)
+        self.assertNotIn("ORDER BY", executed[0])
+
     def test_like_to_fts_upgrade_rebuild_and_wipe_no_malformed(self):
         """Oracle M1/S2: LIKE-mode db with history upgraded to FTS must rebuild
         the shadow index; wipe/forget must not raise 'malformed'."""
@@ -10629,6 +10700,113 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"quoted"', parsed[0]["user"])
         self.assertNotIn("test-gemini-fixture-0001", captured["url"])
 
+    def test_decision_rerank_batch_request_response_and_usage(self):
+        """DecisionReranker posts to /v1beta/decisions, parses noul/usage, skips malformed."""
+        fake_key = "test-gemini-fixture-dec-0001"
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {
+                    "answers": {
+                        "c0": {"type": "noul", "noul": 0.9436, "confidence": 0.94},
+                        "c1": {"type": "noul", "noul": 0.0422, "confidence": 0.96},
+                        "c2": {"type": "noul", "noul": True},
+                        "c3": {"type": "noul", "noul": float("nan")},
+                        "c4": {"type": "noul"},
+                    },
+                    "usage": {"total_input_tokens": 306, "total_output_tokens": 0, "total_tokens": 306},
+                }
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured["url"] = url
+                captured["headers"] = headers
+                captured["json"] = json
+                captured["timeout"] = timeout
+                return FakeResponse()
+
+        rr = self.me.DecisionReranker(
+            fake_key, "models/gemini-decision-1",
+            "https://example.invalid/v1beta/", threshold=0.5,
+        )
+        candidates = [
+            {"id": "t:0", "user_snippet": "血压药什么时候吃", "reply_snippet": "早上饭后", "has_image": False},
+            {"id": "t:1", "user_snippet": "今天天气", "reply_snippet": "晴天", "has_image": False},
+            {"id": "t:2", "user_snippet": "bool", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:3", "user_snippet": "nan", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:4", "user_snippet": "missing_prob", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:5", "user_snippet": "missing_qid", "reply_snippet": "bad", "has_image": False},
+        ]
+        recorded_tokens = []
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_GEMINI_API_KEY": fake_key}), \
+             mock.patch.object(self.me, "_get_client", return_value=FakeClient()), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            verdicts = rr.rerank_batch(f"query with {fake_key}", candidates, timeout_s=0.9)
+
+        self.assertEqual(captured["url"], "https://example.invalid/v1beta/decisions")
+        self.assertEqual(captured["headers"], {"x-goog-api-key": fake_key, "Content-Type": "application/json"})
+        self.assertNotIn(fake_key, captured["url"])
+        self.assertNotIn(fake_key, captured["json"]["input"])
+        self.assertEqual(captured["json"]["model"], "gemini-decision-1")
+        qs = captured["json"]["questions"]
+        self.assertIsInstance(qs, dict)
+        self.assertEqual(set(qs.keys()), {"c0", "c1", "c2", "c3", "c4", "c5"})
+        self.assertEqual(qs["c0"]["type"], "noul")
+        self.assertIn("instructions", qs["c0"])
+        self.assertEqual(verdicts, {"t:0": True, "t:1": False})
+        self.assertEqual(recorded_tokens, [306])
+        self.assertEqual(self.me._token_count_usage({"usage": {"total_input_tokens": 306}}), 306)
+
+    def test_get_reranker_routing_and_threshold_validation(self):
+        """get_reranker routes gemini-decision-* vs flash-lite and validates threshold."""
+        from wechatbridge import config as cfg_mod
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "gemini_api_key", "test-key-routing"), \
+             mock.patch.object(self.me.config, "recall_rerank_decision_threshold", 0.65):
+            with mock.patch.object(self.me.config, "recall_rerank_model", "gemini-decision-1"):
+                rr_dec = self.me.get_reranker()
+            self.assertIsInstance(rr_dec, self.me.DecisionReranker)
+            self.assertEqual(rr_dec.model_id, "gemini-decision-1")
+            self.assertEqual(rr_dec.threshold, 0.65)
+            with mock.patch.object(self.me.config, "recall_rerank_model", "gemini-flash-lite-latest"):
+                rr_fl = self.me.get_reranker()
+            self.assertIsInstance(rr_fl, self.me.FlashLiteReranker)
+
+        self.assertEqual(cfg_mod._validate_decision_threshold(0.05), 0.05)
+        self.assertEqual(cfg_mod._validate_decision_threshold(0.95), 0.95)
+        for bad in (0.04, 0.96, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertLogs("wechatbridge.config", level="WARNING"):
+                self.assertEqual(cfg_mod._validate_decision_threshold(bad), 0.5)
+
+    def test_decision_rerank_failures_degrade_silently_without_key_leak(self):
+        """HTTP 400/429 and timeouts return {} and never log the API key."""
+        import httpx as _httpx
+        fake_key = "test-gemini-secret-leak-guard"
+        rr = self.me.DecisionReranker(
+            fake_key, "gemini-decision-1",
+            "https://example.invalid/v1beta",
+        )
+        cands = [{"id": "1", "user_snippet": "u", "reply_snippet": "r", "has_image": False}]
+        req = _httpx.Request("POST", "https://example.invalid/v1beta/decisions")
+        errors = [
+            _httpx.HTTPStatusError("bad", request=req, response=_httpx.Response(400, request=req)),
+            _httpx.HTTPStatusError("rate", request=req, response=_httpx.Response(429, request=req)),
+            _httpx.ReadTimeout("timed out", request=req),
+        ]
+        for err in errors:
+            class FailingClient:
+                def post(self, *a, **k):
+                    raise err
+            with self.subTest(err=type(err).__name__), \
+                 mock.patch.object(self.me, "_get_client", return_value=FailingClient()), \
+                 self.assertLogs("wechatbridge.memory.embed", level="WARNING") as cm:
+                verdicts = rr.rerank_batch("q?", cands, timeout_s=0.5)
+            self.assertEqual(verdicts, {})
+            self.assertNotIn(fake_key, "\n".join(cm.output))
+
     def test_openai_embedder_default_model_and_dimension_guard(self):
         """reviewer #6: default model is nomic-embed-text and a wrong-length
         or wrong-count response degrades to None (never a bad matrix)."""
@@ -11384,7 +11562,17 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
         img_vec = e.embed_image(img_path, "image/jpeg", timeout_s=5.0)
         if img_vec is not None:  # some keys lack multimodal quota
             self.assertEqual(len(img_vec), 768)
-        # Live reranker on the known-relevant turn.
+        # Live reranker on the known-relevant turn (Decision 1 + Flash-Lite).
+        rr_dec = self.me.DecisionReranker(
+            key, "gemini-decision-1",
+            "https://generativelanguage.googleapis.com/v1beta")
+        verdicts_dec = rr_dec.rerank_batch(
+            "血压药什么时候吃",
+            [{"id": "1", "user_snippet": "血压药什么时候吃",
+              "reply_snippet": "医生说降压药早上饭后吃", "has_image": False}],
+            timeout_s=5.0)
+        self.assertEqual(verdicts_dec.get("1"), True)
+        self.assertNotIn(key, str(verdicts_dec))
         rr = self.me.FlashLiteReranker(
             key, "gemini-flash-lite-latest",
             "https://generativelanguage.googleapis.com/v1beta")
@@ -12058,6 +12246,28 @@ class TestV1190ImageInlineFd(unittest.TestCase):
             "fd %d must be closed exactly once, got %r" % (opened[0], close_calls),
         )
 
+    def test_image_inline_data_tiny_png_low_tracemalloc_peak(self):
+        import tracemalloc
+        from PIL import Image
+
+        path = os.path.join(self.td.name, "tiny.png")
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(path, format="PNG")
+        tracemalloc.start()
+        try:
+            inline = self.me._image_inline_data(path, "image/png")
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIsNotNone(inline)
+        self.assertEqual(inline[0], "image/png")
+        self.assertLess(peak, 512 * 1024, f"peak={peak} bytes exceeded 512 KiB")
+
+        # Files larger than _GEMINI_IMAGE_HARD_MAX_BYTES return None via fstat guard.
+        big_path = os.path.join(self.td.name, "oversized.png")
+        with open(big_path, "wb") as f:
+            f.truncate(self.me._GEMINI_IMAGE_HARD_MAX_BYTES + 1)
+        self.assertIsNone(self.me._image_inline_data(big_path, "image/png"))
+
 
 class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
     """v1.19.1: instance-scoped msg_id lookup for WeChat type=0 ref_msg."""
@@ -12639,24 +12849,33 @@ class TestPerfHotpathRegressions(unittest.TestCase):
         with mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home, "HOME": host_home}), \
              mock.patch.object(sec, "host_dsh_home", return_value=os.path.join(self.td.name, "dsh_h")), \
              mock.patch.object(sec.config, "dsh_state_dir", os.path.join(self.td.name, "dsh_s")):
-            out1 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
-            self.assertEqual(out1, "val=[REDACTED]")
-            with sec._CRED_CACHE_LOCK:
-                self.assertIn(cred_path, sec._CRED_FILE_CACHE)
+            # Fresh file (< _COARSE_CLOCK_GUARD_NS) is redacted but NOT prematurely cached.
+            with mock.patch.object(sec, "_COARSE_CLOCK_GUARD_NS", 10**12):
+                out0 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
+                self.assertEqual(out0, "val=[REDACTED]")
+                with sec._CRED_CACHE_LOCK:
+                    self.assertNotIn(cred_path, sec._CRED_FILE_CACHE)
 
-            # Second call hits _CRED_FILE_CACHE without opening the file again.
-            orig_open = open
-            opened = []
+            # Once past _COARSE_CLOCK_GUARD_NS, _CRED_FILE_CACHE is populated and hit.
+            with mock.patch.object(sec, "_COARSE_CLOCK_GUARD_NS", 0):
+                out1 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
+                self.assertEqual(out1, "val=[REDACTED]")
+                with sec._CRED_CACHE_LOCK:
+                    self.assertIn(cred_path, sec._CRED_FILE_CACHE)
 
-            def _spy_open(file, *a, **kw):
-                if file == cred_path:
-                    opened.append(file)
-                return orig_open(file, *a, **kw)
+                # Subsequent call hits _CRED_FILE_CACHE without opening the file again.
+                orig_open = open
+                opened = []
 
-            with mock.patch("builtins.open", side_effect=_spy_open):
-                out2 = sec.redact_sensitive_text(f"again={marker}", session_dir=sess)
-            self.assertEqual(out2, "again=[REDACTED]")
-            self.assertEqual(opened, [])
+                def _spy_open(file, *a, **kw):
+                    if file == cred_path:
+                        opened.append(file)
+                    return orig_open(file, *a, **kw)
+
+                with mock.patch("builtins.open", side_effect=_spy_open):
+                    out2 = sec.redact_sensitive_text(f"again={marker}", session_dir=sess)
+                self.assertEqual(out2, "again=[REDACTED]")
+                self.assertEqual(opened, [])
 
     def test_sanitize_prompt_at_paths_caches_and_preserves_security(self):
         from wechatbridge import security as sec
@@ -12972,6 +13191,59 @@ class TestPerfHotpathRegressions(unittest.TestCase):
                 cache.search_top_k(key, [1.0], k=2)
             self.assertEqual(entry["active_readers"], 0)
 
+    def test_vector_cache_upsert_enforces_max_rows_and_evicts(self):
+        from wechatbridge import memory_vector as mv
+
+        dim = 8
+        cache = mv.VectorIndexCache(max_rows=50)
+        key = (os.path.join(self.td.name, "bounded.db"), "turn", "m", dim)
+        entry = cache._entry(key)
+        with entry["lock"]:
+            entry["_loaded"] = True
+
+        for i in range(120):
+            vec = [0.0] * dim
+            vec[i % dim] = 1.0
+            if i == 119:
+                vec = [1.0, 1.0] + [0.0] * (dim - 2)
+            cache.upsert_embedding(key, f"id-{i}", vec)
+
+        self.assertLessEqual(entry["size"], 50)
+        self.assertLessEqual(len(entry["ids"]), 50)
+        self.assertEqual(entry["size"], len(entry["ids"]))
+        self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(entry["ids"])})
+        self.assertNotIn("id-0", entry["id_to_idx"])
+        self.assertIn("id-119", entry["id_to_idx"])
+
+        np_mod = mv._get_np()
+        if np_mod is not None:
+            self.assertIsNotNone(entry["matrix"])
+            self.assertLessEqual(entry["matrix"].shape[0], 50)
+            # Eviction while active_readers > 0 must COW-copy without mutating old view.
+            while len(entry["ids"]) < 50:
+                idx_fill = len(entry["ids"]) + 200
+                cache.upsert_embedding(key, f"id-{idx_fill}", [0.0, 1.0] + [0.0] * (dim - 2))
+            old_mat = entry["matrix"]
+            old_snapshot = old_mat[: entry["size"]].copy()
+            with entry["lock"]:
+                entry["active_readers"] = 1
+            try:
+                cache.upsert_embedding(key, "id-cow-evict", [0.0, 0.0, 1.0] + [0.0] * (dim - 3))
+                self.assertIsNot(entry["matrix"], old_mat)
+                self.assertTrue(np_mod.allclose(old_mat[: len(old_snapshot)], old_snapshot))
+                self.assertLessEqual(entry["matrix"].shape[0], 50)
+            finally:
+                with entry["lock"]:
+                    entry["active_readers"] = 0
+            q_target = [1.0 / math.sqrt(2), 1.0 / math.sqrt(2)] + [0.0] * (dim - 2)
+        else:
+            self.assertEqual(len(entry["_pyvecs"]), len(entry["ids"]))
+            q_target = [1.0 / math.sqrt(2), 1.0 / math.sqrt(2)] + [0.0] * (dim - 2)
+
+        hits = dict(cache.search_top_k(key, q_target, k=5))
+        self.assertIn("id-119", hits)
+        self.assertGreater(hits["id-119"], 0.99)
+
     def test_outbox_append_slice_trim_equivalence(self):
         from wechatbridge import outbox
 
@@ -12991,6 +13263,104 @@ class TestPerfHotpathRegressions(unittest.TestCase):
             outbox._outbox_append(items[-1])
             loaded = outbox._outbox_load()
         self.assertEqual(loaded, ref)
+
+    def test_vector_load_from_db_oldest_first_eviction_order(self):
+        from wechatbridge import memory_embed as me
+        from wechatbridge import memory_store as ms
+        from wechatbridge import memory_vector as mv
+
+        self.addCleanup(ms.close_all_memory_connections)
+        db = os.path.join(self.td.name, "evict_order.db")
+        ms.init_db(db)
+        conn = ms.get_connection(db)
+        dim = 6
+        model = "evict-order-model"
+        key = (os.path.abspath(db), "turn", model, dim)
+
+        def unit(idx):
+            v = [0.0] * dim
+            v[idx] = 1.0
+            return v
+
+        for i in range(4):
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+                "VALUES('turn',?,?,?,?,?)",
+                (f"t{i}", model, dim, me.pack_f32(unit(i), dim), i + 1),
+            )
+        conn.commit()
+        fresh_vec = unit(4)
+
+        def _verify_paths(max_rows, expected_after_load, expected_after_upsert):
+            cache = mv.VectorIndexCache(max_rows=max_rows)
+            cache._load_from_db(key, conn=conn)
+            entry = cache._entry(key)
+            self.assertEqual(entry["ids"], expected_after_load)
+            self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(expected_after_load)})
+
+            cache.upsert_embedding(key, "fresh", fresh_vec)
+            ids = entry["ids"]
+            self.assertIn("t3", ids)
+            self.assertIn("fresh", ids)
+            self.assertNotIn("t0", ids)
+            self.assertEqual(ids, expected_after_upsert)
+            self.assertEqual(entry["size"], len(ids))
+            self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(ids)})
+
+            hits_t3 = dict(cache.search_top_k(key, unit(3), k=10, conn=conn))
+            hits_fresh = dict(cache.search_top_k(key, fresh_vec, k=10, conn=conn))
+            self.assertNotIn("t0", hits_t3)
+            self.assertGreater(hits_t3["t3"], 0.99)
+            self.assertGreater(hits_fresh["fresh"], 0.99)
+
+        _verify_paths(4, ["t0", "t1", "t2", "t3"], ["t1", "t2", "t3", "fresh"])
+        _verify_paths(2, ["t2", "t3"], ["t3", "fresh"])
+        if mv._get_np() is not None:
+            with mock.patch.object(mv, "_get_np", return_value=None):
+                _verify_paths(4, ["t0", "t1", "t2", "t3"], ["t1", "t2", "t3", "fresh"])
+                _verify_paths(2, ["t2", "t3"], ["t3", "fresh"])
+
+    def test_parse_codex_output_unclosed_bracket_linear_time(self):
+        from wechatbridge.codex import _parse_codex_output
+
+        def _make_jsonl(text):
+            return json.dumps({
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": text},
+            })
+
+        _parse_codex_output(_make_jsonl("[abc" * 10), self.td.name)
+        payload = "[abc" * 10000
+        t0 = time.perf_counter()
+        disp, _arts, _tid, failed = _parse_codex_output(_make_jsonl(payload), self.td.name)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(failed)
+        self.assertEqual(disp, payload)
+        self.assertLess(elapsed_ms, 250.0, f"expected linear <250ms, got {elapsed_ms:.2f}ms")
+
+        disp_space, _arts2, _tid2, failed2 = _parse_codex_output(
+            _make_jsonl("see [my doc](file:///tmp/my report.pdf)"), self.td.name
+        )
+        self.assertFalse(failed2)
+        self.assertEqual(disp_space, "see [my doc]")
+
+    def test_parse_grok_output_unclosed_bracket_linear_time(self):
+        from wechatbridge.grok import _parse_grok_output
+
+        _parse_grok_output(json.dumps({"text": "[abc" * 10, "sessionId": ""}), self.td.name)
+        payload = "[abc" * 10000
+        raw = json.dumps({"text": payload, "sessionId": ""})
+        t0 = time.perf_counter()
+        res = _parse_grok_output(raw, self.td.name)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(res.text, payload)
+        self.assertLess(elapsed_ms, 250.0, f"expected linear <250ms, got {elapsed_ms:.2f}ms")
+
+        res_space = _parse_grok_output(
+            json.dumps({"text": "see [my doc](file:///tmp/my report.pdf)", "sessionId": ""}),
+            self.td.name,
+        )
+        self.assertEqual(res_space.text, "see [my doc]")
 
 
 if __name__ == "__main__":

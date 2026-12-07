@@ -219,6 +219,17 @@ def _validate_api_base_url(
     return default_url
 
 
+def _validate_decision_threshold(val: float, raw_env: object = None) -> float:
+    """Validate WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD in [0.05, 0.95]."""
+    if not math.isfinite(val) or not (0.05 <= val <= 0.95):
+        logger.warning(
+            "Invalid WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD=%r, falling back to 0.5",
+            raw_env if raw_env is not None else val,
+        )
+        return 0.5
+    return float(val)
+
+
 def _validate_magpie_url(url: str) -> str:
     """Validate the Magpie base URL (kept signature + behaviour unchanged)."""
     return _validate_api_base_url(
@@ -521,9 +532,14 @@ class AppConfig:
     )
     # Fuzzy-zone LLM rerank (off by default). No effect when embed_provider=none.
     recall_rerank_enabled: bool = _env_bool_memory("WECHATBRIDGE_RECALL_RERANK", False)
-    recall_rerank_model: str = os.getenv(
-        "WECHATBRIDGE_RECALL_RERANK_MODEL", "gemini-flash-lite-latest"
-    ).strip()
+    recall_rerank_model: str = (
+        os.getenv("WECHATBRIDGE_RECALL_RERANK_MODEL", "gemini-decision-1").strip()
+        or "gemini-decision-1"
+    )
+    recall_rerank_decision_threshold: float = _validate_decision_threshold(
+        _env_float("WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD", 0.5),
+        os.getenv("WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD"),
+    )
     # Total recall deadline in seconds; 0 => unlimited (legacy callers pass None).
     recall_timeout_s: float = _env_float("WECHATBRIDGE_RECALL_TIMEOUT_S", 3.0)
     if not math.isfinite(recall_timeout_s) or not (0.5 <= recall_timeout_s <= 30.0):

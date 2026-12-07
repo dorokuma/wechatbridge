@@ -1,2 +1,2 @@
 """WeChatBridge — bridge WeChat messages to agy, Grok Build, Codex, dsh, or pig CLIs."""
-__version__ = "1.19.2"
+__version__ = "1.20.0"
