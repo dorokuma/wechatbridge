@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+import operator
 import os
 import sqlite3
 import threading
@@ -64,11 +65,12 @@ class VectorIndexCache:
             if entry is None and create:
                 entry = {
                     "lock": threading.Lock(), "matrix": None, "size": 0,
-                    "ids": [], "alive": [],
+                    "ids": [], "id_to_idx": {}, "alive": [],
                     # ``_loaded`` is False until _load_from_db has read the FULL
                     # row set. An entry created by an incremental upsert is only
                     # a partial view (oracle O-2 / reviewer #2). ``_pyvecs`` is
-                    # the numpy-free unit-vector snapshot, index-aligned to ids.
+                    # the numpy-free unit-vector snapshot, index-aligned to ids
+                    # (kept empty when numpy is active to avoid boxed float RSS).
                     "_loaded": False, "_pyvecs": [],
                 }
                 self._entries[key] = entry
@@ -105,7 +107,100 @@ class VectorIndexCache:
             (owner_type, model, int(dim), int(fetch_limit)),
         ).fetchall()
         np = _get_np()
-        # rows arrive newest-first; keep that order so truncation keeps newest.
+        d = int(dim)
+        if np is not None:
+            expected_bytes = d * 4
+            db_ids: list[str] = []
+            n = 0
+            db_mat = np.empty((len(rows), d), dtype=np.float32) if rows and d > 0 else None
+            if db_mat is not None:
+                for owner_id, blob in rows:
+                    if blob is None or len(blob) != expected_bytes:
+                        continue
+                    db_mat[n] = np.frombuffer(blob, dtype="<f4")
+                    db_ids.append(str(owner_id))
+                    n += 1
+            if n == 0 or db_mat is None:
+                db_mat = np.zeros((0, d), dtype=np.float32)
+            else:
+                db_mat = db_mat[:n]
+                finite_mask = np.isfinite(db_mat).all(axis=1)
+                norms = np.linalg.norm(db_mat, axis=1)
+                valid_mask = finite_mask & np.isfinite(norms) & (norms >= 1e-12)
+                need_norm = valid_mask & (np.abs(norms - 1.0) > 1e-3)
+                if np.any(need_norm):
+                    db_mat[need_norm] /= norms[need_norm, None]
+                if not np.all(valid_mask):
+                    db_mat = db_mat[valid_mask]
+                    db_ids = [oid for oid, ok in zip(db_ids, valid_mask) if ok]
+
+            entry = self._entry(key)
+            with entry["lock"]:
+                # Pre-load upserts are authoritative: place them first and keep
+                # their newer vectors so stale DB BLOBs never win (oracle #2/#3).
+                pre_size = entry["size"]
+                pre_ids = list(entry.get("ids", [])[:pre_size])
+                pre_mat = entry.get("matrix")
+                pre_pyvecs = list(entry.get("_pyvecs", [])[:pre_size])
+                final_ids: list[str] = []
+                seen: set[str] = set()
+                pre_keep_rows: list = []
+                for idx_pre, oid in enumerate(pre_ids):
+                    if oid in seen:
+                        continue
+                    if pre_mat is not None and idx_pre < pre_mat.shape[0]:
+                        vec_row = pre_mat[idx_pre]
+                    elif idx_pre < len(pre_pyvecs):
+                        vec_row = np.asarray(pre_pyvecs[idx_pre], dtype=np.float32)
+                    else:
+                        continue
+                    seen.add(oid)
+                    final_ids.append(oid)
+                    pre_keep_rows.append(vec_row)
+                if len(final_ids) > self.max_rows:
+                    final_ids = final_ids[: self.max_rows]
+                    pre_keep_rows = pre_keep_rows[: self.max_rows]
+
+                db_keep_idx: list[int] = []
+                rem = self.max_rows - len(final_ids)
+                if rem > 0:
+                    for idx_db, oid in enumerate(db_ids):
+                        if oid in seen:
+                            continue
+                        seen.add(oid)
+                        final_ids.append(oid)
+                        db_keep_idx.append(idx_db)
+                        rem -= 1
+                        if rem <= 0:
+                            break
+
+                limit = len(final_ids)
+                if limit == 0:
+                    matrix = np.zeros((1, d), dtype=np.float32)
+                elif not pre_keep_rows and len(db_keep_idx) == len(db_ids) and db_mat.shape[0] == limit:
+                    matrix = db_mat
+                else:
+                    matrix = np.zeros((limit, d), dtype=np.float32)
+                    offset = 0
+                    if pre_keep_rows:
+                        matrix[: len(pre_keep_rows)] = np.vstack(pre_keep_rows)
+                        offset = len(pre_keep_rows)
+                    if db_keep_idx:
+                        if len(db_keep_idx) == len(db_ids):
+                            matrix[offset:limit] = db_mat
+                        else:
+                            matrix[offset:limit] = db_mat[db_keep_idx]
+
+                entry["matrix"] = matrix
+                entry["size"] = limit
+                entry["ids"] = final_ids
+                entry["id_to_idx"] = {oid: i for i, oid in enumerate(final_ids)}
+                entry["alive"] = [True] * limit
+                entry["_loaded"] = True
+                entry["_pyvecs"] = []
+            return
+
+        # Pure-Python path (numpy unavailable): rows arrive newest-first.
         ids: list[str] = []
         vecs: list[list[float]] = []
         for owner_id, blob in rows:
@@ -126,7 +221,7 @@ class VectorIndexCache:
             pre_vecs = list(entry.get("_pyvecs", []))
             db_ids, db_vecs = ids, vecs
             ids, vecs = [], []
-            seen: set[str] = set()
+            seen = set()
             for oid, vec in zip(pre_ids, pre_vecs):
                 if oid in seen:
                     continue
@@ -144,15 +239,10 @@ class VectorIndexCache:
             limit = min(len(vecs), self.max_rows)
             ids = ids[:limit]
             vecs = vecs[:limit]
-            if np is not None:
-                matrix = np.zeros((max(1, limit), int(dim)), dtype=np.float32)
-                if vecs:
-                    matrix[: min(len(vecs), limit)] = np.asarray(vecs[:limit], dtype=np.float32)
-            else:
-                matrix = None
-            entry["matrix"] = matrix
+            entry["matrix"] = None
             entry["size"] = limit
             entry["ids"] = ids
+            entry["id_to_idx"] = {oid: i for i, oid in enumerate(ids)}
             entry["alive"] = [True] * limit
             entry["_loaded"] = True
             # Keep unit vectors alongside ids for the numpy-free dot-product
@@ -172,24 +262,35 @@ class VectorIndexCache:
             self._load_from_db(key, conn=conn)
         np = _get_np()
         if np is not None:
-            # Snapshot INSIDE the lock; gemm OUTSIDE (oracle O-2).
+            # Zero-copy immutable snapshot reference INSIDE the lock; gemm OUTSIDE.
+            # Writers never mutate rows < size in place (COW on resize/overwrite).
             with entry["lock"]:
                 size = entry["size"]
-                mat = entry["matrix"][:size].copy()
-                ids = list(entry["ids"][:size])
-            if size == 0:
+                mat = entry["matrix"]
+                ids = entry["ids"][:size] if size else []
+            if size == 0 or mat is None or k <= 0:
                 return []
-            scores = mat @ np.asarray(q_vec, dtype=np.float32)
-            order = np.argsort(-scores)[:k]
+            scores = mat[:size] @ np.asarray(q_vec, dtype=np.float32)
+            if size > k:
+                top_idx = np.argpartition(scores, -k)[-k:]
+                order = top_idx[np.argsort(-scores[top_idx])]
+            else:
+                order = np.argsort(-scores)
             return [(ids[int(i)], float(min(1.0, max(-1.0, float(scores[int(i)]))))) for i in order]
         # Pure Python fallback: dot product on a SNAPSHOT of the normalised
         # unit vectors, taken under the lock (no shared list mutation).
         with entry["lock"]:
             ids = list(entry["ids"][: entry["size"]])
             rows = list(entry.get("_pyvecs", [])[: entry["size"]])
+        if not ids or k <= 0:
+            return []
         scored = []
+        mul = operator.mul
+        isfinite = math.isfinite
         for owner_id, vec in zip(ids, rows):
-            score = sum(a * b for a, b in zip(q_vec, vec))
+            score = sum(map(mul, q_vec, vec))
+            if not isfinite(score):
+                continue
             scored.append((owner_id, min(1.0, max(-1.0, score))))
         scored.sort(key=lambda t: -t[1])
         return scored[:k]
@@ -204,28 +305,46 @@ class VectorIndexCache:
         np = _get_np()
         with entry["lock"]:
             ids = entry["ids"]
-            pyvecs = entry["_pyvecs"]  # dict subscript, never getattr(dict)
-            if owner_id in ids:
-                idx = ids.index(owner_id)
-            else:
+            id_to_idx = entry.get("id_to_idx")
+            if id_to_idx is None or len(id_to_idx) != len(ids):
+                id_to_idx = {oid: i for i, oid in enumerate(ids)}
+                entry["id_to_idx"] = id_to_idx
+            idx = id_to_idx.get(owner_id)
+            is_overwrite = idx is not None
+            if not is_overwrite:
                 idx = len(ids)
                 ids.append(owner_id)
-            if idx < len(pyvecs):
-                pyvecs[idx] = unit
+                id_to_idx[owner_id] = idx
+            if np is None:
+                pyvecs = entry["_pyvecs"]  # dict subscript, never getattr(dict)
+                if idx < len(pyvecs):
+                    pyvecs[idx] = unit
+                else:
+                    pyvecs.append(unit)
             else:
-                pyvecs.append(unit)
-            if np is not None:
+                entry["_pyvecs"] = []
                 matrix = entry["matrix"]
+                unit_arr = np.asarray(unit, dtype=np.float32)
                 if matrix is None or idx >= matrix.shape[0]:
-                    # Grow by 1.25x under the lock; never resize in place while
+                    # Grow by 2x under the lock; never resize in place while
                     # another thread might hold a view.
-                    cap = max(64, int((len(ids) * 1.25) + 1))
+                    cap = max(64, int(len(ids) * 2) + 1)
                     new = np.zeros((cap, dim), dtype=np.float32)
                     if matrix is not None and entry["size"]:
                         new[: entry["size"]] = matrix[: entry["size"]]
-                    matrix = new
-                    entry["matrix"] = matrix
-                matrix[idx] = np.asarray(unit, dtype=np.float32)
+                    new[idx] = unit_arr
+                    entry["matrix"] = new
+                elif is_overwrite and idx < entry["size"]:
+                    # Copy-on-Write: allocate a fresh snapshot when overwriting an
+                    # existing visible row so concurrent lock-free readers see a
+                    # consistent matrix.
+                    new = matrix.copy()
+                    new[idx] = unit_arr
+                    entry["matrix"] = new
+                else:
+                    # Append into unused slot >= entry["size"]; readers only slice
+                    # mat[:size], so this write never races with search_top_k.
+                    matrix[idx] = unit_arr
             # size MUST track the appended row in BOTH numpy and pure-Python
             # paths, otherwise the numpy-free dot product zips stale vectors.
             entry["size"] = max(entry["size"], idx + 1)
@@ -242,12 +361,19 @@ def python_cosine_top_k(
     q_vec: list[float], owner_ids: list[str], blobs: list[bytes], dim: int, k: int = 16
 ) -> list[tuple[str, float]]:
     """Bounded pure-Python cosine over an explicit candidate pool."""
+    if not owner_ids or k <= 0:
+        return []
     scored: list[tuple[str, float]] = []
+    mul = operator.mul
+    unpack = embed.unpack_f32_fast
+    isfinite = math.isfinite
     for owner_id, blob in zip(owner_ids, blobs):
-        vec = embed.unpack_f32(blob, dim)
+        vec = unpack(blob, dim)
         if vec is None:
             continue
-        score = sum(a * b for a, b in zip(q_vec, vec))
+        score = sum(map(mul, q_vec, vec))
+        if not isfinite(score):
+            continue
         scored.append((str(owner_id), min(1.0, max(-1.0, score))))
     scored.sort(key=lambda t: -t[1])
     return scored[:k]

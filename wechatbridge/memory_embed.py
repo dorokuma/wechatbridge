@@ -106,6 +106,20 @@ def unpack_f32(blob: bytes, dim: int) -> list[float] | None:
         return None
 
 
+def unpack_f32_fast(blob: bytes, dim: int) -> tuple[float, ...] | None:
+    """Fast read-only unpack of a pre-normalised float32 BLOB (no re-normalise).
+
+    Callers MUST check ``math.isfinite(score)`` after computing the dot product.
+    """
+    try:
+        d = int(dim)
+        if d <= 0 or len(blob) != d * 4:
+            return None
+        return struct.unpack_from(f"<{d}f", blob)
+    except (struct.error, ValueError, TypeError):
+        return None
+
+
 @runtime_checkable
 class Embedder(Protocol):
     model_id: str

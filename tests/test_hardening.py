@@ -10586,7 +10586,12 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
         self.assertIn("old", hits2)
         self.assertIn("new2", hits2)
         entry = cache._entry(key)
-        self.assertEqual(len(entry["ids"]), len(entry["_pyvecs"]))
+        if self.mv._get_np() is None:
+            self.assertEqual(len(entry["ids"]), len(entry["_pyvecs"]))
+        else:
+            self.assertEqual(entry["_pyvecs"], [])
+            self.assertIsNotNone(entry["matrix"])
+            self.assertGreaterEqual(entry["matrix"].shape[0], entry["size"])
         self.assertEqual(entry["size"], len(entry["ids"]))
 
     def test_rerank_batch_body_has_no_model_key_and_valid_json(self):
@@ -12607,6 +12612,239 @@ class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
         self.assertIn("蓝方案", adj_full_terms)
         self.assertTrue(body_tris.isdisjoint(adj_full_terms))
         self.assertTrue(body2_tris.isdisjoint(adj_full_terms))
+
+
+class TestPerfHotpathRegressions(unittest.TestCase):
+    """Regression tests for the 6 core hotpath optimisations."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+
+    def test_cred_file_cache_populated_by_redact_sensitive_text(self):
+        from wechatbridge import security as sec
+
+        host_home = os.path.join(self.td.name, "host")
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, exist_ok=True)
+        os.makedirs(os.path.join(host_home, ".pig", "agent"), exist_ok=True)
+        cred_path = os.path.join(host_home, ".pig", "agent", "auth.json")
+        marker = "cache-populate-" + "fixture-9999"
+        with open(cred_path, "w", encoding="utf-8") as f:
+            f.write(marker)
+
+        with sec._CRED_CACHE_LOCK:
+            sec._CRED_FILE_CACHE.clear()
+
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home, "HOME": host_home}), \
+             mock.patch.object(sec, "host_dsh_home", return_value=os.path.join(self.td.name, "dsh_h")), \
+             mock.patch.object(sec.config, "dsh_state_dir", os.path.join(self.td.name, "dsh_s")):
+            out1 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
+            self.assertEqual(out1, "val=[REDACTED]")
+            with sec._CRED_CACHE_LOCK:
+                self.assertIn(cred_path, sec._CRED_FILE_CACHE)
+
+            # Second call hits _CRED_FILE_CACHE without opening the file again.
+            orig_open = open
+            opened = []
+
+            def _spy_open(file, *a, **kw):
+                if file == cred_path:
+                    opened.append(file)
+                return orig_open(file, *a, **kw)
+
+            with mock.patch("builtins.open", side_effect=_spy_open):
+                out2 = sec.redact_sensitive_text(f"again={marker}", session_dir=sess)
+            self.assertEqual(out2, "again=[REDACTED]")
+            self.assertEqual(opened, [])
+
+    def test_sanitize_prompt_at_paths_caches_and_preserves_security(self):
+        from wechatbridge import security as sec
+
+        host_home = os.path.join(self.td.name, "host")
+        sess = os.path.join(self.td.name, "sess")
+        out_dir = os.path.join(self.td.name, "outside")
+        os.makedirs(os.path.join(host_home, ".grok"), exist_ok=True)
+        os.makedirs(sess, exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
+
+        payload = "copy-payload-" + "123456"
+        with open(os.path.join(host_home, ".grok", "auth.json"), "w", encoding="utf-8") as f:
+            f.write(payload)
+        with open(os.path.join(sess, "ok.txt"), "w", encoding="utf-8") as f:
+            f.write("benign content")
+        with open(os.path.join(sess, "leak.txt"), "w", encoding="utf-8") as f:
+            f.write(f"embedded {payload}")
+        outside_file = os.path.join(out_dir, "ext.txt")
+        with open(outside_file, "w", encoding="utf-8") as f:
+            f.write("ext")
+        os.symlink(outside_file, os.path.join(sess, "esc_link.txt"))
+        os.link(outside_file, os.path.join(sess, "hard_link.txt"))
+
+        prompt = (
+            " ".join(["@ok.txt"] * 10)
+            + " @leak.txt @leak.txt @esc_link.txt @hard_link.txt @prefs.json "
+            + f"@{outside_file} user@example.com"
+        )
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home, "HOME": host_home}), \
+             mock.patch.object(sec, "host_dsh_home", return_value=os.path.join(self.td.name, "dsh_h")), \
+             mock.patch.object(sec.config, "dsh_state_dir", os.path.join(self.td.name, "dsh_s")):
+            collect_calls = 0
+            orig_collect = sec._collect_secret_file_paths
+
+            def _spy_collect(sr):
+                nonlocal collect_calls
+                collect_calls += 1
+                return orig_collect(sr)
+
+            with mock.patch.object(sec, "_collect_secret_file_paths", side_effect=_spy_collect):
+                res = sec._sanitize_prompt_at_paths(prompt, sess)
+
+        self.assertLessEqual(collect_calls, 1)
+        self.assertEqual(res.count("@ok.txt"), 10)
+        self.assertIn("user@example.com", res)
+        self.assertNotIn("@leak.txt", res)
+        self.assertNotIn("@esc_link.txt", res)
+        self.assertNotIn("@hard_link.txt", res)
+        self.assertNotIn("@prefs.json", res)
+        self.assertNotIn(outside_file, res)
+        self.assertGreaterEqual(res.count("[blocked-path]"), 6)
+
+    def test_ref_index_jsonl_append_compact_tail_corrupt_and_batch(self):
+        from wechatbridge import config as cfg_mod
+        from wechatbridge import message_flow as mf
+        from wechatbridge import ref_index as ri
+
+        ri.clear_ref_index_cache()
+        self.addCleanup(ri.clear_ref_index_cache)
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, mode=0o700, exist_ok=True)
+        with mock.patch.object(
+            cfg_mod, "_instance_data_dir_for",
+            lambda inst: os.path.join(self.td.name, "data", inst),
+        ), \
+             mock.patch.object(cfg_mod.config, "instance", "perf-ri"), \
+             mock.patch("wechatbridge.main.get_session_dir", lambda: sess), \
+             mock.patch("wechatbridge.ref_index._orig_get_session_dir", lambda: sess), \
+             mock.patch.object(ri, "_COMPACT_APPEND_THRESHOLD", 4):
+            idx_path = cfg_mod.config.instance_path("ref_index")
+            # First write creates snapshot line; next two append JSONL lines.
+            self.assertTrue(ri.record_ref_message("m1", "one"))
+            self.assertTrue(ri.record_ref_message("m2", "two"))
+            self.assertTrue(ri.record_ref_message("m3", "three"))
+            with open(idx_path, "rb") as f:
+                lines_before = f.read().splitlines()
+            self.assertEqual(len(lines_before), 3)
+            self.assertEqual(json.loads(lines_before[0])["version"], 1)
+            self.assertEqual(json.loads(lines_before[1]), ["m2", "two"])
+
+            # Simulate crash/power-loss truncated trailing line (including partial UTF-8).
+            with open(idx_path, "ab") as f:
+                f.write(b'["m_bad","\xe4\xb8')
+            ri.clear_ref_index_cache()
+            self.assertEqual(ri.lookup_ref_message("m1"), "one")
+            self.assertEqual(ri.lookup_ref_message("m2"), "two")
+            self.assertEqual(ri.lookup_ref_message("m3"), "three")
+            self.assertEqual(ri.lookup_ref_message("m_bad"), "")
+
+            # Batch record triggers compaction (since trailing line was unclean) and heals tail.
+            self.assertTrue(ri.record_ref_messages([("m4", "four"), ("m5", "five")]))
+            with open(idx_path, "rb") as f:
+                healed_lines = f.read().splitlines()
+            self.assertEqual(len(healed_lines), 1)
+            snap = json.loads(healed_lines[0])
+            self.assertEqual(snap["entries"], [["m1", "one"], ["m2", "two"], ["m3", "three"], ["m4", "four"], ["m5", "five"]])
+
+            # _record_inbound_ref_ids records both top message_id and item msg_id in one batch call.
+            sample_msg = {
+                "message_id": "top-1",
+                "item_list": [{"type": 1, "msg_id": "item-1", "text_item": {"text": "hello"}}],
+            }
+            sample_parts = mf._extract_msg_parts(sample_msg)
+            with mock.patch.object(mf, "record_ref_messages", wraps=ri.record_ref_messages) as spy_batch:
+                mf._record_inbound_ref_ids(sample_msg, sample_parts)
+            self.assertEqual(spy_batch.call_count, 1)
+            self.assertEqual(ri.lookup_ref_message("top-1"), "hello")
+            self.assertEqual(ri.lookup_ref_message("item-1"), "hello")
+
+    def test_probe_fts5_trigram_caches_positive_result(self):
+        from wechatbridge import memory_store as ms
+
+        orig_avail = ms._FTS_TRIGRAM_AVAILABLE
+        orig_warned = ms._fts_warned
+        self.addCleanup(lambda: setattr(ms, "_FTS_TRIGRAM_AVAILABLE", orig_avail))
+        self.addCleanup(lambda: setattr(ms, "_fts_warned", orig_warned))
+        ms._FTS_TRIGRAM_AVAILABLE = None
+        first = ms.probe_fts5_trigram()
+        if not first:
+            self.skipTest("FTS5 trigram unavailable in this SQLite build")
+        with mock.patch.object(ms.sqlite3, "connect", side_effect=AssertionError("probe should be cached")):
+            self.assertTrue(ms.probe_fts5_trigram())
+
+    def test_vector_cow_overwrite_argpartition_and_unpack_fast(self):
+        import struct
+        from wechatbridge import memory_embed as me
+        from wechatbridge import memory_vector as mv
+
+        dim = 8
+        cache = mv.VectorIndexCache(max_rows=128)
+        key = (os.path.join(self.td.name, "cow.db"), "turn", "m", dim)
+        entry = cache._entry(key)
+        with entry["lock"]:
+            entry["_loaded"] = True
+
+        for i in range(10):
+            v = [0.0] * dim
+            v[i % dim] = 1.0
+            cache.upsert_embedding(key, f"id-{i}", v)
+        self.assertEqual(entry["id_to_idx"]["id-0"], 0)
+        np_mod = mv._get_np()
+        if np_mod is not None:
+            self.assertEqual(entry["_pyvecs"], [])
+            mat_before = entry["matrix"]
+            # Overwriting an existing id allocates a new matrix (COW).
+            cache.upsert_embedding(key, "id-0", [0.0, 1.0] + [0.0] * (dim - 2))
+            self.assertIsNot(entry["matrix"], mat_before)
+            self.assertAlmostEqual(float(mat_before[0, 0]), 1.0, places=5)
+            hits = cache.search_top_k(key, [0.0, 1.0] + [0.0] * (dim - 2), k=3)
+            self.assertEqual(len(hits), 3)
+            self.assertGreater(hits[0][1], 0.99)
+
+        # unpack_f32_fast + python_cosine_top_k reject corrupt NaN/wrong-len blobs
+        good_blob = me.pack_f32([1.0, 0.0, 0.0, 0.0], 4)
+        nan_blob = struct.pack("<4f", float("nan"), 0.0, 0.0, 0.0)
+        bad_len = b"\x00\x01"
+        self.assertIsNotNone(me.unpack_f32_fast(good_blob, 4))
+        self.assertIsNone(me.unpack_f32_fast(bad_len, 4))
+        py_hits = mv.python_cosine_top_k(
+            [1.0, 0.0, 0.0, 0.0],
+            ["good", "nan", "bad"],
+            [good_blob, nan_blob, bad_len],
+            4,
+            k=2,
+        )
+        self.assertEqual([oid for oid, _ in py_hits], ["good"])
+        self.assertAlmostEqual(py_hits[0][1], 1.0, places=5)
+
+    def test_outbox_append_slice_trim_equivalence(self):
+        from wechatbridge import outbox
+
+        path = os.path.join(self.td.name, "pending.json")
+        items = [{"kind": "text", "text": f"msg-{i}-" + ("中" * 80)} for i in range(15)]
+        # Reference greedy trim matching exact old loop semantics.
+        ref = list(items)
+        max_bytes = 1800
+        while len(ref) > 1 and len(json.dumps(ref, ensure_ascii=False).encode("utf-8")) > max_bytes:
+            ref.pop(0)
+
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(items[:-1], f, ensure_ascii=False)
+        with mock.patch.object(outbox.config, "pending_reply_path", path), \
+             mock.patch.object(outbox.config, "pending_reply_max_items", 100), \
+             mock.patch.object(outbox.config, "pending_reply_max_bytes", max_bytes):
+            outbox._outbox_append(items[-1])
+            loaded = outbox._outbox_load()
+        self.assertEqual(loaded, ref)
 
 
 if __name__ == "__main__":

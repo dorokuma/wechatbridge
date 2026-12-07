@@ -55,6 +55,9 @@ _MAX_SNIPPET_REPLY_BYTES = 320
 _PUNCT_RE = re.compile(r"[^\w\u4e00-\u9fff]+", re.UNICODE)
 _CHUNK_RE = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z0-9]+")
 _ASCII_RE = re.compile(r"[A-Za-z0-9]+")
+_AT_NOISE_RE = re.compile(r"@[^\s]+")
+_URL_NOISE_RE = re.compile(r"https?://\S+")
+_REF_BLOCK_RE = re.compile(r"^\[引用消息\].*?(?=\n\n|\Z)", re.S | re.M)
 
 # Pure meta-dialogue prefixes/hedges. Replaced by a SPACE (never deleted
 # outright) so two CJK runs cannot glue into a bogus cross-boundary trigram.
@@ -153,9 +156,9 @@ def _strip_noise(text: str) -> str:
     """Strip @paths, URLs and composed prompt scaffolding from user text."""
     if not text:
         return ""
-    s = re.sub(r"@[^\s]+", " ", text)
-    s = re.sub(r"https?://\S+", " ", s)
-    s = re.sub(r"^\[引用消息\].*?(?=\n\n|\Z)", " ", s, flags=re.S | re.M)
+    s = _AT_NOISE_RE.sub(" ", text)
+    s = _URL_NOISE_RE.sub(" ", s)
+    s = _REF_BLOCK_RE.sub(" ", s)
     for scaffold in ("请描述这张图片的内容", "请分析这个文件", "请描述图片", "请分析文件"):
         s = s.replace(scaffold, " ")
     return s.strip()
