@@ -139,15 +139,18 @@ class VectorIndexCache:
 
             entry = self._entry(key)
             with entry["lock"]:
-                # Pre-load upserts are authoritative: place them first and keep
-                # their newer vectors so stale DB BLOBs never win (oracle #2/#3).
+                # Pre-load upserts are authoritative: keep their newer vectors
+                # so stale DB BLOBs never win (oracle #2/#3), and store rows in
+                # oldest->newest order (DB rows reversed oldest->newest first,
+                # pre-load upserts in write order after) so index 0 is always
+                # oldest and matches upsert_embedding's eviction (oracle #1).
                 pre_size = entry["size"]
                 pre_ids = list(entry.get("ids", [])[:pre_size])
                 pre_mat = entry.get("matrix")
                 pre_pyvecs = list(entry.get("_pyvecs", [])[:pre_size])
-                final_ids: list[str] = []
-                seen: set[str] = set()
+                pre_keep_ids: list[str] = []
                 pre_keep_rows: list = []
+                seen: set[str] = set()
                 for idx_pre, oid in enumerate(pre_ids):
                     if oid in seen:
                         continue
@@ -158,41 +161,43 @@ class VectorIndexCache:
                     else:
                         continue
                     seen.add(oid)
-                    final_ids.append(oid)
+                    pre_keep_ids.append(oid)
                     pre_keep_rows.append(vec_row)
-                if len(final_ids) > self.max_rows:
-                    final_ids = final_ids[: self.max_rows]
-                    pre_keep_rows = pre_keep_rows[: self.max_rows]
+                if len(pre_keep_ids) > self.max_rows:
+                    pre_keep_ids = pre_keep_ids[-self.max_rows :]
+                    pre_keep_rows = pre_keep_rows[-self.max_rows :]
 
+                db_keep_ids: list[str] = []
                 db_keep_idx: list[int] = []
-                rem = self.max_rows - len(final_ids)
+                rem = self.max_rows - len(pre_keep_ids)
                 if rem > 0:
                     for idx_db, oid in enumerate(db_ids):
                         if oid in seen:
                             continue
                         seen.add(oid)
-                        final_ids.append(oid)
+                        db_keep_ids.append(oid)
                         db_keep_idx.append(idx_db)
                         rem -= 1
                         if rem <= 0:
                             break
+                db_keep_ids.reverse()
+                db_keep_idx.reverse()
 
+                final_ids = db_keep_ids + pre_keep_ids
                 limit = len(final_ids)
                 if limit == 0:
                     matrix = np.zeros((1, d), dtype=np.float32)
-                elif not pre_keep_rows and len(db_keep_idx) == len(db_ids) and db_mat.shape[0] == limit:
-                    matrix = db_mat
                 else:
                     matrix = np.zeros((limit, d), dtype=np.float32)
                     offset = 0
-                    if pre_keep_rows:
-                        matrix[: len(pre_keep_rows)] = np.vstack(pre_keep_rows)
-                        offset = len(pre_keep_rows)
                     if db_keep_idx:
-                        if len(db_keep_idx) == len(db_ids):
-                            matrix[offset:limit] = db_mat
+                        if len(db_keep_idx) == len(db_ids) and db_mat.shape[0] == len(db_keep_idx):
+                            matrix[: len(db_keep_idx)] = db_mat[::-1]
                         else:
-                            matrix[offset:limit] = db_mat[db_keep_idx]
+                            matrix[: len(db_keep_idx)] = db_mat[db_keep_idx]
+                        offset = len(db_keep_idx)
+                    if pre_keep_rows:
+                        matrix[offset:limit] = np.vstack(pre_keep_rows)
 
                 entry["matrix"] = matrix
                 entry["size"] = limit
@@ -218,30 +223,48 @@ class VectorIndexCache:
             # BLOB for an id that was updated (and upserted) while fetchall was
             # in flight. Overwrite the snapshot entry for any such id so the
             # newer in-memory vector wins (oracle finding 3). Pre-loaded ids
-            # are ALSO placed first so truncation evicts the oldest DB rows,
-            # never a just-upserted row (oracle finding 2).
-            pre_ids = list(entry.get("ids", []))
-            pre_vecs = list(entry.get("_pyvecs", []))
+            # are ALSO kept with priority so truncation evicts the oldest DB
+            # rows, never a just-upserted row (oracle finding 2). Store rows in
+            # oldest->newest order (reversed DB rows first, pre-load upserts in
+            # write order after) so index 0 is always oldest (oracle #1).
+            pre_size = entry["size"]
+            pre_ids = list(entry.get("ids", [])[:pre_size])
+            pre_vecs = list(entry.get("_pyvecs", [])[:pre_size])
             db_ids, db_vecs = ids, vecs
-            ids, vecs = [], []
+            pre_keep_ids: list[str] = []
+            pre_keep_vecs: list[list[float]] = []
             seen = set()
             for oid, vec in zip(pre_ids, pre_vecs):
                 if oid in seen:
                     continue
                 seen.add(oid)
-                ids.append(oid)
-                vecs.append(vec)
-            for oid, vec in zip(db_ids, db_vecs):
-                if oid in seen:
-                    # Stale DB snapshot for an id whose newer vector was
-                    # upserted before load: keep the upserted value.
-                    continue
-                seen.add(oid)
-                ids.append(oid)
-                vecs.append(vec)
-            limit = min(len(vecs), self.max_rows)
-            ids = ids[:limit]
-            vecs = vecs[:limit]
+                pre_keep_ids.append(oid)
+                pre_keep_vecs.append(vec)
+            if len(pre_keep_ids) > self.max_rows:
+                pre_keep_ids = pre_keep_ids[-self.max_rows :]
+                pre_keep_vecs = pre_keep_vecs[-self.max_rows :]
+
+            db_keep_ids: list[str] = []
+            db_keep_vecs: list[list[float]] = []
+            rem = self.max_rows - len(pre_keep_ids)
+            if rem > 0:
+                for oid, vec in zip(db_ids, db_vecs):
+                    if oid in seen:
+                        # Stale DB snapshot for an id whose newer vector was
+                        # upserted before load: keep the upserted value.
+                        continue
+                    seen.add(oid)
+                    db_keep_ids.append(oid)
+                    db_keep_vecs.append(vec)
+                    rem -= 1
+                    if rem <= 0:
+                        break
+            db_keep_ids.reverse()
+            db_keep_vecs.reverse()
+
+            ids = db_keep_ids + pre_keep_ids
+            vecs = db_keep_vecs + pre_keep_vecs
+            limit = len(vecs)
             entry["matrix"] = None
             entry["size"] = limit
             entry["ids"] = ids

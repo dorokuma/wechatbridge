@@ -726,6 +726,30 @@ class TestGrokSessionScanArtifacts(unittest.TestCase):
             )
             self.assertEqual(merged, [("a.pdf", p)])
 
+    def test_scan_skips_inbound_images_and_files_dirs_beyond_200_files(self):
+        from wechatbridge.grok import _scan_grok_session_artifacts
+
+        with tempfile.TemporaryDirectory() as session_dir:
+            images_dir = os.path.join(session_dir, "images")
+            files_dir = os.path.join(session_dir, "files")
+            os.makedirs(images_dir)
+            os.makedirs(files_dir)
+            for i in range(250):
+                with open(os.path.join(images_dir, f"in_{i:03d}.png"), "wb") as f:
+                    f.write(b"\x89PNG\r\n")
+            for i in range(10):
+                with open(os.path.join(files_dir, f"in_{i:02d}.txt"), "wb") as f:
+                    f.write(b"x")
+            out_pdf = os.path.join(session_dir, "report.pdf")
+            with open(out_pdf, "wb") as f:
+                f.write(b"%PDF-1.4")
+
+            arts = _scan_grok_session_artifacts(session_dir, since=time.time() - 10)
+            paths = {p for _, p in arts}
+            self.assertIn(os.path.realpath(out_pdf), paths)
+            self.assertFalse(any(os.path.realpath(images_dir) in p for p in paths))
+            self.assertFalse(any(os.path.realpath(files_dir) in p for p in paths))
+
 
 class TestGrokAuthPassthrough(unittest.TestCase):
     def test_apply_reinjects_xai_key(self):
@@ -12825,32 +12849,33 @@ class TestPerfHotpathRegressions(unittest.TestCase):
         with mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home, "HOME": host_home}), \
              mock.patch.object(sec, "host_dsh_home", return_value=os.path.join(self.td.name, "dsh_h")), \
              mock.patch.object(sec.config, "dsh_state_dir", os.path.join(self.td.name, "dsh_s")):
-            # Fresh file (<20 ms) is redacted but NOT prematurely cached.
-            out0 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
-            self.assertEqual(out0, "val=[REDACTED]")
-            with sec._CRED_CACHE_LOCK:
-                self.assertNotIn(cred_path, sec._CRED_FILE_CACHE)
+            # Fresh file (< _COARSE_CLOCK_GUARD_NS) is redacted but NOT prematurely cached.
+            with mock.patch.object(sec, "_COARSE_CLOCK_GUARD_NS", 10**12):
+                out0 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
+                self.assertEqual(out0, "val=[REDACTED]")
+                with sec._CRED_CACHE_LOCK:
+                    self.assertNotIn(cred_path, sec._CRED_FILE_CACHE)
 
-            # Once past _COARSE_CLOCK_GUARD_NS, _CRED_FILE_CACHE is populated.
-            time.sleep(0.03)
-            out1 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
-            self.assertEqual(out1, "val=[REDACTED]")
-            with sec._CRED_CACHE_LOCK:
-                self.assertIn(cred_path, sec._CRED_FILE_CACHE)
+            # Once past _COARSE_CLOCK_GUARD_NS, _CRED_FILE_CACHE is populated and hit.
+            with mock.patch.object(sec, "_COARSE_CLOCK_GUARD_NS", 0):
+                out1 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
+                self.assertEqual(out1, "val=[REDACTED]")
+                with sec._CRED_CACHE_LOCK:
+                    self.assertIn(cred_path, sec._CRED_FILE_CACHE)
 
-            # Subsequent call hits _CRED_FILE_CACHE without opening the file again.
-            orig_open = open
-            opened = []
+                # Subsequent call hits _CRED_FILE_CACHE without opening the file again.
+                orig_open = open
+                opened = []
 
-            def _spy_open(file, *a, **kw):
-                if file == cred_path:
-                    opened.append(file)
-                return orig_open(file, *a, **kw)
+                def _spy_open(file, *a, **kw):
+                    if file == cred_path:
+                        opened.append(file)
+                    return orig_open(file, *a, **kw)
 
-            with mock.patch("builtins.open", side_effect=_spy_open):
-                out2 = sec.redact_sensitive_text(f"again={marker}", session_dir=sess)
-            self.assertEqual(out2, "again=[REDACTED]")
-            self.assertEqual(opened, [])
+                with mock.patch("builtins.open", side_effect=_spy_open):
+                    out2 = sec.redact_sensitive_text(f"again={marker}", session_dir=sess)
+                self.assertEqual(out2, "again=[REDACTED]")
+                self.assertEqual(opened, [])
 
     def test_sanitize_prompt_at_paths_caches_and_preserves_security(self):
         from wechatbridge import security as sec
@@ -13238,6 +13263,104 @@ class TestPerfHotpathRegressions(unittest.TestCase):
             outbox._outbox_append(items[-1])
             loaded = outbox._outbox_load()
         self.assertEqual(loaded, ref)
+
+    def test_vector_load_from_db_oldest_first_eviction_order(self):
+        from wechatbridge import memory_embed as me
+        from wechatbridge import memory_store as ms
+        from wechatbridge import memory_vector as mv
+
+        self.addCleanup(ms.close_all_memory_connections)
+        db = os.path.join(self.td.name, "evict_order.db")
+        ms.init_db(db)
+        conn = ms.get_connection(db)
+        dim = 6
+        model = "evict-order-model"
+        key = (os.path.abspath(db), "turn", model, dim)
+
+        def unit(idx):
+            v = [0.0] * dim
+            v[idx] = 1.0
+            return v
+
+        for i in range(4):
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+                "VALUES('turn',?,?,?,?,?)",
+                (f"t{i}", model, dim, me.pack_f32(unit(i), dim), i + 1),
+            )
+        conn.commit()
+        fresh_vec = unit(4)
+
+        def _verify_paths(max_rows, expected_after_load, expected_after_upsert):
+            cache = mv.VectorIndexCache(max_rows=max_rows)
+            cache._load_from_db(key, conn=conn)
+            entry = cache._entry(key)
+            self.assertEqual(entry["ids"], expected_after_load)
+            self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(expected_after_load)})
+
+            cache.upsert_embedding(key, "fresh", fresh_vec)
+            ids = entry["ids"]
+            self.assertIn("t3", ids)
+            self.assertIn("fresh", ids)
+            self.assertNotIn("t0", ids)
+            self.assertEqual(ids, expected_after_upsert)
+            self.assertEqual(entry["size"], len(ids))
+            self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(ids)})
+
+            hits_t3 = dict(cache.search_top_k(key, unit(3), k=10, conn=conn))
+            hits_fresh = dict(cache.search_top_k(key, fresh_vec, k=10, conn=conn))
+            self.assertNotIn("t0", hits_t3)
+            self.assertGreater(hits_t3["t3"], 0.99)
+            self.assertGreater(hits_fresh["fresh"], 0.99)
+
+        _verify_paths(4, ["t0", "t1", "t2", "t3"], ["t1", "t2", "t3", "fresh"])
+        _verify_paths(2, ["t2", "t3"], ["t3", "fresh"])
+        if mv._get_np() is not None:
+            with mock.patch.object(mv, "_get_np", return_value=None):
+                _verify_paths(4, ["t0", "t1", "t2", "t3"], ["t1", "t2", "t3", "fresh"])
+                _verify_paths(2, ["t2", "t3"], ["t3", "fresh"])
+
+    def test_parse_codex_output_unclosed_bracket_linear_time(self):
+        from wechatbridge.codex import _parse_codex_output
+
+        def _make_jsonl(text):
+            return json.dumps({
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": text},
+            })
+
+        _parse_codex_output(_make_jsonl("[abc" * 10), self.td.name)
+        payload = "[abc" * 10000
+        t0 = time.perf_counter()
+        disp, _arts, _tid, failed = _parse_codex_output(_make_jsonl(payload), self.td.name)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(failed)
+        self.assertEqual(disp, payload)
+        self.assertLess(elapsed_ms, 250.0, f"expected linear <250ms, got {elapsed_ms:.2f}ms")
+
+        disp_space, _arts2, _tid2, failed2 = _parse_codex_output(
+            _make_jsonl("see [my doc](file:///tmp/my report.pdf)"), self.td.name
+        )
+        self.assertFalse(failed2)
+        self.assertEqual(disp_space, "see [my doc]")
+
+    def test_parse_grok_output_unclosed_bracket_linear_time(self):
+        from wechatbridge.grok import _parse_grok_output
+
+        _parse_grok_output(json.dumps({"text": "[abc" * 10, "sessionId": ""}), self.td.name)
+        payload = "[abc" * 10000
+        raw = json.dumps({"text": payload, "sessionId": ""})
+        t0 = time.perf_counter()
+        res = _parse_grok_output(raw, self.td.name)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(res.text, payload)
+        self.assertLess(elapsed_ms, 250.0, f"expected linear <250ms, got {elapsed_ms:.2f}ms")
+
+        res_space = _parse_grok_output(
+            json.dumps({"text": "see [my doc](file:///tmp/my report.pdf)", "sessionId": ""}),
+            self.td.name,
+        )
+        self.assertEqual(res_space.text, "see [my doc]")
 
 
 if __name__ == "__main__":

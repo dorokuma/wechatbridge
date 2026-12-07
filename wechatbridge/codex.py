@@ -667,7 +667,7 @@ def _parse_codex_output_ex(
         last,
     )
     last = re.sub(
-        r"\[([^\]]+)\]\(file:///[^)]+\)",
+        r"\[([^\[\]]+)\]\(file:///[^)]+\)",
         r"[\1]",
         last,
     )

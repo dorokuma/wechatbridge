@@ -103,7 +103,7 @@ _MD_FILE_LINK_EXTRACT_RE = re.compile(
 
 
 _FILE_URI_LINK_STRIP_RE = re.compile(
-    r"\[([^\]]+)\]\(file:///[^)]+\)"
+    r"\[([^\[\]]+)\]\(file:///[^)]+\)"
 )
 
 
