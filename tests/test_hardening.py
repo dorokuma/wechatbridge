@@ -12802,13 +12802,25 @@ class TestPerfHotpathRegressions(unittest.TestCase):
         if np_mod is not None:
             self.assertEqual(entry["_pyvecs"], [])
             mat_before = entry["matrix"]
-            # Overwriting an existing id allocates a new matrix (COW).
+            # With active_readers == 0, overwriting an existing id updates in place.
             cache.upsert_embedding(key, "id-0", [0.0, 1.0] + [0.0] * (dim - 2))
-            self.assertIsNot(entry["matrix"], mat_before)
-            self.assertAlmostEqual(float(mat_before[0, 0]), 1.0, places=5)
-            hits = cache.search_top_k(key, [0.0, 1.0] + [0.0] * (dim - 2), k=3)
+            self.assertIs(entry["matrix"], mat_before)
+            self.assertAlmostEqual(float(mat_before[0, 1]), 1.0, places=5)
+            # With active_readers > 0, overwriting allocates a new matrix (COW).
+            with entry["lock"]:
+                entry["active_readers"] = 1
+            try:
+                cache.upsert_embedding(key, "id-0", [1.0, 0.0] + [0.0] * (dim - 2))
+                self.assertIsNot(entry["matrix"], mat_before)
+                self.assertAlmostEqual(float(mat_before[0, 1]), 1.0, places=5)
+                self.assertAlmostEqual(float(entry["matrix"][0, 0]), 1.0, places=5)
+            finally:
+                with entry["lock"]:
+                    entry["active_readers"] = 0
+            hits = cache.search_top_k(key, [1.0] + [0.0] * (dim - 1), k=3)
             self.assertEqual(len(hits), 3)
             self.assertGreater(hits[0][1], 0.99)
+            self.assertEqual(entry["active_readers"], 0)
 
         # unpack_f32_fast + python_cosine_top_k reject corrupt NaN/wrong-len blobs
         good_blob = me.pack_f32([1.0, 0.0, 0.0, 0.0], 4)
@@ -12825,6 +12837,140 @@ class TestPerfHotpathRegressions(unittest.TestCase):
         )
         self.assertEqual([oid for oid, _ in py_hits], ["good"])
         self.assertAlmostEqual(py_hits[0][1], 1.0, places=5)
+
+    def test_vector_concurrent_overwrite_vs_search(self):
+        from wechatbridge import memory_vector as mv
+
+        dim = 64
+        half = dim // 2
+        cache = mv.VectorIndexCache(max_rows=128)
+        key = (os.path.join(self.td.name, "conc_ow.db"), "turn", "m", dim)
+        entry = cache._entry(key)
+        with entry["lock"]:
+            entry["_loaded"] = True
+
+        # Disjoint-half boundary vectors: both have exact cosine sqrt(0.5) with
+        # q_diag, so any torn half-copy produces ~0.0 or ~1.0 (clamped) instead.
+        vec_a = [1.0] * half + [0.0] * half
+        vec_b = [0.0] * half + [1.0] * half
+        decoy = [1.0, -1.0] * half  # orthogonal to q_diag (score == 0.0)
+        q_diag = [1.0 / math.sqrt(dim)] * dim
+        expected_score = math.sqrt(0.5)
+
+        cache.upsert_embedding(key, "target", vec_a)
+        for i in range(9):
+            cache.upsert_embedding(key, f"decoy-{i}", decoy)
+
+        errors = []
+        stop = threading.Event()
+        start_barrier = threading.Barrier(6)
+
+        def writer(offset: int):
+            try:
+                start_barrier.wait(5)
+                for step in range(400):
+                    if stop.is_set():
+                        break
+                    vec = vec_a if (step + offset) % 2 == 0 else vec_b
+                    cache.upsert_embedding(key, "target", vec)
+            except Exception as e:
+                errors.append(e)
+                stop.set()
+
+        def reader():
+            try:
+                start_barrier.wait(5)
+                for _ in range(400):
+                    if stop.is_set():
+                        break
+                    hits = cache.search_top_k(key, q_diag, k=3)
+                    if len(hits) != 3:
+                        errors.append(AssertionError(f"unexpected hits len: {len(hits)}"))
+                        stop.set()
+                        break
+                    for _, score in hits:
+                        if not math.isfinite(score) or score < -1.0 or score > 1.0:
+                            errors.append(AssertionError(f"invalid score: {score}"))
+                            stop.set()
+                            return
+                    top_id, top_score = hits[0]
+                    if top_id != "target" or abs(top_score - expected_score) > 1e-4:
+                        errors.append(AssertionError(f"torn read: top={hits[0]!r}"))
+                        stop.set()
+                        break
+            except Exception as e:
+                errors.append(e)
+                stop.set()
+
+        threads = [
+            threading.Thread(target=writer, args=(0,)),
+            threading.Thread(target=writer, args=(1,)),
+            threading.Thread(target=reader),
+            threading.Thread(target=reader),
+            threading.Thread(target=reader),
+            threading.Thread(target=reader),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        stop.set()
+        for t in threads:
+            self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [], [repr(e) for e in errors])
+        self.assertEqual(entry["active_readers"], 0)
+
+        np_mod = mv._get_np()
+        if np_mod is not None:
+            # 1) No active readers: overwrite mutates matrix in place (zero copy).
+            mat_idle = entry["matrix"]
+            cache.upsert_embedding(key, "target", vec_a)
+            self.assertIs(entry["matrix"], mat_idle)
+
+            # 2) Active reader in flight: overwrite COW-copies matrix; old view untouched.
+            q_hold = [1.0 / math.sqrt(half)] * half + [0.0] * half
+            reader_in_flight = threading.Event()
+            release_reader = threading.Event()
+            reader_hits = []
+            reader_errors = []
+            orig_asarray = np_mod.asarray
+
+            def _hook_asarray(a, *args, **kwargs):
+                if a is q_hold:
+                    reader_in_flight.set()
+                    release_reader.wait(5)
+                return orig_asarray(a, *args, **kwargs)
+
+            def _held_reader():
+                try:
+                    reader_hits.extend(cache.search_top_k(key, q_hold, k=2))
+                except Exception as e:
+                    reader_errors.append(e)
+
+            with mock.patch.object(np_mod, "asarray", side_effect=_hook_asarray):
+                rt = threading.Thread(target=_held_reader)
+                rt.start()
+                self.assertTrue(reader_in_flight.wait(5))
+                try:
+                    self.assertEqual(entry["active_readers"], 1)
+                    old_mat = entry["matrix"]
+                    old_row0 = old_mat[0].copy()
+                    cache.upsert_embedding(key, "target", vec_b)
+                    self.assertIsNot(entry["matrix"], old_mat)
+                    self.assertTrue(np_mod.allclose(old_mat[0], old_row0))
+                finally:
+                    release_reader.set()
+                    rt.join(5)
+            self.assertFalse(rt.is_alive())
+            self.assertEqual(reader_errors, [])
+            self.assertEqual(reader_hits[0][0], "target")
+            self.assertGreater(reader_hits[0][1], 0.99)
+            self.assertEqual(entry["active_readers"], 0)
+
+            # 3) Exception inside search_top_k still resets active_readers to 0.
+            with self.assertRaises(ValueError):
+                cache.search_top_k(key, [1.0], k=2)
+            self.assertEqual(entry["active_readers"], 0)
 
     def test_outbox_append_slice_trim_equivalence(self):
         from wechatbridge import outbox

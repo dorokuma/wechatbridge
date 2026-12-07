@@ -66,6 +66,7 @@ class VectorIndexCache:
                 entry = {
                     "lock": threading.Lock(), "matrix": None, "size": 0,
                     "ids": [], "id_to_idx": {}, "alive": [],
+                    "active_readers": 0,
                     # ``_loaded`` is False until _load_from_db has read the FULL
                     # row set. An entry created by an incremental upsert is only
                     # a partial view (oracle O-2 / reviewer #2). ``_pyvecs`` is
@@ -263,20 +264,30 @@ class VectorIndexCache:
         np = _get_np()
         if np is not None:
             # Zero-copy immutable snapshot reference INSIDE the lock; gemm OUTSIDE.
-            # Writers never mutate rows < size in place (COW on resize/overwrite).
+            # Writers overwrite in-place when active_readers == 0 and COW-copy
+            # only while at least one reader holds an external matrix view.
             with entry["lock"]:
                 size = entry["size"]
                 mat = entry["matrix"]
                 ids = entry["ids"][:size] if size else []
-            if size == 0 or mat is None or k <= 0:
+                acquired = size > 0 and k > 0
+                if acquired:
+                    entry["active_readers"] += 1
+            if not acquired:
                 return []
-            scores = mat[:size] @ np.asarray(q_vec, dtype=np.float32)
-            if size > k:
-                top_idx = np.argpartition(scores, -k)[-k:]
-                order = top_idx[np.argsort(-scores[top_idx])]
-            else:
-                order = np.argsort(-scores)
-            return [(ids[int(i)], float(min(1.0, max(-1.0, float(scores[int(i)]))))) for i in order]
+            try:
+                if mat is None:
+                    return []
+                scores = mat[:size] @ np.asarray(q_vec, dtype=np.float32)
+                if size > k:
+                    top_idx = np.argpartition(scores, -k)[-k:]
+                    order = top_idx[np.argsort(-scores[top_idx])]
+                else:
+                    order = np.argsort(-scores)
+                return [(ids[int(i)], float(min(1.0, max(-1.0, float(scores[int(i)]))))) for i in order]
+            finally:
+                with entry["lock"]:
+                    entry["active_readers"] -= 1
         # Pure Python fallback: dot product on a SNAPSHOT of the normalised
         # unit vectors, taken under the lock (no shared list mutation).
         with entry["lock"]:
@@ -335,12 +346,15 @@ class VectorIndexCache:
                     new[idx] = unit_arr
                     entry["matrix"] = new
                 elif is_overwrite and idx < entry["size"]:
-                    # Copy-on-Write: allocate a fresh snapshot when overwriting an
-                    # existing visible row so concurrent lock-free readers see a
-                    # consistent matrix.
-                    new = matrix.copy()
-                    new[idx] = unit_arr
-                    entry["matrix"] = new
+                    if entry["active_readers"] > 0:
+                        # Copy-on-Write only while at least one reader holds a
+                        # snapshot view, keeping its lock-free read consistent.
+                        new_mat = matrix.copy()
+                        new_mat[idx] = unit_arr
+                        entry["matrix"] = new_mat
+                    else:
+                        # Zero concurrent readers: O(dim) in-place overwrite.
+                        matrix[idx] = unit_arr
                 else:
                     # Append into unused slot >= entry["size"]; readers only slice
                     # mat[:size], so this write never races with search_top_k.
