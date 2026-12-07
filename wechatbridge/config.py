@@ -230,6 +230,20 @@ def _validate_decision_threshold(val: float, raw_env: object = None) -> float:
     return float(val)
 
 
+def _validate_rerank_provider(val: str | None) -> str:
+    """Validate WECHATBRIDGE_RECALL_RERANK_PROVIDER in ('auto', 'gemini', 'systemone')."""
+    if val is None or not str(val).strip():
+        return "auto"
+    norm = str(val).strip().lower()
+    if norm not in ("auto", "gemini", "systemone"):
+        logger.warning(
+            "Invalid WECHATBRIDGE_RECALL_RERANK_PROVIDER=%r, falling back to 'auto'",
+            val,
+        )
+        return "auto"
+    return norm
+
+
 def _validate_magpie_url(url: str) -> str:
     """Validate the Magpie base URL (kept signature + behaviour unchanged)."""
     return _validate_api_base_url(
@@ -532,6 +546,19 @@ class AppConfig:
     )
     # Fuzzy-zone LLM rerank (off by default). No effect when embed_provider=none.
     recall_rerank_enabled: bool = _env_bool_memory("WECHATBRIDGE_RECALL_RERANK", False)
+    recall_rerank_provider: str = _validate_rerank_provider(
+        os.getenv("WECHATBRIDGE_RECALL_RERANK_PROVIDER")
+    )
+    recall_rerank_api_key: str = os.getenv("WECHATBRIDGE_RECALL_RERANK_API_KEY", "").strip()
+    recall_rerank_base_url_configured: bool = bool(
+        os.environ.get("WECHATBRIDGE_RECALL_RERANK_BASE_URL", "").strip()
+    )
+    recall_rerank_base_url: str = _validate_api_base_url(
+        os.getenv("WECHATBRIDGE_RECALL_RERANK_BASE_URL", ""),
+        "",
+        "WECHATBRIDGE_RECALL_RERANK_BASE_URL",
+        require_https_when_remote=bool(recall_rerank_api_key),
+    )
     recall_rerank_model: str = (
         os.getenv("WECHATBRIDGE_RECALL_RERANK_MODEL", "gemini-decision-1").strip()
         or "gemini-decision-1"
