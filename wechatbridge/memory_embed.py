@@ -218,10 +218,14 @@ def _token_count_usage(payload) -> int:
     """Best-effort token count from a REST response (zero user content)."""
     try:
         usage = payload.get("usageMetadata") or payload.get("usage") or {}
-        total = usage.get("totalTokenCount") or usage.get("total_tokens")
-        if total is not None:
+        total = (
+            usage.get("totalTokenCount")
+            or usage.get("total_tokens")
+            or usage.get("total_input_tokens")
+        )
+        if total is not None and not isinstance(total, bool):
             return max(0, int(total))
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         pass
     return 0
 
@@ -476,17 +480,133 @@ class FlashLiteReranker:
         return verdicts
 
 
-def get_reranker() -> FlashLiteReranker | None:
+class DecisionReranker:
+    """One batched Gemini Decisions API request returning calibrated noul verdicts."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-decision-1",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        threshold: float = 0.5,
+        *,
+        model_id: str | None = None,
+    ):
+        self._key = api_key
+        raw_model = model_id if model_id is not None else model
+        self.model_id = (raw_model or "").strip().removeprefix("models/") or "gemini-decision-1"
+        self.base_url = (base_url or "").rstrip("/")
+        try:
+            thr = float(threshold)
+        except (TypeError, ValueError):
+            thr = 0.5
+        if not math.isfinite(thr) or not (0.05 <= thr <= 0.95):
+            thr = 0.5
+        self.threshold = thr
+
+    def _headers(self) -> dict[str, str]:
+        return {"x-goog-api-key": self._key, "Content-Type": "application/json"}
+
+    def rerank_batch(
+        self,
+        question: str,
+        candidates: list[dict],
+        timeout_s: float | None = None,
+    ) -> dict[str, bool]:
+        """Return ``{turn_id: bool}`` via ``POST /v1beta/decisions``; failure degrades to ``{}``."""
+        if not candidates:
+            return {}
+        items = candidates[:_RERANK_MAX_ITEMS]
+        clean_query = _clean_outbound_text(question)[:500]
+        lines = [f"Current query: {clean_query}", "", "Candidates:"]
+        questions: dict[str, dict] = {}
+        qid_to_orig: dict[str, str] = {}
+        for idx, c in enumerate(items):
+            qid = f"c{idx}"
+            qid_to_orig[qid] = str(c.get("id", ""))
+            user_snip = _clean_outbound_text(str(c.get("user_snippet", "")))[:200]
+            reply_snip = _clean_outbound_text(str(c.get("reply_snippet", "")))[:200]
+            entry = f"[{qid}] user: {user_snip} | reply: {reply_snip}"
+            if c.get("has_image"):
+                entry += " | [image]"
+            lines.append(entry)
+            questions[qid] = {
+                "type": "noul",
+                "instructions": f"Is candidate [{qid}] relevant to answering the current query?",
+                "criteria": {
+                    "true_description": "Directly answers or provides useful historical context for the current query.",
+                    "false_description": "Unrelated topic or shares only superficial words without answering the query.",
+                },
+            }
+        payload = {
+            "model": self.model_id,
+            "input": "\n".join(lines),
+            "questions": questions,
+        }
+        effective = _HTTP_TIMEOUT_S if timeout_s is None else min(_HTTP_TIMEOUT_S, max(0.05, timeout_s))
+        url = f"{self.base_url}/decisions"
+        try:
+            resp = _get_client("gemini").post(
+                url, headers=self._headers(), json=payload, timeout=effective
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        except httpx.HTTPStatusError as e:
+            # Log ONLY the HTTP status; never URL, headers, body, or key.
+            logger.warning("decision rerank HTTP %s", e.response.status_code)
+            return {}
+        except Exception as e:
+            logger.warning("decision rerank failed: %s", type(e).__name__)
+            return {}
+
+        if not isinstance(body, dict):
+            return {}
+        usage = _token_count_usage(body)
+        if usage:
+            record_token_usage(usage)
+
+        answers = body.get("answers")
+        if not isinstance(answers, dict):
+            return {}
+        verdicts: dict[str, bool] = {}
+        for qid, orig_id in qid_to_orig.items():
+            ans = answers.get(qid)
+            if not isinstance(ans, dict):
+                continue
+            prob = ans.get("noul")
+            if (
+                isinstance(prob, (int, float))
+                and not isinstance(prob, bool)
+                and math.isfinite(prob)
+            ):
+                verdicts[orig_id] = float(prob) >= self.threshold
+        return verdicts
+
+
+def get_reranker() -> DecisionReranker | FlashLiteReranker | None:
     """Return a reranker only when the feature flag and key are present."""
     if not getattr(config, "recall_rerank_enabled", False):
         return None
     key = getattr(config, "gemini_api_key", "")
     if not key:
         return None
+    model_id = (
+        getattr(config, "recall_rerank_model", "gemini-decision-1") or "gemini-decision-1"
+    ).strip()
+    base_url = getattr(
+        config, "gemini_base_url", "https://generativelanguage.googleapis.com/v1beta"
+    )
+    if model_id.removeprefix("models/").startswith("gemini-decision-"):
+        return DecisionReranker(
+            key,
+            model_id=model_id,
+            base_url=base_url,
+            threshold=getattr(config, "recall_rerank_decision_threshold", 0.5),
+        )
     return FlashLiteReranker(
         key,
-        getattr(config, "recall_rerank_model", "gemini-flash-lite-latest"),
-        getattr(config, "gemini_base_url", "https://generativelanguage.googleapis.com/v1beta"),
+        model_id,
+        base_url,
     )
 
 

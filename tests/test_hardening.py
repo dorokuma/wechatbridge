@@ -10676,6 +10676,113 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"quoted"', parsed[0]["user"])
         self.assertNotIn("test-gemini-fixture-0001", captured["url"])
 
+    def test_decision_rerank_batch_request_response_and_usage(self):
+        """DecisionReranker posts to /v1beta/decisions, parses noul/usage, skips malformed."""
+        fake_key = "test-gemini-fixture-dec-0001"
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {
+                    "answers": {
+                        "c0": {"type": "noul", "noul": 0.9436, "confidence": 0.94},
+                        "c1": {"type": "noul", "noul": 0.0422, "confidence": 0.96},
+                        "c2": {"type": "noul", "noul": True},
+                        "c3": {"type": "noul", "noul": float("nan")},
+                        "c4": {"type": "noul"},
+                    },
+                    "usage": {"total_input_tokens": 306, "total_output_tokens": 0, "total_tokens": 306},
+                }
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured["url"] = url
+                captured["headers"] = headers
+                captured["json"] = json
+                captured["timeout"] = timeout
+                return FakeResponse()
+
+        rr = self.me.DecisionReranker(
+            fake_key, "models/gemini-decision-1",
+            "https://example.invalid/v1beta/", threshold=0.5,
+        )
+        candidates = [
+            {"id": "t:0", "user_snippet": "血压药什么时候吃", "reply_snippet": "早上饭后", "has_image": False},
+            {"id": "t:1", "user_snippet": "今天天气", "reply_snippet": "晴天", "has_image": False},
+            {"id": "t:2", "user_snippet": "bool", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:3", "user_snippet": "nan", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:4", "user_snippet": "missing_prob", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:5", "user_snippet": "missing_qid", "reply_snippet": "bad", "has_image": False},
+        ]
+        recorded_tokens = []
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_GEMINI_API_KEY": fake_key}), \
+             mock.patch.object(self.me, "_get_client", return_value=FakeClient()), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            verdicts = rr.rerank_batch(f"query with {fake_key}", candidates, timeout_s=0.9)
+
+        self.assertEqual(captured["url"], "https://example.invalid/v1beta/decisions")
+        self.assertEqual(captured["headers"], {"x-goog-api-key": fake_key, "Content-Type": "application/json"})
+        self.assertNotIn(fake_key, captured["url"])
+        self.assertNotIn(fake_key, captured["json"]["input"])
+        self.assertEqual(captured["json"]["model"], "gemini-decision-1")
+        qs = captured["json"]["questions"]
+        self.assertIsInstance(qs, dict)
+        self.assertEqual(set(qs.keys()), {"c0", "c1", "c2", "c3", "c4", "c5"})
+        self.assertEqual(qs["c0"]["type"], "noul")
+        self.assertIn("instructions", qs["c0"])
+        self.assertEqual(verdicts, {"t:0": True, "t:1": False})
+        self.assertEqual(recorded_tokens, [306])
+        self.assertEqual(self.me._token_count_usage({"usage": {"total_input_tokens": 306}}), 306)
+
+    def test_get_reranker_routing_and_threshold_validation(self):
+        """get_reranker routes gemini-decision-* vs flash-lite and validates threshold."""
+        from wechatbridge import config as cfg_mod
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "gemini_api_key", "test-key-routing"), \
+             mock.patch.object(self.me.config, "recall_rerank_decision_threshold", 0.65):
+            with mock.patch.object(self.me.config, "recall_rerank_model", "gemini-decision-1"):
+                rr_dec = self.me.get_reranker()
+            self.assertIsInstance(rr_dec, self.me.DecisionReranker)
+            self.assertEqual(rr_dec.model_id, "gemini-decision-1")
+            self.assertEqual(rr_dec.threshold, 0.65)
+            with mock.patch.object(self.me.config, "recall_rerank_model", "gemini-flash-lite-latest"):
+                rr_fl = self.me.get_reranker()
+            self.assertIsInstance(rr_fl, self.me.FlashLiteReranker)
+
+        self.assertEqual(cfg_mod._validate_decision_threshold(0.05), 0.05)
+        self.assertEqual(cfg_mod._validate_decision_threshold(0.95), 0.95)
+        for bad in (0.04, 0.96, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertLogs("wechatbridge.config", level="WARNING"):
+                self.assertEqual(cfg_mod._validate_decision_threshold(bad), 0.5)
+
+    def test_decision_rerank_failures_degrade_silently_without_key_leak(self):
+        """HTTP 400/429 and timeouts return {} and never log the API key."""
+        import httpx as _httpx
+        fake_key = "test-gemini-secret-leak-guard"
+        rr = self.me.DecisionReranker(
+            fake_key, "gemini-decision-1",
+            "https://example.invalid/v1beta",
+        )
+        cands = [{"id": "1", "user_snippet": "u", "reply_snippet": "r", "has_image": False}]
+        req = _httpx.Request("POST", "https://example.invalid/v1beta/decisions")
+        errors = [
+            _httpx.HTTPStatusError("bad", request=req, response=_httpx.Response(400, request=req)),
+            _httpx.HTTPStatusError("rate", request=req, response=_httpx.Response(429, request=req)),
+            _httpx.ReadTimeout("timed out", request=req),
+        ]
+        for err in errors:
+            class FailingClient:
+                def post(self, *a, **k):
+                    raise err
+            with self.subTest(err=type(err).__name__), \
+                 mock.patch.object(self.me, "_get_client", return_value=FailingClient()), \
+                 self.assertLogs("wechatbridge.memory.embed", level="WARNING") as cm:
+                verdicts = rr.rerank_batch("q?", cands, timeout_s=0.5)
+            self.assertEqual(verdicts, {})
+            self.assertNotIn(fake_key, "\n".join(cm.output))
+
     def test_openai_embedder_default_model_and_dimension_guard(self):
         """reviewer #6: default model is nomic-embed-text and a wrong-length
         or wrong-count response degrades to None (never a bad matrix)."""
@@ -11431,7 +11538,17 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
         img_vec = e.embed_image(img_path, "image/jpeg", timeout_s=5.0)
         if img_vec is not None:  # some keys lack multimodal quota
             self.assertEqual(len(img_vec), 768)
-        # Live reranker on the known-relevant turn.
+        # Live reranker on the known-relevant turn (Decision 1 + Flash-Lite).
+        rr_dec = self.me.DecisionReranker(
+            key, "gemini-decision-1",
+            "https://generativelanguage.googleapis.com/v1beta")
+        verdicts_dec = rr_dec.rerank_batch(
+            "血压药什么时候吃",
+            [{"id": "1", "user_snippet": "血压药什么时候吃",
+              "reply_snippet": "医生说降压药早上饭后吃", "has_image": False}],
+            timeout_s=5.0)
+        self.assertEqual(verdicts_dec.get("1"), True)
+        self.assertNotIn(key, str(verdicts_dec))
         rr = self.me.FlashLiteReranker(
             key, "gemini-flash-lite-latest",
             "https://generativelanguage.googleapis.com/v1beta")
