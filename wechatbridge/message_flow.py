@@ -32,7 +32,7 @@ from .outbox import flush_pending_replies, remember_context_token, send_media_to
 from .outbound_artifacts import send_artifacts_back
 from .postrun import current_turn
 from .prompting import current_record as _current_record
-from .ref_index import lookup_ref_message, record_ref_message
+from .ref_index import lookup_ref_message, record_ref_message, record_ref_messages
 from .slash_meta import _HANDLED, _handle_slash
 from .result import RunResult
 from . import __version__  # noqa: F401
@@ -41,6 +41,7 @@ logger = logging.getLogger("wechatbridge")
 
 _REF_TEXT_MAX = 1200
 _BATCH_MEDIA_DOWNLOAD_CONCURRENCY = 3
+_MULTI_NEWLINE_RE = re.compile(r"\n{2,}")
 # Fallback used only when ``wechatbridge.main`` is not imported at all.  While
 # main is loaded every read/write goes through sys.modules (never cached), so
 # ``mock.patch.object(main, ...)`` is always honoured and no value is copied
@@ -182,7 +183,7 @@ def _extract_ref_text(msg: dict) -> str:
     except Exception:
         logger.debug("引用消息清洗失败，按原文截断处理", exc_info=True)
     body = body.replace("\r\n", "\n").replace("\r", "\n")
-    body = re.sub(r"\n{2,}", "\n", body)
+    body = _MULTI_NEWLINE_RE.sub("\n", body)
     if len(body) > _REF_TEXT_MAX:
         body = body[:_REF_TEXT_MAX] + "…"
     return body
@@ -327,11 +328,11 @@ def _record_inbound_ref_ids(msg: dict, parts: tuple) -> None:
                     if s and s not in seen:
                         seen.add(s)
                         ids.append(s)
-    for mid in ids:
+    if ids:
         try:
-            record_ref_message(mid, summary)
+            record_ref_messages([(mid, summary) for mid in ids])
         except Exception:
-            logger.debug("record_ref_message failed on inbound", exc_info=True)
+            logger.debug("record_ref_messages failed on inbound", exc_info=True)
 
 
 async def _process_message_impl(client: ILinkClient, msg: dict) -> None:

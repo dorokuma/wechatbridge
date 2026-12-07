@@ -10,6 +10,9 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 ### Changed
 
 - **架构契约守卫与指引精简**：新增 `tests/test_contracts.py` 4 项架构契约 AST 守卫测试，并在盲测消融后将 `AGENTS.md` 精简为 5 行根指引。
+- **向量与记忆热路径优化**：`memory_vector` 改为 `frombuffer` 零装箱加载、读者计数（`active_readers`）门控按需 COW（无并发读者时 `O(dim)` 原地覆盖、有读者时 COW 保证锁外零拷贝 `argpartition` 视图不撕裂），`memory_embed.unpack_f32_fast` 跳过冗余归一化用于无 numpy 候选路径；`memory_store.probe_fts5_trigram` 改为三态缓存跳过重复探测。
+- **安全脱敏与出站队列热路径优化**：`security.redact_sensitive_text` 回填 `_CRED_FILE_CACHE` 并按单次 `_sanitize_prompt_at_paths` 扫描上下文复用集合与去重结果；`outbox._outbox_append` 改用 UTF-8 字节长度估计与单次切片实现 `O(K)` 裁剪。
+- **引用索引混合持久化（降级不兼容提示）**：`ref_index.json` 改为首行 JSON 快照 + 增量 JSONL 追加与定期自愈压缩（入站批量单次落盘）。**降级提示**：若降级至 `<=1.19.1`，旧版本无法识别混合 JSONL 格式会将其判为损坏并清空已有引用索引。
 
 ## [1.19.1] - 2026-12-06
 
