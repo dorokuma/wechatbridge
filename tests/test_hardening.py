@@ -11659,6 +11659,7 @@ class TestV1190MemoryWave3(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(closed.wait(5))
             t.join(5)
         self.assertFalse(t.is_alive())
+        td.join(timeout=5)
         self.assertFalse(td.is_alive())
         self.assertEqual(self.mem._ingest_inflight, 0)
 
