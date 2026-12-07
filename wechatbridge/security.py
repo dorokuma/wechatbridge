@@ -157,6 +157,8 @@ def _iter_live_magpie_keys() -> list:
         os.environ.get("WECHATBRIDGE_GEMINI_API_KEY", "") or "",
         getattr(config, "openai_embed_api_key", "") or "",
         os.environ.get("WECHATBRIDGE_OPENAI_EMBED_API_KEY", "") or "",
+        getattr(config, "recall_rerank_api_key", "") or "",
+        os.environ.get("WECHATBRIDGE_RECALL_RERANK_API_KEY", "") or "",
     ):
         k = k.strip()
         if k and k not in keys:

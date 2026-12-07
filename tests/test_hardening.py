@@ -10807,6 +10807,390 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(verdicts, {})
             self.assertNotIn(fake_key, "\n".join(cm.output))
 
+    def test_systemone_reranker_jev_magpie_and_keyless_loopback(self):
+        """(a) Jev/Magpie /v1/systemone URL, state body, optional Bearer, input_tokens usage."""
+        captured_calls = []
+        client_names = []
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {
+                    "answers": {
+                        "c0": {"type": "noul", "noul": 0.88},
+                        "c1": {"type": "noul", "noul": 0.12},
+                    },
+                    "usage": {"input_tokens": 210, "output_tokens": 14},
+                }
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured_calls.append({"url": url, "headers": headers, "json": json})
+                return FakeResponse()
+
+        def _fake_get_client(name):
+            client_names.append(name)
+            return FakeClient()
+
+        cands = [
+            {"id": "t0", "user_snippet": "血压药", "reply_snippet": "早上吃", "has_image": False},
+            {"id": "t1", "user_snippet": "天气", "reply_snippet": "晴", "has_image": False},
+        ]
+        recorded_tokens = []
+        fake_key = "test-sysone-key-987654"
+        with mock.patch.object(self.me, "_get_client", side_effect=_fake_get_client), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            # Base /v1 appends /systemone and attaches Authorization when key is non-empty
+            rr_keyed = self.me.DecisionReranker(
+                fake_key, "group/classifier", "http://127.0.0.1:3425/v1/",
+                threshold=0.5, protocol="systemone",
+            )
+            verdicts = rr_keyed.rerank_batch("降压药", cands, timeout_s=0.9)
+            self.assertEqual(verdicts, {"t0": True, "t1": False})
+
+            # Explicit /systemone suffix is not doubled; empty key omits Authorization
+            rr_keyless = self.me.DecisionReranker(
+                "", "clef", "http://127.0.0.1:3425/v1/systemone/",
+                threshold=0.5, protocol="systemone",
+            )
+            rr_keyless.rerank_batch("降压药", cands, timeout_s=0.9)
+
+        self.assertEqual(client_names, ["systemone", "systemone"])
+        self.assertEqual(captured_calls[0]["url"], "http://127.0.0.1:3425/v1/systemone")
+        self.assertEqual(captured_calls[0]["headers"]["Authorization"], f"Bearer {fake_key}")
+        self.assertIn("state", captured_calls[0]["json"])
+        self.assertNotIn("input", captured_calls[0]["json"])
+        self.assertEqual(captured_calls[0]["json"]["model"], "group/classifier")
+        q0 = captured_calls[0]["json"]["questions"]["c0"]
+        self.assertEqual(q0["type"], "noul")
+        self.assertIn("instructions", q0)
+        self.assertNotIn("criteria", q0)
+        self.assertNotIn("true_description", q0)
+        self.assertNotIn("false_description", q0)
+
+        self.assertEqual(captured_calls[1]["url"], "http://127.0.0.1:3425/v1/systemone")
+        self.assertEqual(captured_calls[1]["headers"], {"Content-Type": "application/json"})
+        self.assertEqual(recorded_tokens, [224, 224])
+        # bool / non-finite token guards on input_tokens & output_tokens
+        self.assertEqual(self.me._token_count_usage({"usage": {"input_tokens": True}}), 0)
+        self.assertEqual(self.me._token_count_usage({"usage": {"input_tokens": float("nan")}}), 0)
+        self.assertEqual(self.me._token_count_usage({"usage": {"input_tokens": 50, "output_tokens": True}}), 50)
+
+    def test_systemone_reranker_cloudflare_workers_ai_envelope(self):
+        """(b) Cloudflare /ai/run/ keeps full URL verbatim and unwraps result envelope."""
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {
+                    "success": True,
+                    "result": {
+                        "answers": {
+                            "c0": {"type": "noul", "noul": 0.91},
+                            "c1": {"type": "noul", "noul": 0.09},
+                            "c2": {"type": "noul", "noul": False},
+                            "c3": {"type": "noul", "noul": float("inf")},
+                        },
+                        "usage": {"input_tokens": 180},
+                    },
+                    "errors": [],
+                    "messages": [],
+                }
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured["url"] = url
+                captured["headers"] = headers
+                captured["json"] = json
+                return FakeResponse()
+
+        cf_url = "https://api.cloudflare.com/client/v4/accounts/acc123/ai/run/@cf/cloudflare/clef"
+        fake_key = "cf-token-fixture-0001"
+        rr = self.me.DecisionReranker(
+            fake_key, "@cf/cloudflare/clef", f"{cf_url}/", protocol="systemone",
+        )
+        cands = [
+            {"id": "0", "user_snippet": "u0", "reply_snippet": "r0", "has_image": False},
+            {"id": "1", "user_snippet": "u1", "reply_snippet": "r1", "has_image": False},
+            {"id": "2", "user_snippet": "u2", "reply_snippet": "r2", "has_image": False},
+            {"id": "3", "user_snippet": "u3", "reply_snippet": "r3", "has_image": False},
+        ]
+        recorded_tokens = []
+        with mock.patch.object(self.me, "_get_client", return_value=FakeClient()), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            verdicts = rr.rerank_batch("q?", cands, timeout_s=0.9)
+
+        self.assertEqual(captured["url"], cf_url)
+        self.assertEqual(captured["headers"]["Authorization"], f"Bearer {fake_key}")
+        self.assertEqual(verdicts, {"0": True, "1": False})
+        self.assertEqual(recorded_tokens, [180])
+
+    def test_systemone_cloudflare_ai_run_nested_result_top_usage_and_url_query(self):
+        """Cloudflare /ai/run input wrapper, nested result.result, top usage fallback, and urlsplit."""
+        # Query / fragment path recombination without leaking suffix into query/fragment
+        self.assertEqual(
+            self.me.DecisionReranker("k", base_url="https://h/v1?foo=bar", protocol="systemone")._endpoint_url(),
+            "https://h/v1/systemone?foo=bar",
+        )
+        self.assertEqual(
+            self.me.DecisionReranker("k", base_url="https://h/v1?x=/systemone", protocol="systemone")._endpoint_url(),
+            "https://h/v1/systemone?x=/systemone",
+        )
+        self.assertEqual(
+            self.me.DecisionReranker("k", base_url="https://h/v1#frag", protocol="systemone")._endpoint_url(),
+            "https://h/v1/systemone#frag",
+        )
+        self.assertEqual(
+            self.me.DecisionReranker("k", base_url="https://h/v1beta?foo=bar", protocol="gemini-decisions")._endpoint_url(),
+            "https://h/v1beta/decisions?foo=bar",
+        )
+
+        captured_calls = []
+        responses = [
+            # Nested result.result (typesafe/jev REST envelope)
+            {
+                "success": True,
+                "result": {
+                    "state": "Completed",
+                    "result": {
+                        "model": "jev-1.13.0",
+                        "answers": {
+                            "c0": {"type": "noul", "noul": 0.95},
+                            "c1": {"type": "noul", "noul": 0.10},
+                        },
+                        "usage": {"input_tokens": 426, "output_tokens": 73},
+                    },
+                },
+            },
+            # Single-layer result.answers with top-level body.usage fallback
+            {
+                "success": True,
+                "result": {
+                    "answers": {
+                        "c0": {"type": "noul", "noul": 0.85},
+                        "c1": {"type": "noul", "noul": 0.15},
+                    },
+                },
+                "usage": {"input_tokens": 77, "output_tokens": 11},
+            },
+        ]
+
+        class FakeResponse:
+            def __init__(self, body):
+                self._body = body
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self): return self._body
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured_calls.append({"url": url, "headers": headers, "json": json})
+                return FakeResponse(responses[len(captured_calls) - 1])
+
+        cf_run_url = "https://api.cloudflare.com/client/v4/accounts/acc123/ai/run"
+        rr = self.me.DecisionReranker(
+            "cf-token-0002", "@cf/cloudflare/clef", cf_run_url, protocol="systemone",
+        )
+        cands = [
+            {"id": "0", "user_snippet": "u0", "reply_snippet": "r0", "has_image": False},
+            {"id": "1", "user_snippet": "u1", "reply_snippet": "r1", "has_image": False},
+        ]
+        recorded_tokens = []
+        with mock.patch.object(self.me, "_get_client", return_value=FakeClient()), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            v1 = rr.rerank_batch("q1?", cands, timeout_s=0.9)
+            v2 = rr.rerank_batch("q2?", cands, timeout_s=0.9)
+
+        self.assertEqual(captured_calls[0]["url"], cf_run_url)
+        body0 = captured_calls[0]["json"]
+        self.assertEqual(body0["model"], "@cf/cloudflare/clef")
+        self.assertNotIn("state", body0)
+        self.assertNotIn("questions", body0)
+        self.assertIn("state", body0["input"])
+        q0 = body0["input"]["questions"]["c0"]
+        self.assertEqual(q0["type"], "noul")
+        self.assertIn("instructions", q0)
+        self.assertNotIn("true_description", q0)
+        self.assertNotIn("false_description", q0)
+        self.assertEqual(v1, {"0": True, "1": False})
+        self.assertEqual(v2, {"0": True, "1": False})
+        self.assertEqual(recorded_tokens, [499, 88])
+
+    def test_universal_reranker_auto_fail_closed_and_keyless_lan(self):
+        """auto fail-closes when BASE_URL is configured but rejected; allows keyless LAN HTTP."""
+        import subprocess
+        import sys
+
+        # 1) Configured-but-rejected URL in auto mode must NOT fall back to Gemini
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", ""), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url_configured", True), \
+             mock.patch.object(self.me.config, "gemini_api_key", "gem-key-123"):
+            self.assertIsNone(self.me.get_reranker())
+
+        # 2) Keyless LAN HTTP is permitted in auto/systemone mode
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", "http://192.168.1.10:3425/v1"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url_configured", True), \
+             mock.patch.object(self.me.config, "recall_rerank_api_key", ""), \
+             mock.patch.object(self.me.config, "recall_rerank_model", "group/classifier"):
+            rr_lan = self.me.get_reranker()
+            self.assertIsInstance(rr_lan, self.me.DecisionReranker)
+            self.assertEqual(rr_lan.protocol, "systemone")
+            self.assertEqual(rr_lan.base_url, "http://192.168.1.10:3425/v1")
+
+        # 3) Keyed LAN HTTP is rejected and fail-closes (no Gemini fallback)
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", "http://192.168.1.10:3425/v1"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url_configured", True), \
+             mock.patch.object(self.me.config, "recall_rerank_api_key", "lan-secret-key"), \
+             mock.patch.object(self.me.config, "gemini_api_key", "gem-key-123"), \
+             self.assertLogs("wechatbridge.config", level="WARNING"):
+            self.assertIsNone(self.me.get_reranker())
+
+        # 4) Real AppConfig env evaluation in isolated subprocess
+        probe = (
+            "import json; from wechatbridge.config import config; "
+            "from wechatbridge.memory_embed import get_reranker; "
+            "rr = get_reranker(); "
+            "print(json.dumps({'cfg': config.recall_rerank_base_url_configured, "
+            "'url': config.recall_rerank_base_url, "
+            "'proto': rr.protocol if rr else None}))"
+        )
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("WECHATBRIDGE_")}
+        cases = [
+            # userinfo -> rejected, fail-closed (no Gemini fallback)
+            ({"WECHATBRIDGE_RECALL_RERANK": "on", "WECHATBRIDGE_RECALL_RERANK_PROVIDER": "auto",
+              "WECHATBRIDGE_RECALL_RERANK_BASE_URL": "http://user@evil.example/v1",
+              "WECHATBRIDGE_GEMINI_API_KEY": "gem-key-123"}, True, "", None),
+            # keyed remote HTTP -> rejected, fail-closed
+            ({"WECHATBRIDGE_RECALL_RERANK": "on", "WECHATBRIDGE_RECALL_RERANK_PROVIDER": "auto",
+              "WECHATBRIDGE_RECALL_RERANK_BASE_URL": "http://192.168.1.10:3425/v1",
+              "WECHATBRIDGE_RECALL_RERANK_API_KEY": "secret-key",
+              "WECHATBRIDGE_GEMINI_API_KEY": "gem-key-123"}, True, "", None),
+            # keyless LAN HTTP -> allowed as systemone
+            ({"WECHATBRIDGE_RECALL_RERANK": "on", "WECHATBRIDGE_RECALL_RERANK_PROVIDER": "auto",
+              "WECHATBRIDGE_RECALL_RERANK_BASE_URL": "http://192.168.1.10:3425/v1"},
+             True, "http://192.168.1.10:3425/v1", "systemone"),
+        ]
+        for extra_env, want_cfg, want_url, want_proto in cases:
+            env = {**base_env, **extra_env}
+            res = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            out = json.loads(res.stdout.strip().splitlines()[-1])
+            self.assertEqual(out, {"cfg": want_cfg, "url": want_url, "proto": want_proto})
+
+    def test_universal_reranker_routing_security_and_failure_isolation(self):
+        """(c) auto/systemone/gemini routing, clef default, URL security, HTTP failures & status."""
+        import httpx as _httpx
+        from wechatbridge import config as cfg_mod, memory as mem_mod, slash_meta as sm_mod
+
+        # Provider config validator: case-insensitive valid values + WARNING fallback
+        self.assertEqual(cfg_mod._validate_rerank_provider("SYSTEMONE"), "systemone")
+        self.assertEqual(cfg_mod._validate_rerank_provider("Gemini"), "gemini")
+        self.assertEqual(cfg_mod._validate_rerank_provider(None), "auto")
+        with self.assertLogs("wechatbridge.config", level="WARNING"):
+            self.assertEqual(cfg_mod._validate_rerank_provider("bogus"), "auto")
+
+        # auto + base_url -> systemone, default model falls back to "clef"
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", "http://127.0.0.1:3425/v1"), \
+             mock.patch.object(self.me.config, "recall_rerank_api_key", ""), \
+             mock.patch.object(self.me.config, "recall_rerank_model", "gemini-decision-1"), \
+             mock.patch.object(self.me.config, "gemini_api_key", ""):
+            rr = self.me.get_reranker()
+            self.assertIsInstance(rr, self.me.DecisionReranker)
+            self.assertEqual(rr.protocol, "systemone")
+            self.assertEqual(rr.model_id, "clef")
+
+            # Custom systemone model preserved
+            with mock.patch.object(self.me.config, "recall_rerank_model", "@cf/cloudflare/clef-flash"):
+                rr2 = self.me.get_reranker()
+                self.assertEqual(rr2.model_id, "@cf/cloudflare/clef-flash")
+
+            # Explicit gemini ignores rerank_base_url and requires gemini_api_key
+            with mock.patch.object(self.me.config, "recall_rerank_provider", "gemini"):
+                self.assertIsNone(self.me.get_reranker())
+
+        # auto without base_url -> gemini
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", ""), \
+             mock.patch.object(self.me.config, "gemini_api_key", "gem-key-123"), \
+             mock.patch.object(self.me.config, "recall_rerank_model", "gemini-decision-1"):
+            rr_g = self.me.get_reranker()
+            self.assertIsInstance(rr_g, self.me.DecisionReranker)
+            self.assertEqual(rr_g.protocol, "gemini-decisions")
+
+        # Reject non-loopback http:// (when keyed), userinfo, or empty URL in systemone mode
+        for bad_url in ("", "http://public.example/v1", "http://127.0.0.1:80@evil.example/v1"):
+            with self.subTest(bad_url=bad_url), \
+                 mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+                 mock.patch.object(self.me.config, "recall_rerank_provider", "systemone"), \
+                 mock.patch.object(self.me.config, "recall_rerank_api_key", "test-key-guard"), \
+                 mock.patch.object(self.me.config, "recall_rerank_base_url", bad_url):
+                if bad_url:
+                    with self.assertLogs("wechatbridge.config", level="WARNING"):
+                        self.assertIsNone(self.me.get_reranker())
+                else:
+                    self.assertIsNone(self.me.get_reranker())
+
+        # HTTP 400 / 429 / ReadTimeout degrade silently without key leak
+        fake_key = "test-sysone-fixture-guard-999"
+        rr_fail = self.me.DecisionReranker(
+            fake_key, "clef", "https://example.invalid/v1", protocol="systemone",
+        )
+        cands = [{"id": "1", "user_snippet": "u", "reply_snippet": "r", "has_image": False}]
+        req = _httpx.Request("POST", "https://example.invalid/v1/systemone")
+        for err in (
+            _httpx.HTTPStatusError("bad", request=req, response=_httpx.Response(400, request=req)),
+            _httpx.HTTPStatusError("rate", request=req, response=_httpx.Response(429, request=req)),
+            _httpx.ReadTimeout("timed out", request=req),
+        ):
+            class FailingClient:
+                def post(self, *a, **k):
+                    raise err
+            with self.subTest(err=type(err).__name__), \
+                 mock.patch.object(self.me, "_get_client", return_value=FailingClient()), \
+                 self.assertLogs("wechatbridge.memory.embed", level="WARNING") as cm:
+                self.assertEqual(rr_fail.rerank_batch("q?", cands, timeout_s=0.5), {})
+            self.assertNotIn(fake_key, "\n".join(cm.output))
+
+        # openai-compatible + systemone without gemini_api_key works for /recall status
+        with mock.patch.object(mem_mod.config, "embed_provider", "openai-compatible"), \
+             mock.patch.object(mem_mod.config, "recall_rerank_enabled", True), \
+             mock.patch.object(mem_mod.config, "recall_rerank_provider", "systemone"), \
+             mock.patch.object(mem_mod.config, "recall_rerank_base_url", "http://127.0.0.1:3425/v1"), \
+             mock.patch.object(mem_mod.config, "gemini_api_key", ""), \
+             mock.patch.object(self.ms, "db_exists", return_value=False):
+            status = mem_mod.recall_status()
+            card = sm_mod._fmt_recall_status(status)
+            self.assertTrue(status["rerank_enabled"])
+            self.assertIn("openai-compatible", card)
+            self.assertIn("复核：开", card)
+            self.assertIsNotNone(self.me.get_reranker())
+
+    def test_recall_rerank_api_key_redacted_by_security(self):
+        """(d) WECHATBRIDGE_RECALL_RERANK_API_KEY is redacted by security.redact_sensitive_text."""
+        from wechatbridge import security as sec_mod
+        fake_env_val = "test-rerank-fixture-env-123456"
+        fake_cfg_val = "test-rerank-fixture-cfg-654321"
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_RECALL_RERANK_API_KEY": fake_env_val}), \
+             mock.patch.object(sec_mod.config, "recall_rerank_api_key", fake_cfg_val):
+            redacted = sec_mod.redact_sensitive_text(f"leak1={fake_env_val} leak2={fake_cfg_val}")
+        self.assertNotIn(fake_env_val, redacted)
+        self.assertNotIn(fake_cfg_val, redacted)
+        self.assertIn("[REDACTED]", redacted)
+
     def test_openai_embedder_default_model_and_dimension_guard(self):
         """reviewer #6: default model is nomic-embed-text and a wrong-length
         or wrong-count response degrades to None (never a bad matrix)."""

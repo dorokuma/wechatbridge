@@ -137,14 +137,48 @@ When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** m
 | `WECHATBRIDGE_OPENAI_EMBED_MODEL` | `nomic-embed-text` | OpenAI-compatible embedding model |
 | `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | _empty_ | Bearer key (empty = no header, for local Ollama) |
 | `WECHATBRIDGE_RECALL_RERANK` | `off` | Fuzzy-zone LLM review on/off |
-| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-decision-1` | Review model id (`gemini-decision-1` uses Decisions API; `gemini-flash-lite-latest` uses Flash-Lite) |
-| `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD` | `0.5` | Decision 1 `noul` probability threshold (`0.05`–`0.95`) |
+| `WECHATBRIDGE_RECALL_RERANK_PROVIDER` | `auto` | Rerank protocol provider: `auto` (`systemone` when `BASE_URL` is configured, fail-closed on invalid URL, else `gemini`) / `gemini` / `systemone` |
+| `WECHATBRIDGE_RECALL_RERANK_BASE_URL` | _empty_ | System One / Clef / Jev endpoint URL (`https://` or loopback/keyless-LAN `http://`, no userinfo) |
+| `WECHATBRIDGE_RECALL_RERANK_API_KEY` | _empty_ | Bearer key for System One / Clef (optional for loopback/keyless-LAN gateways; redacted by `security`) |
+| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-decision-1` | Review model id (`gemini-decision-1`, `gemini-flash-lite-latest`, or under `systemone` defaults to `clef` for Cloudflare — set `group/classifier` explicitly for Magpie) |
+| `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD` | `0.5` | Decision `noul` probability threshold (`0.05`–`0.95`) |
 | `WECHATBRIDGE_RECALL_TIMEOUT_S` | `3.0` | Recall provider deadline in seconds (0.5–30) |
 | `WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT` | `500000` | Daily embed+review token cap (0 = unlimited) |
 | `WECHATBRIDGE_EMBED_CACHE_MAX_ROWS` | `20000` | In-memory vector matrix cache soft cap |
 | `WECHATBRIDGE_RECALL_VEC_TEXT_LOW/HIGH` | `0.58/0.75` | Text↔text cosine thresholds |
 | `WECHATBRIDGE_RECALL_VEC_IMAGE_LOW/HIGH` | `0.62/0.78` | Image↔image cosine thresholds |
 | `WECHATBRIDGE_RECALL_VEC_CROSS_LOW/HIGH` | `0.33/0.40` | Cross-modal cosine thresholds |
+
+<details>
+<summary><b>Decision Reranker Provider Examples (Google Decision 1 / Cloudflare Clef / Jev &amp; Magpie)</b></summary>
+
+1. **Google Gemini Decision 1** (default when `WECHATBRIDGE_RECALL_RERANK_BASE_URL` is unset):
+
+```dotenv
+WECHATBRIDGE_RECALL_RERANK=on
+WECHATBRIDGE_GEMINI_API_KEY=<GEMINI_API_KEY>
+WECHATBRIDGE_RECALL_RERANK_MODEL=gemini-decision-1
+```
+
+2. **Cloudflare Workers AI Clef** (`auto` detects `BASE_URL` and keeps `/ai/run` or `/ai/run/...` intact; `/ai/run` sends `{"model", "input": {"state", "questions"}}`, and default model `clef` targets Cloudflare):
+
+```dotenv
+WECHATBRIDGE_RECALL_RERANK=on
+WECHATBRIDGE_RECALL_RERANK_BASE_URL=https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run
+# Or model-scoped path: .../ai/run/@cf/cloudflare/clef
+WECHATBRIDGE_RECALL_RERANK_API_KEY=<CF_API_TOKEN>
+WECHATBRIDGE_RECALL_RERANK_MODEL=@cf/cloudflare/clef
+```
+
+3. **Jev / Local Magpie `/v1/systemone`** (key optional for loopback or keyless LAN gateways; `/systemone` appended automatically; default `clef` targets Cloudflare so set `group/classifier` explicitly for Magpie):
+
+```dotenv
+WECHATBRIDGE_RECALL_RERANK=on
+WECHATBRIDGE_RECALL_RERANK_BASE_URL=http://127.0.0.1:3425/v1
+WECHATBRIDGE_RECALL_RERANK_MODEL=group/classifier
+```
+
+</details>
 
 <a id="more-details"></a>
 
