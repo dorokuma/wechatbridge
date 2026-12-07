@@ -137,7 +137,8 @@ When `WECHATBRIDGE_MEMORY=on`, the bridge keeps a **per-instance, local-only** m
 | `WECHATBRIDGE_OPENAI_EMBED_MODEL` | `nomic-embed-text` | OpenAI-compatible embedding model |
 | `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | _empty_ | Bearer key (empty = no header, for local Ollama) |
 | `WECHATBRIDGE_RECALL_RERANK` | `off` | Fuzzy-zone LLM review on/off |
-| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-flash-lite-latest` | Review model id |
+| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-decision-1` | Review model id (`gemini-decision-1` uses Decisions API; `gemini-flash-lite-latest` uses Flash-Lite) |
+| `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD` | `0.5` | Decision 1 `noul` probability threshold (`0.05`–`0.95`) |
 | `WECHATBRIDGE_RECALL_TIMEOUT_S` | `3.0` | Recall provider deadline in seconds (0.5–30) |
 | `WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT` | `500000` | Daily embed+review token cap (0 = unlimited) |
 | `WECHATBRIDGE_EMBED_CACHE_MAX_ROWS` | `20000` | In-memory vector matrix cache soft cap |
