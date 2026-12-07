@@ -171,13 +171,22 @@ def _image_inline_data(path: str, mime: str, max_side: int = _THUMB_MAX_SIDE):
         fd_owned = True
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _GEMINI_IMAGE_HARD_MAX_BYTES:
                 return None
             with os.fdopen(fd, "rb", closefd=True) as f:
                 # fdopen took ownership of fd; the `with` closes it even when
                 # read() raises, so the outer finally must NOT close it again.
                 fd_owned = False
-                data = f.read(_GEMINI_IMAGE_HARD_MAX_BYTES + 1)
+                limit = _GEMINI_IMAGE_HARD_MAX_BYTES + 1
+                chunks = []
+                total = 0
+                while total < limit:
+                    chunk = f.read(min(65536, limit - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
         finally:
             if fd_owned:
                 # Non-regular-file early return / fstat or fdopen failure: the

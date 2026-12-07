@@ -430,6 +430,7 @@ def redact_sensitive_text(text: str, session_dir: str = "") -> str:
         except OSError:
             sess_real = ""
     try:
+        scan_start_ns = time.time_ns()
         for sf in _collect_secret_file_paths(sess_real):
             try:
                 ss = os.stat(sf)
@@ -438,18 +439,21 @@ def redact_sensitive_text(text: str, session_dir: str = "") -> str:
             if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0 or ss.st_size > 256 * 1024:
                 continue
             sig = _stat_sig(ss)
+            age_ok = _is_cache_safe_age(scan_start_ns, ss)
             hit, val = _ordered_cache_get(_CRED_FILE_CACHE, sf, _CRED_FILE_CACHE_MAX)
-            if hit and val[0] == sig:
+            if hit and val[0] == sig and age_ok:
                 data = val[1]
             else:
                 try:
                     with open(sf, "rb") as f:
                         data = f.read(65536).strip()
+                        f_sig = _stat_sig(os.fstat(f.fileno()))
                 except OSError:
                     continue
-                _ordered_cache_put(
-                    _CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX
-                )
+                if age_ok and f_sig == sig:
+                    _ordered_cache_put(
+                        _CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX
+                    )
             decoded = data.decode("utf-8", "ignore").strip()
             if len(decoded) >= 6 and decoded in out: out = out.replace(decoded, "[REDACTED]")
     except Exception:

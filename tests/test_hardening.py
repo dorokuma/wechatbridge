@@ -4235,8 +4235,8 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
         naming the limit hit — artifacts are no longer silently dropped."""
         from wechatbridge import runner_common as rc
 
-        # file-count limit (>200 files)
-        for i in range(210):
+        # file-count limit (>2000 files)
+        for i in range(2010):
             with open(os.path.join(self.session, f"f{i}.txt"), "w"):
                 pass
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
@@ -4245,10 +4245,10 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
             any("file-count" in m for m in cm.output), msg=str(cm.output)
         )
 
-        # dir-count limit (>50 dirs)
+        # dir-count limit (>200 dirs)
         shutil.rmtree(self.session)
         os.makedirs(self.session)
-        for i in range(60):
+        for i in range(210):
             os.makedirs(os.path.join(self.session, f"d{i}"))
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(self._snapshot(), {})
@@ -4266,6 +4266,24 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
         self.assertTrue(
             any("scan-time" in m for m in cm.output), msg=str(cm.output)
         )
+
+    def test_inbound_images_dir_skipped_no_file_count_abort(self):
+        """Inbound images/ and files/ dirs must not consume fallback quota."""
+        img_dir = os.path.join(self.session, "images")
+        os.makedirs(img_dir, exist_ok=True)
+        for i in range(250):
+            with open(os.path.join(img_dir, f"in_{i}.png"), "wb") as f:
+                f.write(b"x")
+        t0 = time.time()
+        before = self._snapshot()
+        self.assertFalse(any("images" in p.split(os.sep) for p in before))
+        out_pdf = os.path.join(self.session, "deliverable.pdf")
+        with open(out_pdf, "wb") as f:
+            f.write(b"%PDF")
+        os.utime(out_pdf, (time.time() + 5, time.time() + 5))
+        with self.assertNoLogs("wechatbridge.runner", level="WARNING"):
+            arts = self._collect(before, t0)
+        self.assertEqual([n for n, _ in arts], ["deliverable.pdf"])
 
 
 class TestSendArtifactsBackZeroAndCap(unittest.IsolatedAsyncioTestCase):
@@ -8526,6 +8544,35 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rel, "")  # disk copy cleared
             self.assertEqual(dhash, "abcdef0123456789")  # metadata retained
 
+    def test_media_lru_eviction_skips_order_query_when_under_cap(self):
+        db = os.path.join(self.td.name, "under_cap.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        media_root = os.path.join(self.td.name, "media_uc")
+        src = os.path.join(self.td.name, "uc.bin")
+        with open(src, "wb") as f:
+            f.write(b"x" * 1024)
+        rel = self.ms.archive_media(src, media_root)
+        sha = rel.split("/")[1]
+        now = time.time()
+        conn.execute(
+            "INSERT INTO media(sha256,kind,size,rel_path,dhash,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (sha, "image", 1024, rel, "abcdef0123456789", now, now),
+        )
+        executed = []
+
+        class _ConnProxy:
+            def execute(self, sql, *args, **kwargs):
+                executed.append(sql)
+                return conn.execute(sql, *args, **kwargs)
+
+        with mock.patch.object(self.ms.config, "memory_media_max_mb", 1):
+            evicted = self.ms.evict_media_lru(media_root, _ConnProxy())
+        self.assertEqual(evicted, 0)
+        self.assertEqual(len(executed), 1)
+        self.assertNotIn("ORDER BY", executed[0])
+
     def test_like_to_fts_upgrade_rebuild_and_wipe_no_malformed(self):
         """Oracle M1/S2: LIKE-mode db with history upgraded to FTS must rebuild
         the shadow index; wipe/forget must not raise 'malformed'."""
@@ -12058,6 +12105,28 @@ class TestV1190ImageInlineFd(unittest.TestCase):
             "fd %d must be closed exactly once, got %r" % (opened[0], close_calls),
         )
 
+    def test_image_inline_data_tiny_png_low_tracemalloc_peak(self):
+        import tracemalloc
+        from PIL import Image
+
+        path = os.path.join(self.td.name, "tiny.png")
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(path, format="PNG")
+        tracemalloc.start()
+        try:
+            inline = self.me._image_inline_data(path, "image/png")
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIsNotNone(inline)
+        self.assertEqual(inline[0], "image/png")
+        self.assertLess(peak, 512 * 1024, f"peak={peak} bytes exceeded 512 KiB")
+
+        # Files larger than _GEMINI_IMAGE_HARD_MAX_BYTES return None via fstat guard.
+        big_path = os.path.join(self.td.name, "oversized.png")
+        with open(big_path, "wb") as f:
+            f.truncate(self.me._GEMINI_IMAGE_HARD_MAX_BYTES + 1)
+        self.assertIsNone(self.me._image_inline_data(big_path, "image/png"))
+
 
 class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
     """v1.19.1: instance-scoped msg_id lookup for WeChat type=0 ref_msg."""
@@ -12639,12 +12708,20 @@ class TestPerfHotpathRegressions(unittest.TestCase):
         with mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home, "HOME": host_home}), \
              mock.patch.object(sec, "host_dsh_home", return_value=os.path.join(self.td.name, "dsh_h")), \
              mock.patch.object(sec.config, "dsh_state_dir", os.path.join(self.td.name, "dsh_s")):
+            # Fresh file (<20 ms) is redacted but NOT prematurely cached.
+            out0 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
+            self.assertEqual(out0, "val=[REDACTED]")
+            with sec._CRED_CACHE_LOCK:
+                self.assertNotIn(cred_path, sec._CRED_FILE_CACHE)
+
+            # Once past _COARSE_CLOCK_GUARD_NS, _CRED_FILE_CACHE is populated.
+            time.sleep(0.03)
             out1 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
             self.assertEqual(out1, "val=[REDACTED]")
             with sec._CRED_CACHE_LOCK:
                 self.assertIn(cred_path, sec._CRED_FILE_CACHE)
 
-            # Second call hits _CRED_FILE_CACHE without opening the file again.
+            # Subsequent call hits _CRED_FILE_CACHE without opening the file again.
             orig_open = open
             opened = []
 
@@ -12971,6 +13048,59 @@ class TestPerfHotpathRegressions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cache.search_top_k(key, [1.0], k=2)
             self.assertEqual(entry["active_readers"], 0)
+
+    def test_vector_cache_upsert_enforces_max_rows_and_evicts(self):
+        from wechatbridge import memory_vector as mv
+
+        dim = 8
+        cache = mv.VectorIndexCache(max_rows=50)
+        key = (os.path.join(self.td.name, "bounded.db"), "turn", "m", dim)
+        entry = cache._entry(key)
+        with entry["lock"]:
+            entry["_loaded"] = True
+
+        for i in range(120):
+            vec = [0.0] * dim
+            vec[i % dim] = 1.0
+            if i == 119:
+                vec = [1.0, 1.0] + [0.0] * (dim - 2)
+            cache.upsert_embedding(key, f"id-{i}", vec)
+
+        self.assertLessEqual(entry["size"], 50)
+        self.assertLessEqual(len(entry["ids"]), 50)
+        self.assertEqual(entry["size"], len(entry["ids"]))
+        self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(entry["ids"])})
+        self.assertNotIn("id-0", entry["id_to_idx"])
+        self.assertIn("id-119", entry["id_to_idx"])
+
+        np_mod = mv._get_np()
+        if np_mod is not None:
+            self.assertIsNotNone(entry["matrix"])
+            self.assertLessEqual(entry["matrix"].shape[0], 50)
+            # Eviction while active_readers > 0 must COW-copy without mutating old view.
+            while len(entry["ids"]) < 50:
+                idx_fill = len(entry["ids"]) + 200
+                cache.upsert_embedding(key, f"id-{idx_fill}", [0.0, 1.0] + [0.0] * (dim - 2))
+            old_mat = entry["matrix"]
+            old_snapshot = old_mat[: entry["size"]].copy()
+            with entry["lock"]:
+                entry["active_readers"] = 1
+            try:
+                cache.upsert_embedding(key, "id-cow-evict", [0.0, 0.0, 1.0] + [0.0] * (dim - 3))
+                self.assertIsNot(entry["matrix"], old_mat)
+                self.assertTrue(np_mod.allclose(old_mat[: len(old_snapshot)], old_snapshot))
+                self.assertLessEqual(entry["matrix"].shape[0], 50)
+            finally:
+                with entry["lock"]:
+                    entry["active_readers"] = 0
+            q_target = [1.0 / math.sqrt(2), 1.0 / math.sqrt(2)] + [0.0] * (dim - 2)
+        else:
+            self.assertEqual(len(entry["_pyvecs"]), len(entry["ids"]))
+            q_target = [1.0 / math.sqrt(2), 1.0 / math.sqrt(2)] + [0.0] * (dim - 2)
+
+        hits = dict(cache.search_top_k(key, q_target, k=5))
+        self.assertIn("id-119", hits)
+        self.assertGreater(hits["id-119"], 0.99)
 
     def test_outbox_append_slice_trim_equivalence(self):
         from wechatbridge import outbox

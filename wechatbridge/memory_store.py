@@ -599,6 +599,8 @@ def evict_media_lru(media_dir: str, conn: sqlite3.Connection | None = None) -> i
         total = int(conn.execute("SELECT COALESCE(SUM(size),0) FROM media WHERE rel_path != ''").fetchone()[0])
     except sqlite3.Error:
         return 0
+    if total <= cap:
+        return 0
     evicted = 0
     rows = conn.execute(
         "SELECT sha256, rel_path, size FROM media WHERE rel_path != '' "

@@ -366,6 +366,20 @@ class TestStripFileLinks(unittest.TestCase):
             self.assertEqual(out, "已生成 ")
             self.assertNotIn("说明", out)
 
+    def test_strip_file_links_unclosed_bracket_linear_time(self):
+        import time
+        payload = "[abc" * 10000
+        t0 = time.perf_counter()
+        out = self._strip(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(out, payload)
+        self.assertLess(elapsed_ms, 50.0, f"expected linear <50ms, got {elapsed_ms:.2f}ms")
+        # Fallback regex still strips valid links containing spaces in target.
+        self.assertEqual(
+            self._strip("see [my doc](file:///tmp/my report.pdf)"),
+            "see [my doc]",
+        )
+
 
 class _DshIntegrationBase:
     """Shared setup: temp session dir + fake host DSH_HOME with credentials."""

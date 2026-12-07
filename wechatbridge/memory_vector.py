@@ -2,9 +2,11 @@
 
 Depends on ``config`` / ``memory_embed`` / ``memory_store``; ``numpy`` is loaded
 lazily only when embedding is enabled, so the default install pays zero import
-and memory cost.  All writes to a cache row happen under a per-cache lock; the
-matmul runs on a COPIED snapshot OUTSIDE the lock (oracle O-2), so resizing the
-shared ndarray can never race a concurrent search.
+and memory cost.  All writes to a cache row happen under a per-cache lock;
+``search_top_k`` takes a zero-copy reference snapshot under ``active_readers``
+gating OUTSIDE the lock, writers append strictly beyond ``mat[:size]`` and only
+COW-copy on overwrite or eviction when ``active_readers > 0``, so resizing or
+updating the shared ndarray can never race a concurrent search.
 
 All embedding vectors are L2-normalised at write time, so cosine similarity is
 a plain dot product clamped to [-1, 1].
@@ -322,11 +324,53 @@ class VectorIndexCache:
                 entry["id_to_idx"] = id_to_idx
             idx = id_to_idx.get(owner_id)
             is_overwrite = idx is not None
+            evicted = False
+            drop = 0
             if not is_overwrite:
+                if len(ids) >= self.max_rows:
+                    evicted = True
+                    drop = min(
+                        len(ids),
+                        max(len(ids) - self.max_rows + 1, max(1, self.max_rows // 10)),
+                    )
+                    ids = ids[drop:]
+                    entry["ids"] = ids
+                    id_to_idx = {oid: i for i, oid in enumerate(ids)}
+                    entry["id_to_idx"] = id_to_idx
+                    entry["alive"] = entry["alive"][drop:]
                 idx = len(ids)
                 ids.append(owner_id)
                 id_to_idx[owner_id] = idx
-            if np is None:
+            if evicted:
+                keep = len(ids) - 1
+                if np is None:
+                    pyvecs = entry["_pyvecs"][drop:]
+                    pyvecs.append(unit)
+                    entry["_pyvecs"] = pyvecs
+                else:
+                    entry["_pyvecs"] = []
+                    matrix = entry["matrix"]
+                    unit_arr = np.asarray(unit, dtype=np.float32)
+                    need_new = (
+                        matrix is None
+                        or entry["active_readers"] > 0
+                        or matrix.shape[0] > self.max_rows
+                        or keep + 1 > matrix.shape[0]
+                    )
+                    if need_new:
+                        cap = min(self.max_rows, max(64, int(len(ids) * 2) + 1))
+                        new_mat = np.zeros((cap, dim), dtype=np.float32)
+                        if matrix is not None and keep > 0:
+                            old_valid = min(keep, matrix.shape[0] - drop)
+                            if old_valid > 0:
+                                new_mat[:old_valid] = matrix[drop : drop + old_valid]
+                        new_mat[keep] = unit_arr
+                        entry["matrix"] = new_mat
+                    else:
+                        if keep > 0:
+                            matrix[:keep] = matrix[drop : drop + keep].copy()
+                        matrix[keep] = unit_arr
+            elif np is None:
                 pyvecs = entry["_pyvecs"]  # dict subscript, never getattr(dict)
                 if idx < len(pyvecs):
                     pyvecs[idx] = unit
@@ -337,12 +381,13 @@ class VectorIndexCache:
                 matrix = entry["matrix"]
                 unit_arr = np.asarray(unit, dtype=np.float32)
                 if matrix is None or idx >= matrix.shape[0]:
-                    # Grow by 2x under the lock; never resize in place while
-                    # another thread might hold a view.
-                    cap = max(64, int(len(ids) * 2) + 1)
+                    # Grow by 2x under the lock (capped at max_rows); never resize
+                    # in place while another thread might hold a view.
+                    cap = min(self.max_rows, max(64, int(len(ids) * 2) + 1))
                     new = np.zeros((cap, dim), dtype=np.float32)
                     if matrix is not None and entry["size"]:
-                        new[: entry["size"]] = matrix[: entry["size"]]
+                        copy_rows = min(entry["size"], cap)
+                        new[:copy_rows] = matrix[:copy_rows]
                     new[idx] = unit_arr
                     entry["matrix"] = new
                 elif is_overwrite and idx < entry["size"]:
@@ -359,9 +404,9 @@ class VectorIndexCache:
                     # Append into unused slot >= entry["size"]; readers only slice
                     # mat[:size], so this write never races with search_top_k.
                     matrix[idx] = unit_arr
-            # size MUST track the appended row in BOTH numpy and pure-Python
-            # paths, otherwise the numpy-free dot product zips stale vectors.
-            entry["size"] = max(entry["size"], idx + 1)
+            # size MUST match len(ids) in BOTH numpy and pure-Python paths so
+            # search_top_k and subsequent evictions stay aligned with ids.
+            entry["size"] = len(ids)
             if idx >= len(entry["alive"]):
                 entry["alive"].append(True)
             else:
