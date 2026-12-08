@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.21.1] - 2026-12-08
+
+### Fixed
+
+- **拆卸并发测试退出竞态修复**：修复 `tests/test_hardening.py` 中 `TestV1190MemoryWave3.test_teardown_waits_for_inflight_ingest` 在断言 `td.is_alive()` 前未 `join` 拆卸线程所导致的退出尾声偶发竞态。
+
 ## [1.21.0] - 2026-12-07
 
 ### Added
