@@ -26,12 +26,13 @@ import stat
 import struct
 import threading
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from . import memory_store as store
 from . import security
-from .config import config
+from .config import _validate_api_base_url, config
 
 logger = logging.getLogger("wechatbridge.memory.embed")
 
@@ -106,6 +107,20 @@ def unpack_f32(blob: bytes, dim: int) -> list[float] | None:
         return None
 
 
+def unpack_f32_fast(blob: bytes, dim: int) -> tuple[float, ...] | None:
+    """Fast read-only unpack of a pre-normalised float32 BLOB (no re-normalise).
+
+    Callers MUST check ``math.isfinite(score)`` after computing the dot product.
+    """
+    try:
+        d = int(dim)
+        if d <= 0 or len(blob) != d * 4:
+            return None
+        return struct.unpack_from(f"<{d}f", blob)
+    except (struct.error, ValueError, TypeError):
+        return None
+
+
 @runtime_checkable
 class Embedder(Protocol):
     model_id: str
@@ -157,13 +172,22 @@ def _image_inline_data(path: str, mime: str, max_side: int = _THUMB_MAX_SIDE):
         fd_owned = True
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _GEMINI_IMAGE_HARD_MAX_BYTES:
                 return None
             with os.fdopen(fd, "rb", closefd=True) as f:
                 # fdopen took ownership of fd; the `with` closes it even when
                 # read() raises, so the outer finally must NOT close it again.
                 fd_owned = False
-                data = f.read(_GEMINI_IMAGE_HARD_MAX_BYTES + 1)
+                limit = _GEMINI_IMAGE_HARD_MAX_BYTES + 1
+                chunks = []
+                total = 0
+                while total < limit:
+                    chunk = f.read(min(65536, limit - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
         finally:
             if fd_owned:
                 # Non-regular-file early return / fstat or fdopen failure: the
@@ -191,14 +215,34 @@ def _image_inline_data(path: str, mime: str, max_side: int = _THUMB_MAX_SIDE):
         return None
 
 
+def _non_bool_int(val) -> int | None:
+    """Parse *val* as a non-negative finite int, rejecting bool and NaN/Inf."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    return max(0, int(val))
+
+
 def _token_count_usage(payload) -> int:
     """Best-effort token count from a REST response (zero user content)."""
     try:
         usage = payload.get("usageMetadata") or payload.get("usage") or {}
-        total = usage.get("totalTokenCount") or usage.get("total_tokens")
-        if total is not None:
-            return max(0, int(total))
-    except (AttributeError, TypeError, ValueError):
+        if not isinstance(usage, dict):
+            return 0
+        for key in ("totalTokenCount", "total_tokens", "total_input_tokens"):
+            raw = usage.get(key)
+            if raw is not None:
+                n = _non_bool_int(raw)
+                if n is None:
+                    return 0
+                if n > 0:
+                    return n
+        inp = _non_bool_int(usage.get("input_tokens"))
+        if inp is not None:
+            out = _non_bool_int(usage.get("output_tokens"))
+            return inp + (out or 0)
+    except (AttributeError, TypeError, ValueError, OverflowError):
         pass
     return 0
 
@@ -453,18 +497,237 @@ class FlashLiteReranker:
         return verdicts
 
 
-def get_reranker() -> FlashLiteReranker | None:
-    """Return a reranker only when the feature flag and key are present."""
+class DecisionReranker:
+    """One batched decision request (Gemini Decisions or System One / Clef / Jev)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-decision-1",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        threshold: float = 0.5,
+        *,
+        model_id: str | None = None,
+        protocol: str = "gemini-decisions",
+    ):
+        proto = (protocol or "gemini-decisions").strip().lower()
+        if proto not in ("gemini-decisions", "systemone"):
+            raise ValueError(f"Unsupported reranker protocol: {protocol!r}")
+        self.protocol = proto
+        self._key = (api_key or "").strip() if proto == "systemone" else api_key
+        raw_model = model_id if model_id is not None else model
+        default_model = "clef" if proto == "systemone" else "gemini-decision-1"
+        self.model_id = (raw_model or "").strip().removeprefix("models/") or default_model
+        self.base_url = (base_url or "").rstrip("/")
+        try:
+            thr = float(threshold)
+        except (TypeError, ValueError):
+            thr = 0.5
+        if not math.isfinite(thr) or not (0.05 <= thr <= 0.95):
+            thr = 0.5
+        self.threshold = thr
+
+    def _headers(self) -> dict[str, str]:
+        if self.protocol == "systemone":
+            headers = {"Content-Type": "application/json"}
+            if self._key:
+                headers["Authorization"] = f"Bearer {self._key}"
+            return headers
+        return {"x-goog-api-key": self._key, "Content-Type": "application/json"}
+
+    def _endpoint_url(self) -> str:
+        parts = urlsplit(self.base_url)
+        path = parts.path.rstrip("/")
+        if self.protocol == "systemone":
+            if path.endswith("/systemone") or path.endswith("/ai/run") or "/ai/run/" in path:
+                new_path = path
+            else:
+                new_path = f"{path}/systemone"
+        else:
+            new_path = f"{path}/decisions"
+        return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
+    def rerank_batch(
+        self,
+        question: str,
+        candidates: list[dict],
+        timeout_s: float | None = None,
+    ) -> dict[str, bool]:
+        """Return ``{turn_id: bool}``; any failure degrades to ``{}``."""
+        if not candidates:
+            return {}
+        items = candidates[:_RERANK_MAX_ITEMS]
+        clean_query = _clean_outbound_text(question)[:500]
+        lines = [f"Current query: {clean_query}", "", "Candidates:"]
+        questions: dict[str, dict] = {}
+        qid_to_orig: dict[str, str] = {}
+        for idx, c in enumerate(items):
+            qid = f"c{idx}"
+            qid_to_orig[qid] = str(c.get("id", ""))
+            user_snip = _clean_outbound_text(str(c.get("user_snippet", "")))[:200]
+            reply_snip = _clean_outbound_text(str(c.get("reply_snippet", "")))[:200]
+            entry = f"[{qid}] user: {user_snip} | reply: {reply_snip}"
+            if c.get("has_image"):
+                entry += " | [image]"
+            lines.append(entry)
+            if self.protocol == "systemone":
+                questions[qid] = {
+                    "type": "noul",
+                    "instructions": (
+                        f"Is candidate [{qid}] directly relevant to answering the current query? "
+                        "Answer true if it directly answers or provides useful historical context; "
+                        "false if unrelated or only shares superficial words."
+                    ),
+                }
+            else:
+                questions[qid] = {
+                    "type": "noul",
+                    "instructions": f"Is candidate [{qid}] relevant to answering the current query?",
+                    "criteria": {
+                        "true_description": "Directly answers or provides useful historical context for the current query.",
+                        "false_description": "Unrelated topic or shares only superficial words without answering the query.",
+                    },
+                }
+        context_text = "\n".join(lines)
+        effective = _HTTP_TIMEOUT_S if timeout_s is None else min(_HTTP_TIMEOUT_S, max(0.05, timeout_s))
+        url = self._endpoint_url()
+        if self.protocol == "systemone":
+            if urlsplit(url).path.rstrip("/").endswith("/ai/run"):
+                payload = {
+                    "model": self.model_id,
+                    "input": {
+                        "state": context_text,
+                        "questions": questions,
+                    },
+                }
+            else:
+                payload = {
+                    "model": self.model_id,
+                    "state": context_text,
+                    "questions": questions,
+                }
+            client_name = "systemone"
+        else:
+            payload = {
+                "model": self.model_id,
+                "input": context_text,
+                "questions": questions,
+            }
+            client_name = "gemini"
+        try:
+            resp = _get_client(client_name).post(
+                url, headers=self._headers(), json=payload, timeout=effective
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        except httpx.HTTPStatusError as e:
+            # Log ONLY the HTTP status; never URL, headers, body, or key.
+            logger.warning("decision rerank HTTP %s", e.response.status_code)
+            return {}
+        except Exception as e:
+            logger.warning("decision rerank failed: %s", type(e).__name__)
+            return {}
+
+        if not isinstance(body, dict):
+            return {}
+        outer_result = body.get("result")
+        data = body
+        if isinstance(outer_result, dict):
+            inner_result = outer_result.get("result")
+            if isinstance(inner_result, dict) and "answers" in inner_result:
+                data = inner_result
+            elif "answers" in outer_result or "usage" in outer_result:
+                data = outer_result
+        usage = 0
+        for candidate_obj in (data, outer_result, body):
+            if isinstance(candidate_obj, dict):
+                usage = _token_count_usage(candidate_obj)
+                if usage:
+                    break
+        if usage:
+            record_token_usage(usage)
+
+        answers = data.get("answers")
+        if not isinstance(answers, dict):
+            return {}
+        verdicts: dict[str, bool] = {}
+        for qid, orig_id in qid_to_orig.items():
+            ans = answers.get(qid)
+            if not isinstance(ans, dict):
+                continue
+            prob = ans.get("noul")
+            if (
+                isinstance(prob, (int, float))
+                and not isinstance(prob, bool)
+                and math.isfinite(prob)
+            ):
+                verdicts[orig_id] = float(prob) >= self.threshold
+        return verdicts
+
+
+def get_reranker() -> DecisionReranker | FlashLiteReranker | None:
+    """Return a reranker only when enabled and provider configuration is valid."""
     if not getattr(config, "recall_rerank_enabled", False):
         return None
-    key = getattr(config, "gemini_api_key", "")
-    if not key:
-        return None
-    return FlashLiteReranker(
-        key,
-        getattr(config, "recall_rerank_model", "gemini-flash-lite-latest"),
-        getattr(config, "gemini_base_url", "https://generativelanguage.googleapis.com/v1beta"),
+    provider = (getattr(config, "recall_rerank_provider", "auto") or "auto").strip().lower()
+    raw_rerank_url = (getattr(config, "recall_rerank_base_url", "") or "").strip()
+    rerank_url_configured = bool(
+        raw_rerank_url or getattr(config, "recall_rerank_base_url_configured", False)
     )
+    if provider == "auto":
+        provider = "systemone" if rerank_url_configured else "gemini"
+
+    if provider == "systemone":
+        rerank_key = (getattr(config, "recall_rerank_api_key", "") or "").strip()
+        validated_url = _validate_api_base_url(
+            raw_rerank_url,
+            "",
+            "WECHATBRIDGE_RECALL_RERANK_BASE_URL",
+            require_https_when_remote=bool(rerank_key),
+        )
+        if not validated_url:
+            return None
+        raw_model = (
+            getattr(config, "recall_rerank_model", "") or ""
+        ).strip().removeprefix("models/")
+        eff_model = (
+            "clef"
+            if (not raw_model or raw_model == "gemini-decision-1")
+            else raw_model
+        )
+        return DecisionReranker(
+            rerank_key,
+            model_id=eff_model,
+            base_url=validated_url,
+            threshold=getattr(config, "recall_rerank_decision_threshold", 0.5),
+            protocol="systemone",
+        )
+
+    if provider == "gemini":
+        key = getattr(config, "gemini_api_key", "")
+        if not key:
+            return None
+        model_id = (
+            getattr(config, "recall_rerank_model", "gemini-decision-1") or "gemini-decision-1"
+        ).strip()
+        base_url = getattr(
+            config, "gemini_base_url", "https://generativelanguage.googleapis.com/v1beta"
+        )
+        if model_id.removeprefix("models/").startswith("gemini-decision-"):
+            return DecisionReranker(
+                key,
+                model_id=model_id,
+                base_url=base_url,
+                threshold=getattr(config, "recall_rerank_decision_threshold", 0.5),
+                protocol="gemini-decisions",
+            )
+        return FlashLiteReranker(
+            key,
+            model_id,
+            base_url,
+        )
+
+    return None
 
 
 # ---------------------------------------------------------------------------

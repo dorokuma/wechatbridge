@@ -21,7 +21,7 @@ _ORIG_OS = _os_module
 
 _SNAPSHOT_SKIP_DIR_NAMES = frozenset({
     ".codex", ".pig", ".pi", ".git", "__pycache__", "node_modules",
-    "venv", ".venv", "cache", ".cache", "recall",
+    "venv", ".venv", "cache", ".cache", "recall", "images", "files",
 })
 
 
@@ -42,7 +42,7 @@ ARTIFACT_FALLBACK_EXTENSIONS = frozenset({
 def _snapshot_regular_files(roots: list) -> dict:
     """Snapshot regular files (path, mtime) under allowed roots for fallback scan.
 
-    Enforces limits: <=200 files, <=50 directories, <=2 seconds. Returns empty
+    Enforces limits: <=2000 files, <=200 directories, <=2 seconds. Returns empty
     dict if any limit is exceeded (never partial results); the abort is logged
     at WARNING level (limit kind + dir only, no file names / contents) so a
     skipped turn of artifacts is never completely silent.
@@ -60,8 +60,8 @@ def _snapshot_regular_files(roots: list) -> dict:
     t_start = time.monotonic()
     file_count = 0
     dir_count = 0
-    _MAX_FILES = 200
-    _MAX_DIRS = 50
+    _MAX_FILES = 2000
+    _MAX_DIRS = 200
     _MAX_SCAN_TIME = 2.0
     real_roots = []
     for root in roots:

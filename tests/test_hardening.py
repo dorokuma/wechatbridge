@@ -726,6 +726,30 @@ class TestGrokSessionScanArtifacts(unittest.TestCase):
             )
             self.assertEqual(merged, [("a.pdf", p)])
 
+    def test_scan_skips_inbound_images_and_files_dirs_beyond_200_files(self):
+        from wechatbridge.grok import _scan_grok_session_artifacts
+
+        with tempfile.TemporaryDirectory() as session_dir:
+            images_dir = os.path.join(session_dir, "images")
+            files_dir = os.path.join(session_dir, "files")
+            os.makedirs(images_dir)
+            os.makedirs(files_dir)
+            for i in range(250):
+                with open(os.path.join(images_dir, f"in_{i:03d}.png"), "wb") as f:
+                    f.write(b"\x89PNG\r\n")
+            for i in range(10):
+                with open(os.path.join(files_dir, f"in_{i:02d}.txt"), "wb") as f:
+                    f.write(b"x")
+            out_pdf = os.path.join(session_dir, "report.pdf")
+            with open(out_pdf, "wb") as f:
+                f.write(b"%PDF-1.4")
+
+            arts = _scan_grok_session_artifacts(session_dir, since=time.time() - 10)
+            paths = {p for _, p in arts}
+            self.assertIn(os.path.realpath(out_pdf), paths)
+            self.assertFalse(any(os.path.realpath(images_dir) in p for p in paths))
+            self.assertFalse(any(os.path.realpath(files_dir) in p for p in paths))
+
 
 class TestGrokAuthPassthrough(unittest.TestCase):
     def test_apply_reinjects_xai_key(self):
@@ -4235,8 +4259,8 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
         naming the limit hit — artifacts are no longer silently dropped."""
         from wechatbridge import runner_common as rc
 
-        # file-count limit (>200 files)
-        for i in range(210):
+        # file-count limit (>2000 files)
+        for i in range(2010):
             with open(os.path.join(self.session, f"f{i}.txt"), "w"):
                 pass
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
@@ -4245,10 +4269,10 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
             any("file-count" in m for m in cm.output), msg=str(cm.output)
         )
 
-        # dir-count limit (>50 dirs)
+        # dir-count limit (>200 dirs)
         shutil.rmtree(self.session)
         os.makedirs(self.session)
-        for i in range(60):
+        for i in range(210):
             os.makedirs(os.path.join(self.session, f"d{i}"))
         with self.assertLogs("wechatbridge.runner", level="WARNING") as cm:
             self.assertEqual(self._snapshot(), {})
@@ -4266,6 +4290,24 @@ class TestSessionFallbackArtifacts(unittest.TestCase):
         self.assertTrue(
             any("scan-time" in m for m in cm.output), msg=str(cm.output)
         )
+
+    def test_inbound_images_dir_skipped_no_file_count_abort(self):
+        """Inbound images/ and files/ dirs must not consume fallback quota."""
+        img_dir = os.path.join(self.session, "images")
+        os.makedirs(img_dir, exist_ok=True)
+        for i in range(250):
+            with open(os.path.join(img_dir, f"in_{i}.png"), "wb") as f:
+                f.write(b"x")
+        t0 = time.time()
+        before = self._snapshot()
+        self.assertFalse(any("images" in p.split(os.sep) for p in before))
+        out_pdf = os.path.join(self.session, "deliverable.pdf")
+        with open(out_pdf, "wb") as f:
+            f.write(b"%PDF")
+        os.utime(out_pdf, (time.time() + 5, time.time() + 5))
+        with self.assertNoLogs("wechatbridge.runner", level="WARNING"):
+            arts = self._collect(before, t0)
+        self.assertEqual([n for n, _ in arts], ["deliverable.pdf"])
 
 
 class TestSendArtifactsBackZeroAndCap(unittest.IsolatedAsyncioTestCase):
@@ -8526,6 +8568,35 @@ class TestV118MemoryStoreCommit1(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rel, "")  # disk copy cleared
             self.assertEqual(dhash, "abcdef0123456789")  # metadata retained
 
+    def test_media_lru_eviction_skips_order_query_when_under_cap(self):
+        db = os.path.join(self.td.name, "under_cap.db")
+        self.ms.init_db(db)
+        conn = self.ms.get_connection(db)
+        media_root = os.path.join(self.td.name, "media_uc")
+        src = os.path.join(self.td.name, "uc.bin")
+        with open(src, "wb") as f:
+            f.write(b"x" * 1024)
+        rel = self.ms.archive_media(src, media_root)
+        sha = rel.split("/")[1]
+        now = time.time()
+        conn.execute(
+            "INSERT INTO media(sha256,kind,size,rel_path,dhash,first_seen,last_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (sha, "image", 1024, rel, "abcdef0123456789", now, now),
+        )
+        executed = []
+
+        class _ConnProxy:
+            def execute(self, sql, *args, **kwargs):
+                executed.append(sql)
+                return conn.execute(sql, *args, **kwargs)
+
+        with mock.patch.object(self.ms.config, "memory_media_max_mb", 1):
+            evicted = self.ms.evict_media_lru(media_root, _ConnProxy())
+        self.assertEqual(evicted, 0)
+        self.assertEqual(len(executed), 1)
+        self.assertNotIn("ORDER BY", executed[0])
+
     def test_like_to_fts_upgrade_rebuild_and_wipe_no_malformed(self):
         """Oracle M1/S2: LIKE-mode db with history upgraded to FTS must rebuild
         the shadow index; wipe/forget must not raise 'malformed'."""
@@ -10586,7 +10657,12 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
         self.assertIn("old", hits2)
         self.assertIn("new2", hits2)
         entry = cache._entry(key)
-        self.assertEqual(len(entry["ids"]), len(entry["_pyvecs"]))
+        if self.mv._get_np() is None:
+            self.assertEqual(len(entry["ids"]), len(entry["_pyvecs"]))
+        else:
+            self.assertEqual(entry["_pyvecs"], [])
+            self.assertIsNotNone(entry["matrix"])
+            self.assertGreaterEqual(entry["matrix"].shape[0], entry["size"])
         self.assertEqual(entry["size"], len(entry["ids"]))
 
     def test_rerank_batch_body_has_no_model_key_and_valid_json(self):
@@ -10623,6 +10699,497 @@ class TestV1190MemoryWave1(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(parsed[0]["image"])
         self.assertIn('"quoted"', parsed[0]["user"])
         self.assertNotIn("test-gemini-fixture-0001", captured["url"])
+
+    def test_decision_rerank_batch_request_response_and_usage(self):
+        """DecisionReranker posts to /v1beta/decisions, parses noul/usage, skips malformed."""
+        fake_key = "test-gemini-fixture-dec-0001"
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {
+                    "answers": {
+                        "c0": {"type": "noul", "noul": 0.9436, "confidence": 0.94},
+                        "c1": {"type": "noul", "noul": 0.0422, "confidence": 0.96},
+                        "c2": {"type": "noul", "noul": True},
+                        "c3": {"type": "noul", "noul": float("nan")},
+                        "c4": {"type": "noul"},
+                    },
+                    "usage": {"total_input_tokens": 306, "total_output_tokens": 0, "total_tokens": 306},
+                }
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured["url"] = url
+                captured["headers"] = headers
+                captured["json"] = json
+                captured["timeout"] = timeout
+                return FakeResponse()
+
+        rr = self.me.DecisionReranker(
+            fake_key, "models/gemini-decision-1",
+            "https://example.invalid/v1beta/", threshold=0.5,
+        )
+        candidates = [
+            {"id": "t:0", "user_snippet": "血压药什么时候吃", "reply_snippet": "早上饭后", "has_image": False},
+            {"id": "t:1", "user_snippet": "今天天气", "reply_snippet": "晴天", "has_image": False},
+            {"id": "t:2", "user_snippet": "bool", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:3", "user_snippet": "nan", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:4", "user_snippet": "missing_prob", "reply_snippet": "bad", "has_image": False},
+            {"id": "t:5", "user_snippet": "missing_qid", "reply_snippet": "bad", "has_image": False},
+        ]
+        recorded_tokens = []
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_GEMINI_API_KEY": fake_key}), \
+             mock.patch.object(self.me, "_get_client", return_value=FakeClient()), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            verdicts = rr.rerank_batch(f"query with {fake_key}", candidates, timeout_s=0.9)
+
+        self.assertEqual(captured["url"], "https://example.invalid/v1beta/decisions")
+        self.assertEqual(captured["headers"], {"x-goog-api-key": fake_key, "Content-Type": "application/json"})
+        self.assertNotIn(fake_key, captured["url"])
+        self.assertNotIn(fake_key, captured["json"]["input"])
+        self.assertEqual(captured["json"]["model"], "gemini-decision-1")
+        qs = captured["json"]["questions"]
+        self.assertIsInstance(qs, dict)
+        self.assertEqual(set(qs.keys()), {"c0", "c1", "c2", "c3", "c4", "c5"})
+        self.assertEqual(qs["c0"]["type"], "noul")
+        self.assertIn("instructions", qs["c0"])
+        self.assertEqual(verdicts, {"t:0": True, "t:1": False})
+        self.assertEqual(recorded_tokens, [306])
+        self.assertEqual(self.me._token_count_usage({"usage": {"total_input_tokens": 306}}), 306)
+
+    def test_get_reranker_routing_and_threshold_validation(self):
+        """get_reranker routes gemini-decision-* vs flash-lite and validates threshold."""
+        from wechatbridge import config as cfg_mod
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "gemini_api_key", "test-key-routing"), \
+             mock.patch.object(self.me.config, "recall_rerank_decision_threshold", 0.65):
+            with mock.patch.object(self.me.config, "recall_rerank_model", "gemini-decision-1"):
+                rr_dec = self.me.get_reranker()
+            self.assertIsInstance(rr_dec, self.me.DecisionReranker)
+            self.assertEqual(rr_dec.model_id, "gemini-decision-1")
+            self.assertEqual(rr_dec.threshold, 0.65)
+            with mock.patch.object(self.me.config, "recall_rerank_model", "gemini-flash-lite-latest"):
+                rr_fl = self.me.get_reranker()
+            self.assertIsInstance(rr_fl, self.me.FlashLiteReranker)
+
+        self.assertEqual(cfg_mod._validate_decision_threshold(0.05), 0.05)
+        self.assertEqual(cfg_mod._validate_decision_threshold(0.95), 0.95)
+        for bad in (0.04, 0.96, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertLogs("wechatbridge.config", level="WARNING"):
+                self.assertEqual(cfg_mod._validate_decision_threshold(bad), 0.5)
+
+    def test_decision_rerank_failures_degrade_silently_without_key_leak(self):
+        """HTTP 400/429 and timeouts return {} and never log the API key."""
+        import httpx as _httpx
+        fake_key = "test-gemini-secret-leak-guard"
+        rr = self.me.DecisionReranker(
+            fake_key, "gemini-decision-1",
+            "https://example.invalid/v1beta",
+        )
+        cands = [{"id": "1", "user_snippet": "u", "reply_snippet": "r", "has_image": False}]
+        req = _httpx.Request("POST", "https://example.invalid/v1beta/decisions")
+        errors = [
+            _httpx.HTTPStatusError("bad", request=req, response=_httpx.Response(400, request=req)),
+            _httpx.HTTPStatusError("rate", request=req, response=_httpx.Response(429, request=req)),
+            _httpx.ReadTimeout("timed out", request=req),
+        ]
+        for err in errors:
+            class FailingClient:
+                def post(self, *a, **k):
+                    raise err
+            with self.subTest(err=type(err).__name__), \
+                 mock.patch.object(self.me, "_get_client", return_value=FailingClient()), \
+                 self.assertLogs("wechatbridge.memory.embed", level="WARNING") as cm:
+                verdicts = rr.rerank_batch("q?", cands, timeout_s=0.5)
+            self.assertEqual(verdicts, {})
+            self.assertNotIn(fake_key, "\n".join(cm.output))
+
+    def test_systemone_reranker_jev_magpie_and_keyless_loopback(self):
+        """(a) Jev/Magpie /v1/systemone URL, state body, optional Bearer, input_tokens usage."""
+        captured_calls = []
+        client_names = []
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {
+                    "answers": {
+                        "c0": {"type": "noul", "noul": 0.88},
+                        "c1": {"type": "noul", "noul": 0.12},
+                    },
+                    "usage": {"input_tokens": 210, "output_tokens": 14},
+                }
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured_calls.append({"url": url, "headers": headers, "json": json})
+                return FakeResponse()
+
+        def _fake_get_client(name):
+            client_names.append(name)
+            return FakeClient()
+
+        cands = [
+            {"id": "t0", "user_snippet": "血压药", "reply_snippet": "早上吃", "has_image": False},
+            {"id": "t1", "user_snippet": "天气", "reply_snippet": "晴", "has_image": False},
+        ]
+        recorded_tokens = []
+        fake_key = "test-sysone-key-987654"
+        with mock.patch.object(self.me, "_get_client", side_effect=_fake_get_client), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            # Base /v1 appends /systemone and attaches Authorization when key is non-empty
+            rr_keyed = self.me.DecisionReranker(
+                fake_key, "group/classifier", "http://127.0.0.1:3425/v1/",
+                threshold=0.5, protocol="systemone",
+            )
+            verdicts = rr_keyed.rerank_batch("降压药", cands, timeout_s=0.9)
+            self.assertEqual(verdicts, {"t0": True, "t1": False})
+
+            # Explicit /systemone suffix is not doubled; empty key omits Authorization
+            rr_keyless = self.me.DecisionReranker(
+                "", "clef", "http://127.0.0.1:3425/v1/systemone/",
+                threshold=0.5, protocol="systemone",
+            )
+            rr_keyless.rerank_batch("降压药", cands, timeout_s=0.9)
+
+        self.assertEqual(client_names, ["systemone", "systemone"])
+        self.assertEqual(captured_calls[0]["url"], "http://127.0.0.1:3425/v1/systemone")
+        self.assertEqual(captured_calls[0]["headers"]["Authorization"], f"Bearer {fake_key}")
+        self.assertIn("state", captured_calls[0]["json"])
+        self.assertNotIn("input", captured_calls[0]["json"])
+        self.assertEqual(captured_calls[0]["json"]["model"], "group/classifier")
+        q0 = captured_calls[0]["json"]["questions"]["c0"]
+        self.assertEqual(q0["type"], "noul")
+        self.assertIn("instructions", q0)
+        self.assertNotIn("criteria", q0)
+        self.assertNotIn("true_description", q0)
+        self.assertNotIn("false_description", q0)
+
+        self.assertEqual(captured_calls[1]["url"], "http://127.0.0.1:3425/v1/systemone")
+        self.assertEqual(captured_calls[1]["headers"], {"Content-Type": "application/json"})
+        self.assertEqual(recorded_tokens, [224, 224])
+        # bool / non-finite token guards on input_tokens & output_tokens
+        self.assertEqual(self.me._token_count_usage({"usage": {"input_tokens": True}}), 0)
+        self.assertEqual(self.me._token_count_usage({"usage": {"input_tokens": float("nan")}}), 0)
+        self.assertEqual(self.me._token_count_usage({"usage": {"input_tokens": 50, "output_tokens": True}}), 50)
+
+    def test_systemone_reranker_cloudflare_workers_ai_envelope(self):
+        """(b) Cloudflare /ai/run/ keeps full URL verbatim and unwraps result envelope."""
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {
+                    "success": True,
+                    "result": {
+                        "answers": {
+                            "c0": {"type": "noul", "noul": 0.91},
+                            "c1": {"type": "noul", "noul": 0.09},
+                            "c2": {"type": "noul", "noul": False},
+                            "c3": {"type": "noul", "noul": float("inf")},
+                        },
+                        "usage": {"input_tokens": 180},
+                    },
+                    "errors": [],
+                    "messages": [],
+                }
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured["url"] = url
+                captured["headers"] = headers
+                captured["json"] = json
+                return FakeResponse()
+
+        cf_url = "https://api.cloudflare.com/client/v4/accounts/acc123/ai/run/@cf/cloudflare/clef"
+        fake_key = "cf-token-fixture-0001"
+        rr = self.me.DecisionReranker(
+            fake_key, "@cf/cloudflare/clef", f"{cf_url}/", protocol="systemone",
+        )
+        cands = [
+            {"id": "0", "user_snippet": "u0", "reply_snippet": "r0", "has_image": False},
+            {"id": "1", "user_snippet": "u1", "reply_snippet": "r1", "has_image": False},
+            {"id": "2", "user_snippet": "u2", "reply_snippet": "r2", "has_image": False},
+            {"id": "3", "user_snippet": "u3", "reply_snippet": "r3", "has_image": False},
+        ]
+        recorded_tokens = []
+        with mock.patch.object(self.me, "_get_client", return_value=FakeClient()), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            verdicts = rr.rerank_batch("q?", cands, timeout_s=0.9)
+
+        self.assertEqual(captured["url"], cf_url)
+        self.assertEqual(captured["headers"]["Authorization"], f"Bearer {fake_key}")
+        self.assertEqual(verdicts, {"0": True, "1": False})
+        self.assertEqual(recorded_tokens, [180])
+
+    def test_systemone_cloudflare_ai_run_nested_result_top_usage_and_url_query(self):
+        """Cloudflare /ai/run input wrapper, nested result.result, top usage fallback, and urlsplit."""
+        # Query / fragment path recombination without leaking suffix into query/fragment
+        self.assertEqual(
+            self.me.DecisionReranker("k", base_url="https://h/v1?foo=bar", protocol="systemone")._endpoint_url(),
+            "https://h/v1/systemone?foo=bar",
+        )
+        self.assertEqual(
+            self.me.DecisionReranker("k", base_url="https://h/v1?x=/systemone", protocol="systemone")._endpoint_url(),
+            "https://h/v1/systemone?x=/systemone",
+        )
+        self.assertEqual(
+            self.me.DecisionReranker("k", base_url="https://h/v1#frag", protocol="systemone")._endpoint_url(),
+            "https://h/v1/systemone#frag",
+        )
+        self.assertEqual(
+            self.me.DecisionReranker("k", base_url="https://h/v1beta?foo=bar", protocol="gemini-decisions")._endpoint_url(),
+            "https://h/v1beta/decisions?foo=bar",
+        )
+
+        captured_calls = []
+        responses = [
+            # Nested result.result (typesafe/jev REST envelope)
+            {
+                "success": True,
+                "result": {
+                    "state": "Completed",
+                    "result": {
+                        "model": "jev-1.13.0",
+                        "answers": {
+                            "c0": {"type": "noul", "noul": 0.95},
+                            "c1": {"type": "noul", "noul": 0.10},
+                        },
+                        "usage": {"input_tokens": 426, "output_tokens": 73},
+                    },
+                },
+            },
+            # Single-layer result.answers with top-level body.usage fallback
+            {
+                "success": True,
+                "result": {
+                    "answers": {
+                        "c0": {"type": "noul", "noul": 0.85},
+                        "c1": {"type": "noul", "noul": 0.15},
+                    },
+                },
+                "usage": {"input_tokens": 77, "output_tokens": 11},
+            },
+        ]
+
+        class FakeResponse:
+            def __init__(self, body):
+                self._body = body
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self): return self._body
+
+        class FakeClient:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured_calls.append({"url": url, "headers": headers, "json": json})
+                return FakeResponse(responses[len(captured_calls) - 1])
+
+        cf_run_url = "https://api.cloudflare.com/client/v4/accounts/acc123/ai/run"
+        rr = self.me.DecisionReranker(
+            "cf-token-0002", "@cf/cloudflare/clef", cf_run_url, protocol="systemone",
+        )
+        cands = [
+            {"id": "0", "user_snippet": "u0", "reply_snippet": "r0", "has_image": False},
+            {"id": "1", "user_snippet": "u1", "reply_snippet": "r1", "has_image": False},
+        ]
+        recorded_tokens = []
+        with mock.patch.object(self.me, "_get_client", return_value=FakeClient()), \
+             mock.patch.object(self.me, "record_token_usage", side_effect=recorded_tokens.append):
+            v1 = rr.rerank_batch("q1?", cands, timeout_s=0.9)
+            v2 = rr.rerank_batch("q2?", cands, timeout_s=0.9)
+
+        self.assertEqual(captured_calls[0]["url"], cf_run_url)
+        body0 = captured_calls[0]["json"]
+        self.assertEqual(body0["model"], "@cf/cloudflare/clef")
+        self.assertNotIn("state", body0)
+        self.assertNotIn("questions", body0)
+        self.assertIn("state", body0["input"])
+        q0 = body0["input"]["questions"]["c0"]
+        self.assertEqual(q0["type"], "noul")
+        self.assertIn("instructions", q0)
+        self.assertNotIn("true_description", q0)
+        self.assertNotIn("false_description", q0)
+        self.assertEqual(v1, {"0": True, "1": False})
+        self.assertEqual(v2, {"0": True, "1": False})
+        self.assertEqual(recorded_tokens, [499, 88])
+
+    def test_universal_reranker_auto_fail_closed_and_keyless_lan(self):
+        """auto fail-closes when BASE_URL is configured but rejected; allows keyless LAN HTTP."""
+        import subprocess
+        import sys
+
+        # 1) Configured-but-rejected URL in auto mode must NOT fall back to Gemini
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", ""), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url_configured", True), \
+             mock.patch.object(self.me.config, "gemini_api_key", "gem-key-123"):
+            self.assertIsNone(self.me.get_reranker())
+
+        # 2) Keyless LAN HTTP is permitted in auto/systemone mode
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", "http://192.168.1.10:3425/v1"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url_configured", True), \
+             mock.patch.object(self.me.config, "recall_rerank_api_key", ""), \
+             mock.patch.object(self.me.config, "recall_rerank_model", "group/classifier"):
+            rr_lan = self.me.get_reranker()
+            self.assertIsInstance(rr_lan, self.me.DecisionReranker)
+            self.assertEqual(rr_lan.protocol, "systemone")
+            self.assertEqual(rr_lan.base_url, "http://192.168.1.10:3425/v1")
+
+        # 3) Keyed LAN HTTP is rejected and fail-closes (no Gemini fallback)
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", "http://192.168.1.10:3425/v1"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url_configured", True), \
+             mock.patch.object(self.me.config, "recall_rerank_api_key", "lan-secret-key"), \
+             mock.patch.object(self.me.config, "gemini_api_key", "gem-key-123"), \
+             self.assertLogs("wechatbridge.config", level="WARNING"):
+            self.assertIsNone(self.me.get_reranker())
+
+        # 4) Real AppConfig env evaluation in isolated subprocess
+        probe = (
+            "import json; from wechatbridge.config import config; "
+            "from wechatbridge.memory_embed import get_reranker; "
+            "rr = get_reranker(); "
+            "print(json.dumps({'cfg': config.recall_rerank_base_url_configured, "
+            "'url': config.recall_rerank_base_url, "
+            "'proto': rr.protocol if rr else None}))"
+        )
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("WECHATBRIDGE_")}
+        cases = [
+            # userinfo -> rejected, fail-closed (no Gemini fallback)
+            ({"WECHATBRIDGE_RECALL_RERANK": "on", "WECHATBRIDGE_RECALL_RERANK_PROVIDER": "auto",
+              "WECHATBRIDGE_RECALL_RERANK_BASE_URL": "http://user@evil.example/v1",
+              "WECHATBRIDGE_GEMINI_API_KEY": "gem-key-123"}, True, "", None),
+            # keyed remote HTTP -> rejected, fail-closed
+            ({"WECHATBRIDGE_RECALL_RERANK": "on", "WECHATBRIDGE_RECALL_RERANK_PROVIDER": "auto",
+              "WECHATBRIDGE_RECALL_RERANK_BASE_URL": "http://192.168.1.10:3425/v1",
+              "WECHATBRIDGE_RECALL_RERANK_API_KEY": "secret-key",
+              "WECHATBRIDGE_GEMINI_API_KEY": "gem-key-123"}, True, "", None),
+            # keyless LAN HTTP -> allowed as systemone
+            ({"WECHATBRIDGE_RECALL_RERANK": "on", "WECHATBRIDGE_RECALL_RERANK_PROVIDER": "auto",
+              "WECHATBRIDGE_RECALL_RERANK_BASE_URL": "http://192.168.1.10:3425/v1"},
+             True, "http://192.168.1.10:3425/v1", "systemone"),
+        ]
+        for extra_env, want_cfg, want_url, want_proto in cases:
+            env = {**base_env, **extra_env}
+            res = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            out = json.loads(res.stdout.strip().splitlines()[-1])
+            self.assertEqual(out, {"cfg": want_cfg, "url": want_url, "proto": want_proto})
+
+    def test_universal_reranker_routing_security_and_failure_isolation(self):
+        """(c) auto/systemone/gemini routing, clef default, URL security, HTTP failures & status."""
+        import httpx as _httpx
+        from wechatbridge import config as cfg_mod, memory as mem_mod, slash_meta as sm_mod
+
+        # Provider config validator: case-insensitive valid values + WARNING fallback
+        self.assertEqual(cfg_mod._validate_rerank_provider("SYSTEMONE"), "systemone")
+        self.assertEqual(cfg_mod._validate_rerank_provider("Gemini"), "gemini")
+        self.assertEqual(cfg_mod._validate_rerank_provider(None), "auto")
+        with self.assertLogs("wechatbridge.config", level="WARNING"):
+            self.assertEqual(cfg_mod._validate_rerank_provider("bogus"), "auto")
+
+        # auto + base_url -> systemone, default model falls back to "clef"
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", "http://127.0.0.1:3425/v1"), \
+             mock.patch.object(self.me.config, "recall_rerank_api_key", ""), \
+             mock.patch.object(self.me.config, "recall_rerank_model", "gemini-decision-1"), \
+             mock.patch.object(self.me.config, "gemini_api_key", ""):
+            rr = self.me.get_reranker()
+            self.assertIsInstance(rr, self.me.DecisionReranker)
+            self.assertEqual(rr.protocol, "systemone")
+            self.assertEqual(rr.model_id, "clef")
+
+            # Custom systemone model preserved
+            with mock.patch.object(self.me.config, "recall_rerank_model", "@cf/cloudflare/clef-flash"):
+                rr2 = self.me.get_reranker()
+                self.assertEqual(rr2.model_id, "@cf/cloudflare/clef-flash")
+
+            # Explicit gemini ignores rerank_base_url and requires gemini_api_key
+            with mock.patch.object(self.me.config, "recall_rerank_provider", "gemini"):
+                self.assertIsNone(self.me.get_reranker())
+
+        # auto without base_url -> gemini
+        with mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+             mock.patch.object(self.me.config, "recall_rerank_provider", "auto"), \
+             mock.patch.object(self.me.config, "recall_rerank_base_url", ""), \
+             mock.patch.object(self.me.config, "gemini_api_key", "gem-key-123"), \
+             mock.patch.object(self.me.config, "recall_rerank_model", "gemini-decision-1"):
+            rr_g = self.me.get_reranker()
+            self.assertIsInstance(rr_g, self.me.DecisionReranker)
+            self.assertEqual(rr_g.protocol, "gemini-decisions")
+
+        # Reject non-loopback http:// (when keyed), userinfo, or empty URL in systemone mode
+        for bad_url in ("", "http://public.example/v1", "http://127.0.0.1:80@evil.example/v1"):
+            with self.subTest(bad_url=bad_url), \
+                 mock.patch.object(self.me.config, "recall_rerank_enabled", True), \
+                 mock.patch.object(self.me.config, "recall_rerank_provider", "systemone"), \
+                 mock.patch.object(self.me.config, "recall_rerank_api_key", "test-key-guard"), \
+                 mock.patch.object(self.me.config, "recall_rerank_base_url", bad_url):
+                if bad_url:
+                    with self.assertLogs("wechatbridge.config", level="WARNING"):
+                        self.assertIsNone(self.me.get_reranker())
+                else:
+                    self.assertIsNone(self.me.get_reranker())
+
+        # HTTP 400 / 429 / ReadTimeout degrade silently without key leak
+        fake_key = "test-sysone-fixture-guard-999"
+        rr_fail = self.me.DecisionReranker(
+            fake_key, "clef", "https://example.invalid/v1", protocol="systemone",
+        )
+        cands = [{"id": "1", "user_snippet": "u", "reply_snippet": "r", "has_image": False}]
+        req = _httpx.Request("POST", "https://example.invalid/v1/systemone")
+        for err in (
+            _httpx.HTTPStatusError("bad", request=req, response=_httpx.Response(400, request=req)),
+            _httpx.HTTPStatusError("rate", request=req, response=_httpx.Response(429, request=req)),
+            _httpx.ReadTimeout("timed out", request=req),
+        ):
+            class FailingClient:
+                def post(self, *a, **k):
+                    raise err
+            with self.subTest(err=type(err).__name__), \
+                 mock.patch.object(self.me, "_get_client", return_value=FailingClient()), \
+                 self.assertLogs("wechatbridge.memory.embed", level="WARNING") as cm:
+                self.assertEqual(rr_fail.rerank_batch("q?", cands, timeout_s=0.5), {})
+            self.assertNotIn(fake_key, "\n".join(cm.output))
+
+        # openai-compatible + systemone without gemini_api_key works for /recall status
+        with mock.patch.object(mem_mod.config, "embed_provider", "openai-compatible"), \
+             mock.patch.object(mem_mod.config, "recall_rerank_enabled", True), \
+             mock.patch.object(mem_mod.config, "recall_rerank_provider", "systemone"), \
+             mock.patch.object(mem_mod.config, "recall_rerank_base_url", "http://127.0.0.1:3425/v1"), \
+             mock.patch.object(mem_mod.config, "gemini_api_key", ""), \
+             mock.patch.object(self.ms, "db_exists", return_value=False):
+            status = mem_mod.recall_status()
+            card = sm_mod._fmt_recall_status(status)
+            self.assertTrue(status["rerank_enabled"])
+            self.assertIn("openai-compatible", card)
+            self.assertIn("复核：开", card)
+            self.assertIsNotNone(self.me.get_reranker())
+
+    def test_recall_rerank_api_key_redacted_by_security(self):
+        """(d) WECHATBRIDGE_RECALL_RERANK_API_KEY is redacted by security.redact_sensitive_text."""
+        from wechatbridge import security as sec_mod
+        fake_env_val = "test-rerank-fixture-env-123456"
+        fake_cfg_val = "test-rerank-fixture-cfg-654321"
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_RECALL_RERANK_API_KEY": fake_env_val}), \
+             mock.patch.object(sec_mod.config, "recall_rerank_api_key", fake_cfg_val):
+            redacted = sec_mod.redact_sensitive_text(f"leak1={fake_env_val} leak2={fake_cfg_val}")
+        self.assertNotIn(fake_env_val, redacted)
+        self.assertNotIn(fake_cfg_val, redacted)
+        self.assertIn("[REDACTED]", redacted)
 
     def test_openai_embedder_default_model_and_dimension_guard(self):
         """reviewer #6: default model is nomic-embed-text and a wrong-length
@@ -11379,7 +11946,17 @@ class TestV1190MemoryWave2(unittest.IsolatedAsyncioTestCase):
         img_vec = e.embed_image(img_path, "image/jpeg", timeout_s=5.0)
         if img_vec is not None:  # some keys lack multimodal quota
             self.assertEqual(len(img_vec), 768)
-        # Live reranker on the known-relevant turn.
+        # Live reranker on the known-relevant turn (Decision 1 + Flash-Lite).
+        rr_dec = self.me.DecisionReranker(
+            key, "gemini-decision-1",
+            "https://generativelanguage.googleapis.com/v1beta")
+        verdicts_dec = rr_dec.rerank_batch(
+            "血压药什么时候吃",
+            [{"id": "1", "user_snippet": "血压药什么时候吃",
+              "reply_snippet": "医生说降压药早上饭后吃", "has_image": False}],
+            timeout_s=5.0)
+        self.assertEqual(verdicts_dec.get("1"), True)
+        self.assertNotIn(key, str(verdicts_dec))
         rr = self.me.FlashLiteReranker(
             key, "gemini-flash-lite-latest",
             "https://generativelanguage.googleapis.com/v1beta")
@@ -12054,6 +12631,28 @@ class TestV1190ImageInlineFd(unittest.TestCase):
             "fd %d must be closed exactly once, got %r" % (opened[0], close_calls),
         )
 
+    def test_image_inline_data_tiny_png_low_tracemalloc_peak(self):
+        import tracemalloc
+        from PIL import Image
+
+        path = os.path.join(self.td.name, "tiny.png")
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(path, format="PNG")
+        tracemalloc.start()
+        try:
+            inline = self.me._image_inline_data(path, "image/png")
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIsNotNone(inline)
+        self.assertEqual(inline[0], "image/png")
+        self.assertLess(peak, 512 * 1024, f"peak={peak} bytes exceeded 512 KiB")
+
+        # Files larger than _GEMINI_IMAGE_HARD_MAX_BYTES return None via fstat guard.
+        big_path = os.path.join(self.td.name, "oversized.png")
+        with open(big_path, "wb") as f:
+            f.truncate(self.me._GEMINI_IMAGE_HARD_MAX_BYTES + 1)
+        self.assertIsNone(self.me._image_inline_data(big_path, "image/png"))
+
 
 class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
     """v1.19.1: instance-scoped msg_id lookup for WeChat type=0 ref_msg."""
@@ -12608,6 +13207,545 @@ class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
         self.assertIn("蓝方案", adj_full_terms)
         self.assertTrue(body_tris.isdisjoint(adj_full_terms))
         self.assertTrue(body2_tris.isdisjoint(adj_full_terms))
+
+
+class TestPerfHotpathRegressions(unittest.TestCase):
+    """Regression tests for the 6 core hotpath optimisations."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+
+    def test_cred_file_cache_populated_by_redact_sensitive_text(self):
+        from wechatbridge import security as sec
+
+        host_home = os.path.join(self.td.name, "host")
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, exist_ok=True)
+        os.makedirs(os.path.join(host_home, ".pig", "agent"), exist_ok=True)
+        cred_path = os.path.join(host_home, ".pig", "agent", "auth.json")
+        marker = "cache-populate-" + "fixture-9999"
+        with open(cred_path, "w", encoding="utf-8") as f:
+            f.write(marker)
+
+        with sec._CRED_CACHE_LOCK:
+            sec._CRED_FILE_CACHE.clear()
+
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home, "HOME": host_home}), \
+             mock.patch.object(sec, "host_dsh_home", return_value=os.path.join(self.td.name, "dsh_h")), \
+             mock.patch.object(sec.config, "dsh_state_dir", os.path.join(self.td.name, "dsh_s")):
+            # Fresh file (< _COARSE_CLOCK_GUARD_NS) is redacted but NOT prematurely cached.
+            with mock.patch.object(sec, "_COARSE_CLOCK_GUARD_NS", 10**12):
+                out0 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
+                self.assertEqual(out0, "val=[REDACTED]")
+                with sec._CRED_CACHE_LOCK:
+                    self.assertNotIn(cred_path, sec._CRED_FILE_CACHE)
+
+            # Once past _COARSE_CLOCK_GUARD_NS, _CRED_FILE_CACHE is populated and hit.
+            with mock.patch.object(sec, "_COARSE_CLOCK_GUARD_NS", 0):
+                out1 = sec.redact_sensitive_text(f"val={marker}", session_dir=sess)
+                self.assertEqual(out1, "val=[REDACTED]")
+                with sec._CRED_CACHE_LOCK:
+                    self.assertIn(cred_path, sec._CRED_FILE_CACHE)
+
+                # Subsequent call hits _CRED_FILE_CACHE without opening the file again.
+                orig_open = open
+                opened = []
+
+                def _spy_open(file, *a, **kw):
+                    if file == cred_path:
+                        opened.append(file)
+                    return orig_open(file, *a, **kw)
+
+                with mock.patch("builtins.open", side_effect=_spy_open):
+                    out2 = sec.redact_sensitive_text(f"again={marker}", session_dir=sess)
+                self.assertEqual(out2, "again=[REDACTED]")
+                self.assertEqual(opened, [])
+
+    def test_sanitize_prompt_at_paths_caches_and_preserves_security(self):
+        from wechatbridge import security as sec
+
+        host_home = os.path.join(self.td.name, "host")
+        sess = os.path.join(self.td.name, "sess")
+        out_dir = os.path.join(self.td.name, "outside")
+        os.makedirs(os.path.join(host_home, ".grok"), exist_ok=True)
+        os.makedirs(sess, exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
+
+        payload = "copy-payload-" + "123456"
+        with open(os.path.join(host_home, ".grok", "auth.json"), "w", encoding="utf-8") as f:
+            f.write(payload)
+        with open(os.path.join(sess, "ok.txt"), "w", encoding="utf-8") as f:
+            f.write("benign content")
+        with open(os.path.join(sess, "leak.txt"), "w", encoding="utf-8") as f:
+            f.write(f"embedded {payload}")
+        outside_file = os.path.join(out_dir, "ext.txt")
+        with open(outside_file, "w", encoding="utf-8") as f:
+            f.write("ext")
+        os.symlink(outside_file, os.path.join(sess, "esc_link.txt"))
+        os.link(outside_file, os.path.join(sess, "hard_link.txt"))
+
+        prompt = (
+            " ".join(["@ok.txt"] * 10)
+            + " @leak.txt @leak.txt @esc_link.txt @hard_link.txt @prefs.json "
+            + f"@{outside_file} user@example.com"
+        )
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home, "HOME": host_home}), \
+             mock.patch.object(sec, "host_dsh_home", return_value=os.path.join(self.td.name, "dsh_h")), \
+             mock.patch.object(sec.config, "dsh_state_dir", os.path.join(self.td.name, "dsh_s")):
+            collect_calls = 0
+            orig_collect = sec._collect_secret_file_paths
+
+            def _spy_collect(sr):
+                nonlocal collect_calls
+                collect_calls += 1
+                return orig_collect(sr)
+
+            with mock.patch.object(sec, "_collect_secret_file_paths", side_effect=_spy_collect):
+                res = sec._sanitize_prompt_at_paths(prompt, sess)
+
+        self.assertLessEqual(collect_calls, 1)
+        self.assertEqual(res.count("@ok.txt"), 10)
+        self.assertIn("user@example.com", res)
+        self.assertNotIn("@leak.txt", res)
+        self.assertNotIn("@esc_link.txt", res)
+        self.assertNotIn("@hard_link.txt", res)
+        self.assertNotIn("@prefs.json", res)
+        self.assertNotIn(outside_file, res)
+        self.assertGreaterEqual(res.count("[blocked-path]"), 6)
+
+    def test_ref_index_jsonl_append_compact_tail_corrupt_and_batch(self):
+        from wechatbridge import config as cfg_mod
+        from wechatbridge import message_flow as mf
+        from wechatbridge import ref_index as ri
+
+        ri.clear_ref_index_cache()
+        self.addCleanup(ri.clear_ref_index_cache)
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, mode=0o700, exist_ok=True)
+        with mock.patch.object(
+            cfg_mod, "_instance_data_dir_for",
+            lambda inst: os.path.join(self.td.name, "data", inst),
+        ), \
+             mock.patch.object(cfg_mod.config, "instance", "perf-ri"), \
+             mock.patch("wechatbridge.main.get_session_dir", lambda: sess), \
+             mock.patch("wechatbridge.ref_index._orig_get_session_dir", lambda: sess), \
+             mock.patch.object(ri, "_COMPACT_APPEND_THRESHOLD", 4):
+            idx_path = cfg_mod.config.instance_path("ref_index")
+            # First write creates snapshot line; next two append JSONL lines.
+            self.assertTrue(ri.record_ref_message("m1", "one"))
+            self.assertTrue(ri.record_ref_message("m2", "two"))
+            self.assertTrue(ri.record_ref_message("m3", "three"))
+            with open(idx_path, "rb") as f:
+                lines_before = f.read().splitlines()
+            self.assertEqual(len(lines_before), 3)
+            self.assertEqual(json.loads(lines_before[0])["version"], 1)
+            self.assertEqual(json.loads(lines_before[1]), ["m2", "two"])
+
+            # Simulate crash/power-loss truncated trailing line (including partial UTF-8).
+            with open(idx_path, "ab") as f:
+                f.write(b'["m_bad","\xe4\xb8')
+            ri.clear_ref_index_cache()
+            self.assertEqual(ri.lookup_ref_message("m1"), "one")
+            self.assertEqual(ri.lookup_ref_message("m2"), "two")
+            self.assertEqual(ri.lookup_ref_message("m3"), "three")
+            self.assertEqual(ri.lookup_ref_message("m_bad"), "")
+
+            # Batch record triggers compaction (since trailing line was unclean) and heals tail.
+            self.assertTrue(ri.record_ref_messages([("m4", "four"), ("m5", "five")]))
+            with open(idx_path, "rb") as f:
+                healed_lines = f.read().splitlines()
+            self.assertEqual(len(healed_lines), 1)
+            snap = json.loads(healed_lines[0])
+            self.assertEqual(snap["entries"], [["m1", "one"], ["m2", "two"], ["m3", "three"], ["m4", "four"], ["m5", "five"]])
+
+            # _record_inbound_ref_ids records both top message_id and item msg_id in one batch call.
+            sample_msg = {
+                "message_id": "top-1",
+                "item_list": [{"type": 1, "msg_id": "item-1", "text_item": {"text": "hello"}}],
+            }
+            sample_parts = mf._extract_msg_parts(sample_msg)
+            with mock.patch.object(mf, "record_ref_messages", wraps=ri.record_ref_messages) as spy_batch:
+                mf._record_inbound_ref_ids(sample_msg, sample_parts)
+            self.assertEqual(spy_batch.call_count, 1)
+            self.assertEqual(ri.lookup_ref_message("top-1"), "hello")
+            self.assertEqual(ri.lookup_ref_message("item-1"), "hello")
+
+    def test_probe_fts5_trigram_caches_positive_result(self):
+        from wechatbridge import memory_store as ms
+
+        orig_avail = ms._FTS_TRIGRAM_AVAILABLE
+        orig_warned = ms._fts_warned
+        self.addCleanup(lambda: setattr(ms, "_FTS_TRIGRAM_AVAILABLE", orig_avail))
+        self.addCleanup(lambda: setattr(ms, "_fts_warned", orig_warned))
+        ms._FTS_TRIGRAM_AVAILABLE = None
+        first = ms.probe_fts5_trigram()
+        if not first:
+            self.skipTest("FTS5 trigram unavailable in this SQLite build")
+        with mock.patch.object(ms.sqlite3, "connect", side_effect=AssertionError("probe should be cached")):
+            self.assertTrue(ms.probe_fts5_trigram())
+
+    def test_vector_cow_overwrite_argpartition_and_unpack_fast(self):
+        import struct
+        from wechatbridge import memory_embed as me
+        from wechatbridge import memory_vector as mv
+
+        dim = 8
+        cache = mv.VectorIndexCache(max_rows=128)
+        key = (os.path.join(self.td.name, "cow.db"), "turn", "m", dim)
+        entry = cache._entry(key)
+        with entry["lock"]:
+            entry["_loaded"] = True
+
+        for i in range(10):
+            v = [0.0] * dim
+            v[i % dim] = 1.0
+            cache.upsert_embedding(key, f"id-{i}", v)
+        self.assertEqual(entry["id_to_idx"]["id-0"], 0)
+        np_mod = mv._get_np()
+        if np_mod is not None:
+            self.assertEqual(entry["_pyvecs"], [])
+            mat_before = entry["matrix"]
+            # With active_readers == 0, overwriting an existing id updates in place.
+            cache.upsert_embedding(key, "id-0", [0.0, 1.0] + [0.0] * (dim - 2))
+            self.assertIs(entry["matrix"], mat_before)
+            self.assertAlmostEqual(float(mat_before[0, 1]), 1.0, places=5)
+            # With active_readers > 0, overwriting allocates a new matrix (COW).
+            with entry["lock"]:
+                entry["active_readers"] = 1
+            try:
+                cache.upsert_embedding(key, "id-0", [1.0, 0.0] + [0.0] * (dim - 2))
+                self.assertIsNot(entry["matrix"], mat_before)
+                self.assertAlmostEqual(float(mat_before[0, 1]), 1.0, places=5)
+                self.assertAlmostEqual(float(entry["matrix"][0, 0]), 1.0, places=5)
+            finally:
+                with entry["lock"]:
+                    entry["active_readers"] = 0
+            hits = cache.search_top_k(key, [1.0] + [0.0] * (dim - 1), k=3)
+            self.assertEqual(len(hits), 3)
+            self.assertGreater(hits[0][1], 0.99)
+            self.assertEqual(entry["active_readers"], 0)
+
+        # unpack_f32_fast + python_cosine_top_k reject corrupt NaN/wrong-len blobs
+        good_blob = me.pack_f32([1.0, 0.0, 0.0, 0.0], 4)
+        nan_blob = struct.pack("<4f", float("nan"), 0.0, 0.0, 0.0)
+        bad_len = b"\x00\x01"
+        self.assertIsNotNone(me.unpack_f32_fast(good_blob, 4))
+        self.assertIsNone(me.unpack_f32_fast(bad_len, 4))
+        py_hits = mv.python_cosine_top_k(
+            [1.0, 0.0, 0.0, 0.0],
+            ["good", "nan", "bad"],
+            [good_blob, nan_blob, bad_len],
+            4,
+            k=2,
+        )
+        self.assertEqual([oid for oid, _ in py_hits], ["good"])
+        self.assertAlmostEqual(py_hits[0][1], 1.0, places=5)
+
+    def test_vector_concurrent_overwrite_vs_search(self):
+        from wechatbridge import memory_vector as mv
+
+        dim = 64
+        half = dim // 2
+        cache = mv.VectorIndexCache(max_rows=128)
+        key = (os.path.join(self.td.name, "conc_ow.db"), "turn", "m", dim)
+        entry = cache._entry(key)
+        with entry["lock"]:
+            entry["_loaded"] = True
+
+        # Disjoint-half boundary vectors: both have exact cosine sqrt(0.5) with
+        # q_diag, so any torn half-copy produces ~0.0 or ~1.0 (clamped) instead.
+        vec_a = [1.0] * half + [0.0] * half
+        vec_b = [0.0] * half + [1.0] * half
+        decoy = [1.0, -1.0] * half  # orthogonal to q_diag (score == 0.0)
+        q_diag = [1.0 / math.sqrt(dim)] * dim
+        expected_score = math.sqrt(0.5)
+
+        cache.upsert_embedding(key, "target", vec_a)
+        for i in range(9):
+            cache.upsert_embedding(key, f"decoy-{i}", decoy)
+
+        errors = []
+        stop = threading.Event()
+        start_barrier = threading.Barrier(6)
+
+        def writer(offset: int):
+            try:
+                start_barrier.wait(5)
+                for step in range(400):
+                    if stop.is_set():
+                        break
+                    vec = vec_a if (step + offset) % 2 == 0 else vec_b
+                    cache.upsert_embedding(key, "target", vec)
+            except Exception as e:
+                errors.append(e)
+                stop.set()
+
+        def reader():
+            try:
+                start_barrier.wait(5)
+                for _ in range(400):
+                    if stop.is_set():
+                        break
+                    hits = cache.search_top_k(key, q_diag, k=3)
+                    if len(hits) != 3:
+                        errors.append(AssertionError(f"unexpected hits len: {len(hits)}"))
+                        stop.set()
+                        break
+                    for _, score in hits:
+                        if not math.isfinite(score) or score < -1.0 or score > 1.0:
+                            errors.append(AssertionError(f"invalid score: {score}"))
+                            stop.set()
+                            return
+                    top_id, top_score = hits[0]
+                    if top_id != "target" or abs(top_score - expected_score) > 1e-4:
+                        errors.append(AssertionError(f"torn read: top={hits[0]!r}"))
+                        stop.set()
+                        break
+            except Exception as e:
+                errors.append(e)
+                stop.set()
+
+        threads = [
+            threading.Thread(target=writer, args=(0,)),
+            threading.Thread(target=writer, args=(1,)),
+            threading.Thread(target=reader),
+            threading.Thread(target=reader),
+            threading.Thread(target=reader),
+            threading.Thread(target=reader),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        stop.set()
+        for t in threads:
+            self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [], [repr(e) for e in errors])
+        self.assertEqual(entry["active_readers"], 0)
+
+        np_mod = mv._get_np()
+        if np_mod is not None:
+            # 1) No active readers: overwrite mutates matrix in place (zero copy).
+            mat_idle = entry["matrix"]
+            cache.upsert_embedding(key, "target", vec_a)
+            self.assertIs(entry["matrix"], mat_idle)
+
+            # 2) Active reader in flight: overwrite COW-copies matrix; old view untouched.
+            q_hold = [1.0 / math.sqrt(half)] * half + [0.0] * half
+            reader_in_flight = threading.Event()
+            release_reader = threading.Event()
+            reader_hits = []
+            reader_errors = []
+            orig_asarray = np_mod.asarray
+
+            def _hook_asarray(a, *args, **kwargs):
+                if a is q_hold:
+                    reader_in_flight.set()
+                    release_reader.wait(5)
+                return orig_asarray(a, *args, **kwargs)
+
+            def _held_reader():
+                try:
+                    reader_hits.extend(cache.search_top_k(key, q_hold, k=2))
+                except Exception as e:
+                    reader_errors.append(e)
+
+            with mock.patch.object(np_mod, "asarray", side_effect=_hook_asarray):
+                rt = threading.Thread(target=_held_reader)
+                rt.start()
+                self.assertTrue(reader_in_flight.wait(5))
+                try:
+                    self.assertEqual(entry["active_readers"], 1)
+                    old_mat = entry["matrix"]
+                    old_row0 = old_mat[0].copy()
+                    cache.upsert_embedding(key, "target", vec_b)
+                    self.assertIsNot(entry["matrix"], old_mat)
+                    self.assertTrue(np_mod.allclose(old_mat[0], old_row0))
+                finally:
+                    release_reader.set()
+                    rt.join(5)
+            self.assertFalse(rt.is_alive())
+            self.assertEqual(reader_errors, [])
+            self.assertEqual(reader_hits[0][0], "target")
+            self.assertGreater(reader_hits[0][1], 0.99)
+            self.assertEqual(entry["active_readers"], 0)
+
+            # 3) Exception inside search_top_k still resets active_readers to 0.
+            with self.assertRaises(ValueError):
+                cache.search_top_k(key, [1.0], k=2)
+            self.assertEqual(entry["active_readers"], 0)
+
+    def test_vector_cache_upsert_enforces_max_rows_and_evicts(self):
+        from wechatbridge import memory_vector as mv
+
+        dim = 8
+        cache = mv.VectorIndexCache(max_rows=50)
+        key = (os.path.join(self.td.name, "bounded.db"), "turn", "m", dim)
+        entry = cache._entry(key)
+        with entry["lock"]:
+            entry["_loaded"] = True
+
+        for i in range(120):
+            vec = [0.0] * dim
+            vec[i % dim] = 1.0
+            if i == 119:
+                vec = [1.0, 1.0] + [0.0] * (dim - 2)
+            cache.upsert_embedding(key, f"id-{i}", vec)
+
+        self.assertLessEqual(entry["size"], 50)
+        self.assertLessEqual(len(entry["ids"]), 50)
+        self.assertEqual(entry["size"], len(entry["ids"]))
+        self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(entry["ids"])})
+        self.assertNotIn("id-0", entry["id_to_idx"])
+        self.assertIn("id-119", entry["id_to_idx"])
+
+        np_mod = mv._get_np()
+        if np_mod is not None:
+            self.assertIsNotNone(entry["matrix"])
+            self.assertLessEqual(entry["matrix"].shape[0], 50)
+            # Eviction while active_readers > 0 must COW-copy without mutating old view.
+            while len(entry["ids"]) < 50:
+                idx_fill = len(entry["ids"]) + 200
+                cache.upsert_embedding(key, f"id-{idx_fill}", [0.0, 1.0] + [0.0] * (dim - 2))
+            old_mat = entry["matrix"]
+            old_snapshot = old_mat[: entry["size"]].copy()
+            with entry["lock"]:
+                entry["active_readers"] = 1
+            try:
+                cache.upsert_embedding(key, "id-cow-evict", [0.0, 0.0, 1.0] + [0.0] * (dim - 3))
+                self.assertIsNot(entry["matrix"], old_mat)
+                self.assertTrue(np_mod.allclose(old_mat[: len(old_snapshot)], old_snapshot))
+                self.assertLessEqual(entry["matrix"].shape[0], 50)
+            finally:
+                with entry["lock"]:
+                    entry["active_readers"] = 0
+            q_target = [1.0 / math.sqrt(2), 1.0 / math.sqrt(2)] + [0.0] * (dim - 2)
+        else:
+            self.assertEqual(len(entry["_pyvecs"]), len(entry["ids"]))
+            q_target = [1.0 / math.sqrt(2), 1.0 / math.sqrt(2)] + [0.0] * (dim - 2)
+
+        hits = dict(cache.search_top_k(key, q_target, k=5))
+        self.assertIn("id-119", hits)
+        self.assertGreater(hits["id-119"], 0.99)
+
+    def test_outbox_append_slice_trim_equivalence(self):
+        from wechatbridge import outbox
+
+        path = os.path.join(self.td.name, "pending.json")
+        items = [{"kind": "text", "text": f"msg-{i}-" + ("中" * 80)} for i in range(15)]
+        # Reference greedy trim matching exact old loop semantics.
+        ref = list(items)
+        max_bytes = 1800
+        while len(ref) > 1 and len(json.dumps(ref, ensure_ascii=False).encode("utf-8")) > max_bytes:
+            ref.pop(0)
+
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(items[:-1], f, ensure_ascii=False)
+        with mock.patch.object(outbox.config, "pending_reply_path", path), \
+             mock.patch.object(outbox.config, "pending_reply_max_items", 100), \
+             mock.patch.object(outbox.config, "pending_reply_max_bytes", max_bytes):
+            outbox._outbox_append(items[-1])
+            loaded = outbox._outbox_load()
+        self.assertEqual(loaded, ref)
+
+    def test_vector_load_from_db_oldest_first_eviction_order(self):
+        from wechatbridge import memory_embed as me
+        from wechatbridge import memory_store as ms
+        from wechatbridge import memory_vector as mv
+
+        self.addCleanup(ms.close_all_memory_connections)
+        db = os.path.join(self.td.name, "evict_order.db")
+        ms.init_db(db)
+        conn = ms.get_connection(db)
+        dim = 6
+        model = "evict-order-model"
+        key = (os.path.abspath(db), "turn", model, dim)
+
+        def unit(idx):
+            v = [0.0] * dim
+            v[idx] = 1.0
+            return v
+
+        for i in range(4):
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings(owner_type,owner_id,model,dim,vec,created) "
+                "VALUES('turn',?,?,?,?,?)",
+                (f"t{i}", model, dim, me.pack_f32(unit(i), dim), i + 1),
+            )
+        conn.commit()
+        fresh_vec = unit(4)
+
+        def _verify_paths(max_rows, expected_after_load, expected_after_upsert):
+            cache = mv.VectorIndexCache(max_rows=max_rows)
+            cache._load_from_db(key, conn=conn)
+            entry = cache._entry(key)
+            self.assertEqual(entry["ids"], expected_after_load)
+            self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(expected_after_load)})
+
+            cache.upsert_embedding(key, "fresh", fresh_vec)
+            ids = entry["ids"]
+            self.assertIn("t3", ids)
+            self.assertIn("fresh", ids)
+            self.assertNotIn("t0", ids)
+            self.assertEqual(ids, expected_after_upsert)
+            self.assertEqual(entry["size"], len(ids))
+            self.assertEqual(entry["id_to_idx"], {oid: idx for idx, oid in enumerate(ids)})
+
+            hits_t3 = dict(cache.search_top_k(key, unit(3), k=10, conn=conn))
+            hits_fresh = dict(cache.search_top_k(key, fresh_vec, k=10, conn=conn))
+            self.assertNotIn("t0", hits_t3)
+            self.assertGreater(hits_t3["t3"], 0.99)
+            self.assertGreater(hits_fresh["fresh"], 0.99)
+
+        _verify_paths(4, ["t0", "t1", "t2", "t3"], ["t1", "t2", "t3", "fresh"])
+        _verify_paths(2, ["t2", "t3"], ["t3", "fresh"])
+        if mv._get_np() is not None:
+            with mock.patch.object(mv, "_get_np", return_value=None):
+                _verify_paths(4, ["t0", "t1", "t2", "t3"], ["t1", "t2", "t3", "fresh"])
+                _verify_paths(2, ["t2", "t3"], ["t3", "fresh"])
+
+    def test_parse_codex_output_unclosed_bracket_linear_time(self):
+        from wechatbridge.codex import _parse_codex_output
+
+        def _make_jsonl(text):
+            return json.dumps({
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": text},
+            })
+
+        _parse_codex_output(_make_jsonl("[abc" * 10), self.td.name)
+        payload = "[abc" * 10000
+        t0 = time.perf_counter()
+        disp, _arts, _tid, failed = _parse_codex_output(_make_jsonl(payload), self.td.name)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(failed)
+        self.assertEqual(disp, payload)
+        self.assertLess(elapsed_ms, 250.0, f"expected linear <250ms, got {elapsed_ms:.2f}ms")
+
+        disp_space, _arts2, _tid2, failed2 = _parse_codex_output(
+            _make_jsonl("see [my doc](file:///tmp/my report.pdf)"), self.td.name
+        )
+        self.assertFalse(failed2)
+        self.assertEqual(disp_space, "see [my doc]")
+
+    def test_parse_grok_output_unclosed_bracket_linear_time(self):
+        from wechatbridge.grok import _parse_grok_output
+
+        _parse_grok_output(json.dumps({"text": "[abc" * 10, "sessionId": ""}), self.td.name)
+        payload = "[abc" * 10000
+        raw = json.dumps({"text": payload, "sessionId": ""})
+        t0 = time.perf_counter()
+        res = _parse_grok_output(raw, self.td.name)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(res.text, payload)
+        self.assertLess(elapsed_ms, 250.0, f"expected linear <250ms, got {elapsed_ms:.2f}ms")
+
+        res_space = _parse_grok_output(
+            json.dumps({"text": "see [my doc](file:///tmp/my report.pdf)", "sessionId": ""}),
+            self.td.name,
+        )
+        self.assertEqual(res_space.text, "see [my doc]")
 
 
 if __name__ == "__main__":

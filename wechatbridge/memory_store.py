@@ -72,7 +72,7 @@ _conn_generation_lock = threading.Lock()
 _epoch_floor_lock = threading.Lock()
 _epoch_floors: dict[str, int] = {}
 
-_FTS_TRIGRAM_AVAILABLE = True
+_FTS_TRIGRAM_AVAILABLE: bool | None = None
 _fts_warned = False
 
 
@@ -85,8 +85,8 @@ def probe_fts5_trigram() -> bool:
     Warns at most once process-wide when unavailable and degrades to ``LIKE``.
     """
     global _FTS_TRIGRAM_AVAILABLE, _fts_warned
-    if not _FTS_TRIGRAM_AVAILABLE:
-        return False
+    if _FTS_TRIGRAM_AVAILABLE is not None:
+        return _FTS_TRIGRAM_AVAILABLE
     try:
         c = sqlite3.connect(":memory:")
         try:
@@ -95,6 +95,7 @@ def probe_fts5_trigram() -> bool:
             c.execute("SELECT rowid FROM _fts_probe WHERE _fts_probe MATCH ?", ('"你好世"',)).fetchone()
         finally:
             c.close()
+        _FTS_TRIGRAM_AVAILABLE = True
         return True
     except sqlite3.OperationalError:
         _FTS_TRIGRAM_AVAILABLE = False
@@ -597,6 +598,8 @@ def evict_media_lru(media_dir: str, conn: sqlite3.Connection | None = None) -> i
     try:
         total = int(conn.execute("SELECT COALESCE(SUM(size),0) FROM media WHERE rel_path != ''").fetchone()[0])
     except sqlite3.Error:
+        return 0
+    if total <= cap:
         return 0
     evicted = 0
     rows = conn.execute(

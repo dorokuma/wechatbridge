@@ -308,12 +308,29 @@ def _outbox_append(item: dict) -> None:
     max_items = max(1, int(getattr(config, "pending_reply_max_items", 30) or 30))
     max_bytes = max(1024, int(getattr(config, "pending_reply_max_bytes", 1024 * 1024) or 1024 * 1024))
     dropped = 0
-    while len(state.items) > max_items:
-        state.items.pop(0)
-        dropped += 1
-    while len(state.items) > 1 and len(json.dumps(state.items, ensure_ascii=False).encode("utf-8")) > max_bytes:
-        state.items.pop(0)
-        dropped += 1
+    if len(state.items) > max_items:
+        excess = len(state.items) - max_items
+        state.items = state.items[excess:]
+        dropped += excess
+    if len(state.items) > 1:
+        item_lens = [
+            len(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
+            for entry in state.items
+        ]
+        # Exact UTF-8 size of json.dumps(items, ensure_ascii=False): "[" + ", ".join(...) + "]"
+        total_bytes = 2 + sum(item_lens) + 2 * (len(item_lens) - 1)
+        if total_bytes > max_bytes:
+            drop_count = 0
+            limit_idx = len(item_lens) - 1
+            while drop_count < limit_idx and total_bytes > max_bytes:
+                total_bytes -= item_lens[drop_count] + 2
+                drop_count += 1
+            if drop_count:
+                state.items = state.items[drop_count:]
+                dropped += drop_count
+            while len(state.items) > 1 and len(json.dumps(state.items, ensure_ascii=False).encode("utf-8")) > max_bytes:
+                state.items = state.items[1:]
+                dropped += 1
     if dropped:
         logger.warning("待发队列超限，丢弃最旧的 %d 条", dropped)
     _outbox_save_state(state)

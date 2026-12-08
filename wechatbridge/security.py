@@ -157,6 +157,8 @@ def _iter_live_magpie_keys() -> list:
         os.environ.get("WECHATBRIDGE_GEMINI_API_KEY", "") or "",
         getattr(config, "openai_embed_api_key", "") or "",
         os.environ.get("WECHATBRIDGE_OPENAI_EMBED_API_KEY", "") or "",
+        getattr(config, "recall_rerank_api_key", "") or "",
+        os.environ.get("WECHATBRIDGE_RECALL_RERANK_API_KEY", "") or "",
     ):
         k = k.strip()
         if k and k not in keys:
@@ -164,22 +166,28 @@ def _iter_live_magpie_keys() -> list:
     return keys
 
 
-def _live_secret_in_bytes(data: bytes) -> bool:
+def _live_secret_in_bytes(data: bytes, keys: list[bytes] | None = None) -> bool:
     """True if *data* contains any live Magpie API key verbatim."""
     if not data:
         return False
-    for k in _iter_live_magpie_keys():
-        if len(k) >= 8 and k.encode("utf-8") in data:
+    if keys is None:
+        keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
+    for kb in keys:
+        if len(kb) >= 8 and kb in data:
             return True
     return False
 
 
-def _live_key_in_path_names(path: str) -> bool:
+def _live_key_in_path_names(path: str, keys: list[bytes] | None = None) -> bool:
     """True if the basename or any path segment of *path* contains a live key."""
     if not path:
         return False
+    if keys is None:
+        keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
+    if not keys:
+        return False
     for part in str(path).replace("\\", "/").split("/"):
-        if part and _live_secret_in_bytes(part.encode("utf-8", "replace")):
+        if part and _live_secret_in_bytes(part.encode("utf-8", "replace"), keys=keys):
             return True
     return False
 
@@ -202,7 +210,9 @@ def _redact_live_key(text: str) -> str:
 _KEY_SCAN_CHUNK = 1024 * 1024
 
 
-def _file_contains_live_key(path: str, max_bytes: int) -> bool | None:
+def _file_contains_live_key(
+    path: str, max_bytes: int, keys: list[bytes] | None = None,
+) -> bool | None:
     """Tri-state live-key scan: True = key found, False = scanned clean,
     None = the file could not be read (``OSError``, e.g. EMFILE).
 
@@ -218,7 +228,8 @@ def _file_contains_live_key(path: str, max_bytes: int) -> bool | None:
     allocates a second full-size copy; only the trailing ``overlap`` bytes are
     copied forward between iterations.
     """
-    keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
+    if keys is None:
+        keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
     if not keys:
         return False
     overlap = max(len(k) for k in keys) - 1
@@ -421,6 +432,7 @@ def redact_sensitive_text(text: str, session_dir: str = "") -> str:
         except OSError:
             sess_real = ""
     try:
+        scan_start_ns = time.time_ns()
         for sf in _collect_secret_file_paths(sess_real):
             try:
                 ss = os.stat(sf)
@@ -428,15 +440,22 @@ def redact_sensitive_text(text: str, session_dir: str = "") -> str:
                 continue
             if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0 or ss.st_size > 256 * 1024:
                 continue
+            sig = _stat_sig(ss)
+            age_ok = _is_cache_safe_age(scan_start_ns, ss)
             hit, val = _ordered_cache_get(_CRED_FILE_CACHE, sf, _CRED_FILE_CACHE_MAX)
-            if hit and val[0] == _stat_sig(ss):
+            if hit and val[0] == sig and age_ok:
                 data = val[1]
             else:
                 try:
                     with open(sf, "rb") as f:
                         data = f.read(65536).strip()
+                        f_sig = _stat_sig(os.fstat(f.fileno()))
                 except OSError:
                     continue
+                if age_ok and f_sig == sig:
+                    _ordered_cache_put(
+                        _CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX
+                    )
             decoded = data.decode("utf-8", "ignore").strip()
             if len(decoded) >= 6 and decoded in out: out = out.replace(decoded, "[REDACTED]")
     except Exception:
@@ -448,7 +467,33 @@ def redact_sensitive_text(text: str, session_dir: str = "") -> str:
     return out
 
 
-def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool:
+def _build_secret_scan_ctx(session_dir: str) -> dict:
+    """Precompute per-call live keys and session realpath for batch @path checks."""
+    sess_real = ""
+    if session_dir:
+        try:
+            sess_real = os.path.realpath(session_dir)
+        except OSError:
+            sess_real = ""
+    keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
+    keys_sha = hashlib.sha256(b"\x00".join(sorted(keys))).digest()
+    key_scan_cap = max(int(getattr(config, "max_outbound_file_bytes", 0) or 0), 1)
+    return {
+        "sess_real": sess_real,
+        "keys": keys,
+        "keys_sha": keys_sha,
+        "key_scan_cap": key_scan_cap,
+        "sf_loaded": False,
+        "sf_sig_list": [],
+        "sf_read": [],
+        "cred_set_digest": b"",
+        "cred_bytes": {},
+    }
+
+
+def _matches_session_secret_content(
+    candidate_real: str, sess_real: str, _scan_ctx: dict | None = None,
+) -> bool:
     """Return True if *candidate_real* contains the raw bytes of any session
     credential / state file (defending against copy/rename to an innocent filename
     such as ``token.copy`` or ``scratch/out.txt``).
@@ -473,7 +518,10 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
     # A live Magpie key embedded in the artifact *file name* (or any path
     # segment) is an outbound leak on its own — the basename travels inside
     # the file_item payload and inside user-facing failure notices.
-    if _live_key_in_path_names(candidate_real):
+    keys = _scan_ctx["keys"] if _scan_ctx is not None else [
+        k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8
+    ]
+    if _live_key_in_path_names(candidate_real, keys=keys):
         return True
 
     scan_start_ns = time.time_ns()
@@ -493,9 +541,12 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
     # this is NOT bounded by the 256KiB budget: artifacts up to the
     # outbound send cap (~100MiB) are scanned in chunks with an overlap
     # window so a key at a chunk boundary cannot slip through.
-    key_scan_cap = max(int(getattr(config, "max_outbound_file_bytes", 0) or 0), 1)
-    keys = [k.encode("utf-8") for k in _iter_live_magpie_keys() if len(k) >= 8]
-    keys_sha = hashlib.sha256(b"\x00".join(sorted(keys))).digest()
+    if _scan_ctx is not None:
+        key_scan_cap = _scan_ctx["key_scan_cap"]
+        keys_sha = _scan_ctx["keys_sha"]
+    else:
+        key_scan_cap = max(int(getattr(config, "max_outbound_file_bytes", 0) or 0), 1)
+        keys_sha = hashlib.sha256(b"\x00".join(sorted(keys))).digest()
     # NOTE: a live-key clean result (fresh scan OR cache hit) never short-
     # circuits the credential comparison below — that is the 26-path scan.
     if st.st_size <= key_scan_cap:
@@ -513,7 +564,7 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
                 pass
             else:
                 # Disk I/O / hash scan always runs OUTSIDE the cache lock.
-                lk_dirty = _file_contains_live_key(candidate_real, key_scan_cap)
+                lk_dirty = _file_contains_live_key(candidate_real, key_scan_cap, keys=keys)
                 if lk_dirty is True:
                     return True
                 if lk_dirty is False and cache_safe:
@@ -530,34 +581,61 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
                         pass
         else:
             # Not cache-safe: still scan, but never write the clean cache.
-            if _file_contains_live_key(candidate_real, key_scan_cap) is True:
+            if _file_contains_live_key(candidate_real, key_scan_cap, keys=keys) is True:
                 return True
 
     if st.st_size > 256 * 1024:
         # Whole-file verbatim copy check keeps its historical 256KiB budget.
         return False
 
-    secret_files = _collect_secret_file_paths(sess_real)
-    # Resolve the ACTUAL existing credential set and its content digest. Any
-    # host/session credential rotation, addition or removal changes this digest
-    # and invalidates the whole-file clean cache immediately. All stat/read and
-    # sha256 work happens OUTSIDE the cache lock.
-    sf_sig_list: list = []
-    sf_read: list = []
-    for sf in secret_files:
-        try:
-            ss = os.stat(sf)
-        except OSError:
-            continue
-        if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0:
-            continue
-        sf_sig_list.append((sf, *_stat_sig(ss)))
-        sf_read.append((sf, ss))
-    if not sf_sig_list:
-        return False
-    cred_set_digest = hashlib.sha256(
-        repr(sorted(sf_sig_list)).encode("utf-8", "replace")
-    ).digest()
+    if _scan_ctx is not None:
+        if not _scan_ctx["sf_loaded"]:
+            secret_files = _collect_secret_file_paths(sess_real)
+            sf_sig_list = []
+            sf_read = []
+            for sf in secret_files:
+                try:
+                    ss = os.stat(sf)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0:
+                    continue
+                sf_sig_list.append((sf, *_stat_sig(ss)))
+                sf_read.append((sf, ss))
+            _scan_ctx["sf_sig_list"] = sf_sig_list
+            _scan_ctx["sf_read"] = sf_read
+            _scan_ctx["cred_set_digest"] = (
+                hashlib.sha256(repr(sorted(sf_sig_list)).encode("utf-8", "replace")).digest()
+                if sf_sig_list else b""
+            )
+            _scan_ctx["sf_loaded"] = True
+        sf_sig_list = _scan_ctx["sf_sig_list"]
+        sf_read = _scan_ctx["sf_read"]
+        if not sf_sig_list:
+            return False
+        cred_set_digest = _scan_ctx["cred_set_digest"]
+    else:
+        secret_files = _collect_secret_file_paths(sess_real)
+        # Resolve the ACTUAL existing credential set and its content digest. Any
+        # host/session credential rotation, addition or removal changes this digest
+        # and invalidates the whole-file clean cache immediately. All stat/read and
+        # sha256 work happens OUTSIDE the cache lock.
+        sf_sig_list = []
+        sf_read = []
+        for sf in secret_files:
+            try:
+                ss = os.stat(sf)
+            except OSError:
+                continue
+            if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0:
+                continue
+            sf_sig_list.append((sf, *_stat_sig(ss)))
+            sf_read.append((sf, ss))
+        if not sf_sig_list:
+            return False
+        cred_set_digest = hashlib.sha256(
+            repr(sorted(sf_sig_list)).encode("utf-8", "replace")
+        ).digest()
 
     csc_key = (candidate_real, *cand_sig, cred_set_digest)
     if cache_safe:
@@ -573,10 +651,14 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
 
     def _secret_bytes(sf: str, ss: os.stat_result) -> bytes:
         nonlocal cred_read_failed
+        if _scan_ctx is not None and sf in _scan_ctx["cred_bytes"]:
+            return _scan_ctx["cred_bytes"][sf]
         sig = _stat_sig(ss)
         hit, val = _ordered_cache_get(_CRED_FILE_CACHE, sf, _CRED_FILE_CACHE_MAX)
         age_ok = _is_cache_safe_age(scan_start_ns, ss)
         if hit and val[0] == sig and age_ok:
+            if _scan_ctx is not None:
+                _scan_ctx["cred_bytes"][sf] = val[1]
             return val[1]
         try:
             with open(sf, "rb") as f:
@@ -589,6 +671,8 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
                     _ordered_cache_put(
                         _CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX
                     )
+                if _scan_ctx is not None:
+                    _scan_ctx["cred_bytes"][sf] = data
                 return data
         except OSError:
             cred_read_failed = True  # a credential file was unreadable this pass
@@ -623,16 +707,9 @@ def _matches_session_secret_content(candidate_real: str, sess_real: str) -> bool
     return False
 
 
-def is_sensitive_artifact_path(path: str, session_dir: str) -> bool:
-    """Return True if *path* points to a credential, internal state, or hidden
-    runtime metadata file that must never be sent back as a user artifact.
-
-    Under ``session_dir/.gemini``, only ``.gemini/antigravity-cli/scratch/`` is
-    permitted as an artifact source; everything else under ``.gemini`` (e.g.
-    ``antigravity-oauth-token``, ``GEMINI.md``, ``brain/``, ``settings.json``)
-    is rejected. All dot-files and dot-directories (except the ``.gemini`` path
-    leading to ``scratch/``) and renamed/copied session credentials are blocked.
-    """
+def _is_sensitive_artifact_path_impl(
+    path: str, session_dir: str, scan_ctx: dict | None = None,
+) -> bool:
     try:
         real = os.path.realpath(path)
     except OSError:
@@ -650,12 +727,15 @@ def is_sensitive_artifact_path(path: str, session_dir: str) -> bool:
     if any(part in _SENSITIVE_ARTIFACT_DIR_NAMES for part in norm_parts[:-1]):
         return True
 
-    sess_real = ""
-    if session_dir:
-        try:
-            sess_real = os.path.realpath(session_dir)
-        except OSError:
-            sess_real = ""
+    if scan_ctx is not None:
+        sess_real = scan_ctx["sess_real"]
+    else:
+        sess_real = ""
+        if session_dir:
+            try:
+                sess_real = os.path.realpath(session_dir)
+            except OSError:
+                sess_real = ""
 
     if sess_real and path_is_under(real, sess_real):
         rel = os.path.relpath(real, sess_real)
@@ -681,9 +761,22 @@ def is_sensitive_artifact_path(path: str, session_dir: str) -> bool:
         if any(p == ".gemini" for p in norm_parts[:-1]):
             return True
 
-    if _matches_session_secret_content(real, sess_real):
+    if _matches_session_secret_content(real, sess_real, _scan_ctx=scan_ctx):
         return True
     return False
+
+
+def is_sensitive_artifact_path(path: str, session_dir: str) -> bool:
+    """Return True if *path* points to a credential, internal state, or hidden
+    runtime metadata file that must never be sent back as a user artifact.
+
+    Under ``session_dir/.gemini``, only ``.gemini/antigravity-cli/scratch/`` is
+    permitted as an artifact source; everything else under ``.gemini`` (e.g.
+    ``antigravity-oauth-token``, ``GEMINI.md``, ``brain/``, ``settings.json``)
+    is rejected. All dot-files and dot-directories (except the ``.gemini`` path
+    leading to ``scratch/``) and renamed/copied session credentials are blocked.
+    """
+    return _is_sensitive_artifact_path_impl(path, session_dir)
 
 
 _AT_TOKEN_RE = re.compile(r"@([^\s@。，！？；、：”’'\"）)\]\}>》」』〉…]+)")
@@ -706,12 +799,17 @@ def _sanitize_prompt_at_paths(
     """
     if not prompt:
         return ""
+    if "@" not in prompt:
+        return prompt
 
     allowed_roots = [session_dir]
     if extra_roots:
         allowed_roots.extend(r for r in extra_roots if r)
 
-    def _replace(m: re.Match) -> str:
+    scan_ctx = _build_secret_scan_ctx(session_dir)
+    seen: dict[str, str] = {}
+
+    def _eval_token(m: re.Match) -> str:
         raw_token = m.group(1)
         clean_token = raw_token.rstrip(_AT_TRAILING_PUNCT)
         trailing_punct = raw_token[len(clean_token):]
@@ -729,7 +827,7 @@ def _sanitize_prompt_at_paths(
             # or an existing symlink/hardlink in session_dir that escapes
             if session_dir and candidate:
                 local_cand = os.path.join(session_dir, candidate)
-                if is_sensitive_artifact_path(local_cand, session_dir):
+                if _is_sensitive_artifact_path_impl(local_cand, session_dir, scan_ctx):
                     return "[blocked-path]" + trailing_punct
                 try:
                     if os.path.lexists(local_cand):
@@ -764,9 +862,7 @@ def _sanitize_prompt_at_paths(
             target_path = os.path.normpath(p)
 
         if any(path_is_under(target_path, root) for root in allowed_roots):
-            if not is_tilde and p != session_dir and is_sensitive_artifact_path(target_path, session_dir):
-                return "[blocked-path]" + trailing_punct
-            if is_tilde and p != session_dir and is_sensitive_artifact_path(target_path, session_dir):
+            if p != session_dir and _is_sensitive_artifact_path_impl(target_path, session_dir, scan_ctx):
                 return "[blocked-path]" + trailing_punct
             try:
                 if os.path.lexists(target_path):
@@ -779,6 +875,15 @@ def _sanitize_prompt_at_paths(
                 return "@" + target_path + trailing_punct
             return m.group(0)
         return "[blocked-path]" + trailing_punct
+
+    def _replace(m: re.Match) -> str:
+        full_match = m.group(0)
+        cached = seen.get(full_match)
+        if cached is not None:
+            return cached
+        res = _eval_token(m)
+        seen[full_match] = res
+        return res
 
     return _AT_TOKEN_RE.sub(_replace, prompt)
 

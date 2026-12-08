@@ -138,13 +138,48 @@ wechatbridge
 | `WECHATBRIDGE_OPENAI_EMBED_MODEL` | `nomic-embed-text` | OpenAI 兼容向量模型 |
 | `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | _空_ | Bearer key（空 = 不带 Authorization 头，供本地 Ollama） |
 | `WECHATBRIDGE_RECALL_RERANK` | `off` | 模糊区 LLM 复核开关 |
-| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-flash-lite-latest` | 复核模型 id |
+| `WECHATBRIDGE_RECALL_RERANK_PROVIDER` | `auto` | 复核协议 provider：`auto`（配了 `BASE_URL` 时自动走 `systemone`，URL 非法时 fail-closed，未配置则走 `gemini`）/ `gemini` / `systemone` |
+| `WECHATBRIDGE_RECALL_RERANK_BASE_URL` | _空_ | System One / Clef / Jev 复核基址或完整端点（仅允许 `https://`、回环或无 key 局域网 `http://`，禁 userinfo） |
+| `WECHATBRIDGE_RECALL_RERANK_API_KEY` | _空_ | System One / Clef Bearer key（本地回环或无 key 局域网网关可留空；自动纳入 `security` 脱敏） |
+| `WECHATBRIDGE_RECALL_RERANK_MODEL` | `gemini-decision-1` | 复核模型 id（`gemini-decision-1`、`gemini-flash-lite-latest`；`systemone` 下默认 `clef` 面向 Cloudflare，接 Magpie 建议显式设为 `group/classifier`） |
+| `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD` | `0.5` | Decision `noul` 概率判定阈值（`0.05`–`0.95`） |
 | `WECHATBRIDGE_RECALL_TIMEOUT_S` | `3.0` | 召回 provider 超时秒数（0.5–30） |
 | `WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT` | `500000` | 当日向量+复核 token 上限（0 = 不限） |
 | `WECHATBRIDGE_EMBED_CACHE_MAX_ROWS` | `20000` | 内存向量矩阵缓存软上限 |
 | `WECHATBRIDGE_RECALL_VEC_TEXT_LOW/HIGH` | `0.58/0.75` | 文本↔文本余弦阈值 |
 | `WECHATBRIDGE_RECALL_VEC_IMAGE_LOW/HIGH` | `0.62/0.78` | 图↔图余弦阈值 |
 | `WECHATBRIDGE_RECALL_VEC_CROSS_LOW/HIGH` | `0.33/0.40` | 跨模态余弦阈值 |
+
+<details>
+<summary><b>决策复核 3 种常见接入示例（Google Decision 1 / Cloudflare Clef / Jev &amp; 本地 Magpie）</b></summary>
+
+1. **Google Gemini Decision 1**（未设置 `WECHATBRIDGE_RECALL_RERANK_BASE_URL` 时默认使用）：
+
+```dotenv
+WECHATBRIDGE_RECALL_RERANK=on
+WECHATBRIDGE_GEMINI_API_KEY=<GEMINI_API_KEY>
+WECHATBRIDGE_RECALL_RERANK_MODEL=gemini-decision-1
+```
+
+2. **Cloudflare Workers AI Clef**（`auto` 检测到 `BASE_URL` 自动走 `systemone` 并原样保留 `/ai/run` 或 `/ai/run/...` 路径；`/ai/run` 按 `{"model", "input": {"state", "questions"}}` 发送，默认模型 `clef` 面向 Cloudflare）：
+
+```dotenv
+WECHATBRIDGE_RECALL_RERANK=on
+WECHATBRIDGE_RECALL_RERANK_BASE_URL=https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run
+# 或带模型路径写法：.../ai/run/@cf/cloudflare/clef
+WECHATBRIDGE_RECALL_RERANK_API_KEY=<CF_API_TOKEN>
+WECHATBRIDGE_RECALL_RERANK_MODEL=@cf/cloudflare/clef
+```
+
+3. **Jev / 本地 Magpie `/v1/systemone`**（回环/无 key 局域网网关可免 key，基址自动拼接 `/systemone`；注意默认模型 `clef` 面向 Cloudflare，接 Magpie 时建议显式设为 `group/classifier`）：
+
+```dotenv
+WECHATBRIDGE_RECALL_RERANK=on
+WECHATBRIDGE_RECALL_RERANK_BASE_URL=http://127.0.0.1:3425/v1
+WECHATBRIDGE_RECALL_RERANK_MODEL=group/classifier
+```
+
+</details>
 
 <a id="更多配置与运维"></a>
 
