@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.21.2] - 2026-12-08
+
+### Changed
+
+- **更新扩展工具帮助示例词条**：将 `wechatbridge/agy.py`、`wechatbridge/codex.py` 与 `wechatbridge/grok.py` 中 `/mcp` 扩展工具说明的自然语言检索示例词条统一更新为 `router`。
+
 ## [1.21.1] - 2026-12-08
 
 ### Fixed
