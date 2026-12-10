@@ -110,10 +110,14 @@ If you send a video while using a non-Gemini model on `agy` or any other backend
 
 Set `WECHATBRIDGE_MEMORY=on` to save your conversations and images locally under `~/.local/share/wechatbridge/<instance>/memory/` (disabled by default with zero overhead). Before each new task, the bridge skips the last 10 turns or 30 minutes of the current conversation and automatically attaches earlier matching chats or visually similar images.
 
-By default, memory search runs 100% offline on your machine. To add semantic search by meaning, image-text search, or optional secondary relevance filtering (`WECHATBRIDGE_RECALL_RERANK=on`), configure a `gemini` or `openai-compatible` embedding endpoint (timeouts fall back to local search immediately, and `pipx inject wechatbridge-cli numpy` speeds up local vector scoring).
+By default, keyword search and image similarity matching run 100% offline on your machine. If you enable vector search, `gemini` supports both semantic text search and cross-modal image-text search, while `openai-compatible` supports text semantic search only (images continue to match locally offline). Both vector modes can pair with `WECHATBRIDGE_RECALL_RERANK=on` for secondary relevance filtering. External timeouts fall back to local results immediately, and `pipx inject wechatbridge-cli numpy` speeds up local vector scoring.
 
 > [!IMPORTANT]
-> **Privacy notice:** With the default `WECHATBRIDGE_EMBED_PROVIDER=none`, all memory data stays on your machine and nothing is sent over the network. Setting `WECHATBRIDGE_EMBED_PROVIDER=gemini` sends redacted chat text and non-sensitive images to the paid Google Gemini API to compute embeddings and optional relevance scores. Enable external providers only if you accept that data transfer.
+> **Privacy notice:**
+> - **Default (`WECHATBRIDGE_EMBED_PROVIDER=none`)**: All chats and images stay on your machine, and no network requests are made.
+> - **`gemini`**: Sends redacted chat text and non-sensitive images to the paid Google Gemini API (`WECHATBRIDGE_GEMINI_BASE_URL`) to compute multimodal embeddings.
+> - **`openai-compatible`**: Sends redacted chat text only (never images) to your configured `WECHATBRIDGE_OPENAI_EMBED_BASE_URL` (defaults to `http://127.0.0.1:11434/v1`; whether data leaves your machine or LAN depends on whether you point it to a local service or a remote third-party API).
+> - **`WECHATBRIDGE_RECALL_RERANK=on`**: Active only when one of the vector providers above is enabled. Sends redacted query and candidate text snippets (no images) to the paid Google Gemini API, or to your configured `WECHATBRIDGE_RECALL_RERANK_BASE_URL` (`systemone`). Enable external endpoints only if you accept that data transfer.
 
 ## Configuration
 
@@ -159,16 +163,16 @@ WeChatBridge loads the first `.env` file found in this order (without overriding
 | `WECHATBRIDGE_RECALL_HALF_LIFE_DAYS` / `WECHATBRIDGE_RECALL_IMAGE_HAMMING` | `90` / `6` | Time-decay half-life in days and visual similarity threshold for matching images (`0` to `64`). |
 | `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_TURNS` / `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_MINUTES` | `10` / `30` | Skip the last `N` turns or `M` minutes of the current conversation during recall. |
 | `WECHATBRIDGE_MEMORY_MEDIA_MAX_MB` / `WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES` | `2048` / `16384` | Disk cap in MB for archived media and max bytes stored per message. |
-| `WECHATBRIDGE_EMBED_PROVIDER` | `none` | Vector search provider: `none` (offline local only), `gemini`, or `openai-compatible`. |
-| `WECHATBRIDGE_EMBED_MODEL` / `WECHATBRIDGE_EMBED_DIM` | `gemini-embedding-2` / `768` | Gemini embedding model name and vector dimension. |
+| `WECHATBRIDGE_EMBED_PROVIDER` | `none` | Vector search provider: `none` (offline local only), `gemini` (text and image vectors), or `openai-compatible` (text vectors only). |
+| `WECHATBRIDGE_EMBED_MODEL` / `WECHATBRIDGE_EMBED_DIM` | `gemini-embedding-2` / `768` | Gemini embedding model name, and shared vector dimension (used by both `gemini` and `openai-compatible`). |
 | `WECHATBRIDGE_GEMINI_API_KEY` / `WECHATBRIDGE_GEMINI_BASE_URL` | _empty_ / Google URL | Gemini API key (store in `0600` `.env`) and REST base URL. |
-| `WECHATBRIDGE_OPENAI_EMBED_BASE_URL` / `WECHATBRIDGE_OPENAI_EMBED_MODEL` / `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | `http://127.0.0.1:11434/v1` / `nomic-embed-text` / _empty_ | Endpoint URL, model name, and optional API key for Ollama or OpenAI-compatible embeddings. |
-| `WECHATBRIDGE_RECALL_RERANK` / `WECHATBRIDGE_RECALL_RERANK_PROVIDER` / `WECHATBRIDGE_RECALL_RERANK_MODEL` | `off` / `auto` / `gemini-decision-1` | Optional secondary relevance filter (`gemini` or `systemone`; use `@cf/cloudflare/clef` on Cloudflare or `group/classifier` on Magpie). |
+| `WECHATBRIDGE_OPENAI_EMBED_BASE_URL` / `WECHATBRIDGE_OPENAI_EMBED_MODEL` / `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | `http://127.0.0.1:11434/v1` / `nomic-embed-text` / _empty_ | Endpoint URL, model name, and optional API key for Ollama or OpenAI-compatible text embeddings (sends redacted text only). |
+| `WECHATBRIDGE_RECALL_RERANK` / `WECHATBRIDGE_RECALL_RERANK_PROVIDER` / `WECHATBRIDGE_RECALL_RERANK_MODEL` | `off` / `auto` / `gemini-decision-1` | Optional secondary relevance filter (requires vector search), provider (`auto`, `gemini`, or `systemone`; `auto` uses `systemone` when `WECHATBRIDGE_RECALL_RERANK_BASE_URL` is set), and model name (`@cf/cloudflare/clef` on Cloudflare, `group/classifier` on Magpie). |
 | `WECHATBRIDGE_RECALL_RERANK_BASE_URL` / `WECHATBRIDGE_RECALL_RERANK_API_KEY` / `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD` | _empty_ / _empty_ / `0.5` | Endpoint URL, optional key, and score threshold (`0.05` to `0.95`) for secondary relevance filtering. |
 | `WECHATBRIDGE_RECALL_TIMEOUT_S` / `WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT` / `WECHATBRIDGE_EMBED_CACHE_MAX_ROWS` | `3.0` / `500000` / `20000` | Timeout in seconds, daily token cap, and max cached vectors in RAM. |
 | `WECHATBRIDGE_RECALL_VEC_TEXT_LOW` / `WECHATBRIDGE_RECALL_VEC_TEXT_HIGH` | `0.58` / `0.75` | Lower and upper similarity cutoffs for text-to-text vector search. |
-| `WECHATBRIDGE_RECALL_VEC_IMAGE_LOW` / `WECHATBRIDGE_RECALL_VEC_IMAGE_HIGH` | `0.62` / `0.78` | Lower and upper similarity cutoffs for image-to-image vector search. |
-| `WECHATBRIDGE_RECALL_VEC_CROSS_LOW` / `WECHATBRIDGE_RECALL_VEC_CROSS_HIGH` | `0.33` / `0.40` | Lower and upper similarity cutoffs for image-to-text and text-to-image vector search. |
+| `WECHATBRIDGE_RECALL_VEC_IMAGE_LOW` / `WECHATBRIDGE_RECALL_VEC_IMAGE_HIGH` | `0.62` / `0.78` | Lower and upper similarity cutoffs for image-to-image vector search (`gemini` only). |
+| `WECHATBRIDGE_RECALL_VEC_CROSS_LOW` / `WECHATBRIDGE_RECALL_VEC_CROSS_HIGH` | `0.33` / `0.40` | Lower and upper similarity cutoffs for image-to-text and text-to-image vector search (`gemini` only). |
 
 </details>
 
