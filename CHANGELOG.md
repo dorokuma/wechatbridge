@@ -5,6 +5,18 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-09
+
+### Added
+
+- **原生视频理解支持（对齐微信官方 iLink 协议，@tencent-weixin/openclaw-weixin 2.4.10）**：
+  - 入站 `video_item`（`item_type == 5`）不再归入不支持类型：解析 `video_item.media` 与 `video_size` / `play_length`，引用摘要支持 `[视频]`，`main._inspect_inbound_msg` 将视频纳入 `has_content` / 媒体识别。
+  - 流式 CDN 下载 + 流式 AES-128-ECB 解密落盘：`ILinkClient.download_and_decrypt_media_to_path` 分块拉取密文、增量解密写入 `.part` 临时文件并同步计算 SHA-256，内存占用 O(1)（100 MiB 视频不再整份进内存）；严格复用 URL 白名单（`_is_allowed_media_url`）、密文/明文双重体积上限与可配置超时，任何失败均原子清理临时文件并抛出区分体积超限（`ValueError`）与下载/解密失败（`RuntimeError`）的清晰异常。
+  - `inbound_media.download_and_save_video` 落盘至 `session_dir/videos/<uuid>.<ext>`（按魔数识别 mp4/mov/webm/mkv，默认 `.mp4`）；`prepare_media_validation("video")` 强制要求非空 `aes_key`（缺失直接拒收，绝不回退明文下载）且存在 `encrypt_query_param` 或 `full_url`；入站 `video_size`（密文字节数）超过上限时下载前快速拒绝（留 16 B PKCS#7 余量）。
+  - 后端能力门控（不支持则不下载视频）：仅 `agy` 后端原生支持视频理解；`codex` / `grok` / `dsh` / `pig` 直接回提示卡片（引导 `/backend agy`）；`agy` 显式配置了名称以 `claude` 开头的模型（大小写不敏感）时同样不下载并引导 `/model gemini-...`；`agy` + 默认模型或 Gemini 模型放行，流式下载后拼入 `@{save_path}` 与分析提示语（支持纯视频、视频+文字、视频+引用）。
+  - 配置对齐官方上限：新增 `WECHATBRIDGE_MAX_INBOUND_VIDEO_BYTES`（默认 `104857600` = 100 MiB，对齐官方 `WEIXIN_MEDIA_MAX_BYTES`）与 `WECHATBRIDGE_INBOUND_VIDEO_TIMEOUT`（默认 `120.0` 秒）；`WECHATBRIDGE_MAX_INBOUND_BYTES`（20 MiB，图片/文档）保持不变。
+  - 目录隔离与自动清理：`videos` 加入 `artifacts._SNAPSHOT_SKIP_DIR_NAMES`、`grok._GROK_SKIP_DIR_NAMES`（防 fallback 扫描误回传入站视频）与 `cleanup._SESSION_TEMP_REL_DIRS`（纳入 TTL 自动清理）；`security._sanitize_prompt_at_paths` 正常放行 `session_dir/videos/<uuid>.mp4`。
+  - 不支持类型提示文案更新：去掉“暂不支持视频”，说明支持文字、图片、语音、文档文件和视频（仅限 agy + Gemini），仍不支持表情包/卡片消息；新增气泡标题登记至 `formatting._KNOWN_BRIDGE_BUBBLE_TITLES`。
 ## [1.21.2] - 2026-12-08
 
 ### Changed

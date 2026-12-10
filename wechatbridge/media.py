@@ -14,9 +14,10 @@ from dataclasses import dataclass
 class MediaItem:
     """One inbound media attachment.
 
-    ``kind`` is one of ``"image"`` / ``"file"`` / ``"voice"``.  The sha256 is
-    computed once when bytes are written to disk (in a worker thread); voice
-    items carry a transcript instead of a file hash.
+    ``kind`` is one of ``"image"`` / ``"file"`` / ``"video"`` / ``"voice"``.
+    The sha256 is computed once when bytes are written to disk (in a worker
+    thread — or streamed for videos, which never hold the full file in RAM);
+    voice items carry a transcript instead of a file hash.
     """
 
     kind: str

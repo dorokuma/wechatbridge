@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import sys
 import asyncio
+import json
 import os
 import re
 import time
@@ -32,6 +33,9 @@ from .outbox import flush_pending_replies, remember_context_token, send_media_to
 from .outbound_artifacts import send_artifacts_back
 from .postrun import current_turn
 from .prompting import current_record as _current_record
+from .prefs import (
+    normalize_prefs, apply_memory_to_active, _default_backend, default_prefs,
+)
 from .ref_index import lookup_ref_message, record_ref_message, record_ref_messages
 from .slash_meta import _HANDLED, _handle_slash
 from .result import RunResult
@@ -156,6 +160,10 @@ def _extract_ref_text(msg: dict) -> str:
             raw_ii = mi.get("image_item")
             if isinstance(raw_ii, dict):
                 body = "[图片]"
+        if not body:
+            raw_vi = mi.get("video_item")
+            if isinstance(raw_vi, dict):
+                body = "[视频]"
     if not body:
         title = ref.get("title")
         body = title if isinstance(title, str) else ""
@@ -195,9 +203,159 @@ def _format_ref_prompt(ref_text: str, user_text: str) -> str:
     return f"[引用消息]\n{ref_text}\n\n{user_text}"
 
 
+# Native video understanding is only supported by the agy backend with a
+# video-capable model (Gemini family / its default).  codex / grok / dsh / pig
+# and the agy+Claude slot are hard-gated BEFORE any download — no attempt to
+# adapt an unsupported backend.
+_VIDEO_CAPABILITY_BACKEND = "agy"
+_VIDEO_UNSUPPORTED_BACKEND_DETAIL = (
+    "当前后端不支持视频理解，视频未下载。\n\n"
+    "- 发送 `/backend agy` 切换到 agy（支持视频的 Gemini 模型）后再发视频。"
+)
+_VIDEO_UNSUPPORTED_MODEL_DETAIL = (
+    "当前 agy 模型不支持视频理解，视频未下载。\n\n"
+    "- 发送 `/model gemini-...` 切换到支持视频的 Gemini 模型后再发视频。"
+)
+_VIDEO_PREFS_READ_FAIL_DETAIL = (
+    "偏好设置读取失败，视频未下载。\n\n"
+    "- 发送 `/backend agy` 或 `/model ...` 重写偏好后再发视频。"
+)
+
+
+def _model_is_video_capable(model: str) -> bool:
+    """Normalised model-family match for the agy video gate.
+
+    ``""`` (empty pref → backend default Gemini) passes.  Otherwise the
+    model is lowercased and split on ``/`` segments; the BASE model name is
+    the first non-empty segment, with any ``vendor/`` prefix stripped and a
+    trailing ``-suffix`` removed (``google/gemini-2.5-pro`` → ``gemini-2.5-pro``
+    → ``gemini``).  The family must START with ``gemini`` — a model whose name
+    merely CONTAINS the substring (``not-gemini``, ``my-gemini-x``) is
+    refused.
+    """
+    model = str(model or "").strip().lower()
+    if not model:
+        return True
+    # Take the last ``/`` segment (``vendor/model`` → ``model``), then the
+    # root family token before the first ``-``.
+    base = ""
+    for seg in model.split("/"):
+        seg = seg.strip()
+        if seg:
+            base = seg
+    root = base.split("-", 1)[0]
+    return root == "gemini"
+
+
+def _video_prefs_snapshot(session_dir_fn, prefs_fn):
+    """ONE snapshot read of the session ``prefs.json`` for the video gate.
+
+    Resolution order (all inside ONE read of the same file):
+
+    1. ``prefs.json`` genuinely MISSING (``FileNotFoundError``): resolve the
+       SAME-SOURCE DEFAULTS (``prefs.default_prefs()`` → project backend +
+       empty model = CLI default) — agy + default Gemini passes.  NEVER a
+       second ``_get_backend()``/``load_prefs()`` re-read of the missing file.
+    2. The file EXISTS: read it ONCE and parse it, then resolve the ACTIVE
+       backend and the model in ``by_backend[backend]`` with ``prefs.py``'s
+       own ``normalize_prefs`` / ``apply_memory_to_active`` — the SAME
+       resolution ``load_prefs()`` uses, so a top-level Gemini value paired
+       with a Claude active slot (``by_backend.agy.model = claude``) is
+       caught (the stale top-level model never outlives the slot).
+       - directory at the path, permission error, non-UTF-8 bytes, invalid
+         JSON, or a JSON root that is not an object (``null`` / list / number)
+         → ``broken=True``, the gate fails CLOSED.
+
+    ``prefs.load_prefs()`` keeps its swallow-and-default behaviour for every
+    other caller; this snapshot is the video gate's own single-read probe and
+    nothing else changes.  The read never raises.
+    """
+    try:
+        prefs_path = os.path.join(session_dir_fn(), "prefs.json")
+        with open(prefs_path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        d = default_prefs()
+        return str(d.get("backend") or ""), str(d.get("model") or ""), False
+    except (OSError, ValueError, UnicodeDecodeError):
+        # OSError covers IsADirectoryError / PermissionError; ValueError covers
+        # invalid JSON AND (as a subclass path) non-UTF-8 decode errors raised
+        # by the text-mode read; UnicodeDecodeError is listed explicitly for
+        # clarity (it is a ValueError subclass).
+        return "", "", True
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return "", "", True
+    if not isinstance(data, dict):
+        # JSON root must be an object: null / list / number / string is broken.
+        return "", "", True
+    prefs = normalize_prefs(data)
+    backend = prefs.get("backend") or _default_backend()
+    apply_memory_to_active(prefs, backend)
+    model = prefs.get("model")
+    return (
+        str(backend or ""),
+        str(model or ""),
+        False,
+    )
+
+
+def _video_capability_gate(load_prefs_fn) -> str | None:
+    """Return the user-facing notice text when the current backend/model
+    cannot understand video, else ``None``.
+
+    The backend and model are resolved from ONE single-read snapshot of the
+    session ``prefs.json`` (:func:`_video_prefs_snapshot`) — never a second
+    ``os.path.isfile`` probe and never a second read.  Only ``agy`` natively
+    supports video.  On agy, an EMPTY model pref uses the backend default
+    (Gemini — passes); an explicit model must belong to the ``gemini`` FAMILY
+    after normalisation (:func:`_model_is_video_capable` — ``not-gemini`` is
+    refused, not passed).  Any other explicit model (``claude-*``, unknown
+    names) is refused and the user is told to switch to a Gemini model.  A
+    prefs.json that exists but cannot be read/decoded/parsed, or whose JSON
+    root is not an object, fails CLOSED with a distinct read-failure notice.
+    The snapshot read never raises, so ``_get_backend()`` cannot throw an
+    uncaught exception ahead of the notice branch.
+    """
+    _sess_fn = _main_attr("get_session_dir", get_session_dir)
+    _prefs_fn = load_prefs_fn if load_prefs_fn is not None else _main_attr(
+        "load_prefs", load_prefs
+    )
+    backend_name, model, broken = _video_prefs_snapshot(_sess_fn, _prefs_fn)
+    if broken:
+        logger.warning("prefs.json 存在但读取/解析失败，视频门控 fail-closed")
+        return _VIDEO_PREFS_READ_FAIL_DETAIL
+    backend_name = str(backend_name or "").lower()
+    if backend_name != _VIDEO_CAPABILITY_BACKEND:
+        return _VIDEO_UNSUPPORTED_BACKEND_DETAIL
+    if not _model_is_video_capable(model):
+        return _VIDEO_UNSUPPORTED_MODEL_DETAIL
+    return None
+
+
+def _video_gate_notice(gate_detail: str) -> str:
+    """Notice card for a video gated by backend/model capability."""
+    return format_notice("当前后端不支持视频理解", gate_detail)
+
 
 def _extract_msg_parts(msg: dict) -> tuple:
-    """Extract (text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count, ref_text)."""
+    """Extract (text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count, video_count, ref_text, video_media, video_size, play_length, has_video, primary_kind, primary_media).
+
+    ``has_video`` is an independent existence marker: True whenever ANY
+    ``type == 5`` item appears, even with an empty ``video_item``/``media`` or
+    a missing ``aes_key``.  ``primary_kind`` is the first attachment kind in
+    original ``item_list`` order (``"image"`` / ``"file"`` / ``"video"`` /
+    ``None``) — the single selector shared by the single-message path and
+    batch Phase B/C so the download kind and the unpack kind can never
+    diverge.  ``primary_media`` is the payload bound to the first attachment
+    IN THE SAME PASS: once the first media item (image/file/video) is seen
+    its kind locks — whether or not it carries a URL — and NO later
+    same-type item ever replaces it (a bad first image + good second image
+    never swaps the payload; the missing-information error card is emitted
+    for the first attachment).  ``video_count`` accumulates EVERY type=5
+    item on the same per-item basis as ``image_count``.
+    """
     raw_items = msg.get("item_list") if isinstance(msg, dict) else []
     item_list = raw_items if isinstance(raw_items, list) else []
     ref_text = _extract_ref_text(msg)
@@ -207,9 +365,20 @@ def _extract_msg_parts(msg: dict) -> tuple:
     file_name = ""
     voice_text = ""
     has_voice = False
+    has_video = False
     unsupported_types: list = []
     media_count = 0
     image_count = 0
+    video_count = 0
+    video_media = None
+    video_size = None
+    play_length = None
+    # First-attachment lock: the FIRST media item by original item_list order
+    # wins — kind, payload and filename bound in the SAME pass, regardless of
+    # whether it carries a URL.  Later items never touch these slots.
+    primary_kind = None
+    primary_media = None
+    locked = False
     for item in item_list:
         if not isinstance(item, dict):
             continue
@@ -222,13 +391,19 @@ def _extract_msg_parts(msg: dict) -> tuple:
         elif item_type == 2:
             media_count += 1
             image_count += 1
-            if image_media is None:
+            if not locked:
+                locked = True
+                primary_kind = "image"
                 raw_ii = item.get("image_item")
                 image_item = raw_ii if isinstance(raw_ii, dict) else {}
                 raw_media = image_item.get("media")
                 media = raw_media if isinstance(raw_media, dict) else {}
+                # Payload is the first image's media ONLY when it carries a
+                # URL; otherwise it stays None (locked kind reports missing
+                # information) and no later image supplies it.
                 if media.get("encrypt_query_param") or media.get("full_url"):
-                    image_media = media
+                    primary_media = media
+                image_media = primary_media
         elif item_type == 3 and not has_voice:
             # Voice: WeChat transcribes to text server-side (voice_item.text).
             # Only passthrough the text — no silk decode / no ASR (dmit 1c965Mi).
@@ -239,18 +414,53 @@ def _extract_msg_parts(msg: dict) -> tuple:
             has_voice = True
         elif item_type == 4:
             media_count += 1
-            if file_media is None:
+            if not locked:
+                locked = True
+                primary_kind = "file"
                 raw_fi = item.get("file_item")
                 fi = raw_fi if isinstance(raw_fi, dict) else {}
                 raw_media = fi.get("media")
                 media = raw_media if isinstance(raw_media, dict) else {}
                 if media.get("encrypt_query_param") or media.get("full_url"):
-                    file_media = media
-                    raw_fn = fi.get("file_name")
-                    file_name = raw_fn if isinstance(raw_fn, str) else ""
+                    primary_media = media
+                file_media = primary_media
+                raw_fn = fi.get("file_name")
+                file_name = raw_fn if isinstance(raw_fn, str) else ""
+        elif item_type == 5:
+            # Video: iLink sends video_item with encrypted media (same
+            # structure as image/file media) plus optional video_size /
+            # play_length metadata.  ANY type=5 item — even one whose
+            # video_item/media is empty or lacks aes_key — sets the
+            # independent has_video marker so downstream classification,
+            # slash-command protection and the gate run on it (never a
+            # silent skip / control-command fallback).
+            media_count += 1
+            video_count += 1
+            has_video = True
+            if not locked:
+                locked = True
+                primary_kind = "video"
+                raw_vi = item.get("video_item")
+                video_item = raw_vi if isinstance(raw_vi, dict) else {}
+                raw_media = video_item.get("media")
+                media = raw_media if isinstance(raw_media, dict) else {}
+                # Always keep the marker — even when empty — so routing
+                # recognises a valid video message and replies with the
+                # error card (prepare_media_validation) with zero download.
+                primary_media = media if isinstance(media, dict) else {}
+                video_media = primary_media
+                raw_size = video_item.get("video_size")
+                video_size = raw_size if isinstance(raw_size, (int, float)) else None
+                raw_len = video_item.get("play_length")
+                play_length = raw_len if isinstance(raw_len, (int, float)) else None
         elif item_type not in (1, 2, 3, 4):
             unsupported_types.append(item_type)
-    return text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, image_count, ref_text
+    return (
+        text, image_media, file_media, file_name, voice_text, has_voice,
+        unsupported_types, media_count, image_count, video_count, ref_text,
+        video_media, video_size, play_length, has_video, primary_kind,
+        primary_media,
+    )
 
 
 def _fill_media_provenance(item, msg: dict):
@@ -292,14 +502,35 @@ def _record_source_msg_ids(rec, msgs) -> None:
 
 
 def _record_inbound_ref_ids(msg: dict, parts: tuple) -> None:
-    """Index inbound ``message_id`` and item ``msg_id`` for quote-by-id lookup."""
+    """Index inbound ``message_id`` and item ``msg_id`` for quote-by-id lookup.
+
+    The summary follows the SAME first-attachment selector as the download
+    path (``primary_kind``, parts[15]) — strictly by that kind, never by the
+    ``has_video`` existence marker (a video after an image/file is indexed as
+    the FIRST kind, and an image after a file is indexed as ``[文件]``).
+    """
     if not isinstance(msg, dict) or not parts:
         return
     text, image_media, file_media, file_name, voice_text, has_voice = parts[:6]
     image_count = parts[8] if len(parts) > 8 else 0
+    video_media = parts[11] if len(parts) > 11 else None
+    has_video = parts[14] if len(parts) > 14 else (video_media is not None)
+    primary_kind = parts[15] if len(parts) > 15 else None
     summary = text.strip() if isinstance(text, str) else ""
     if not summary:
-        if image_media is not None or image_count > 0:
+        # Strictly follow ``primary_kind`` (the FIRST attachment kind): a
+        # file followed by an image with no text indexes as ``[文件]``, never
+        # ``[图片]`` (image_count>0 must not outrank the primary file kind).
+        if primary_kind == "video":
+            summary = "[视频]"
+        elif primary_kind == "image":
+            summary = "[图片]"
+        elif primary_kind == "file":
+            fname = file_name.strip() if isinstance(file_name, str) else ""
+            summary = f"[文件] {fname}" if fname else "[文件]"
+        elif image_media is not None or image_count > 0:
+            # No locked primary kind (defensive fallback for legacy parts
+            # tuples): only THEN do the existence markers decide.
             summary = "[图片]"
         elif file_media is not None or (isinstance(file_name, str) and file_name.strip()):
             fname = file_name.strip() if isinstance(file_name, str) else ""
@@ -405,6 +636,7 @@ async def _process_batch_body(
                     raw_texts.append(_t)
         if raw_texts:
             rec.raw_user_text = "\n".join(raw_texts)
+    # Batch媒体清单登记在每消息下载成功后进行（见下），此处不再预登记。
 
     remember_context_token(context_token, from_user)
     await _flush(client, context_token=context_token)
@@ -433,6 +665,8 @@ async def _process_batch_body(
     has_text = False
     image_count = 0
     file_count = 0
+    video_count = 0
+    video_notice = ""
     has_multi_media = False
 
     # ---- Phase A: 顺序预解析 + token 推进（零并发） ----------------------------
@@ -445,37 +679,77 @@ async def _process_batch_body(
             remember_context_token(m_ctx, from_user)
         parts_m = _extract_msg_parts(m)
         _record_inbound_ref_ids(m, parts_m)
-        text, image_media, file_media, file_name, voice_text, has_voice, _, media_count, _ic, ref_text = parts_m
+        text, image_media, file_media, file_name, voice_text, has_voice, _, media_count, _ic, _vc, ref_text, video_media, video_size, _pl, has_video, primary_kind, primary_media = parts_m
         if media_count > 1:
             has_multi_media = True
             logger.info("批量多附件消息 from=%s count=%d", from_user, media_count)
+        # The FIRST attachment kind by original item_list order — the single
+        # selector shared by Phase B (queue) and Phase C (unpack); both always
+        # download AND unpack the same kind, so a 5-tuple is never unpacked as
+        # a 4-tuple and neither attachment is silently dropped.
+        p_kind = primary_kind if primary_kind in ("image", "file", "video") else None
+        # Primary media dict bound to the primary kind IN THE SAME extraction
+        # pass (parts[15]): a type=5 item with an empty media still yields {}
+        # — kept so validation/gate run, not skipped — and a first attachment
+        # without a usable media dict yields None, which validation reports as
+        # missing information for THAT kind (never a silent pass, never a
+        # fallback to a later same-type attachment).
+        p_media = primary_media if p_kind is not None else None
         prepared.append({
             "text": text, "image": image_media, "file": file_media,
             "file_name": file_name, "voice": voice_text,
-            "has_voice": has_voice, "kind": None, "result": None,
+            "has_voice": has_voice, "kind": p_kind, "result": None,
             "ref": ref_text, "msg": m,
+            "video": video_media, "video_size": video_size,
+            "media": p_media, "has_video": has_video,
         })
 
     # ---- Phase B: unified media pipeline (Semaphore(3) + cancel drain) -------
     # download_media_batch owns the bounded concurrency, worker-thread write +
     # single-pass sha256, and the `except BaseException` cancel/gather drain for
     # relogin.  We keep results by original index for Phase C's ordered assembly.
-    media_indices = [
-        i for i, p in enumerate(prepared)
-        if (p["image"] and p["image"].get("aes_key"))
-        or (not p["image"] and p["file"] and p["file"].get("aes_key"))
-    ]
+    # A message with a primary attachment kind is ALWAYS evaluated (gate /
+    # validation first) — including videos with no aes_key or empty media,
+    # which get an explicit error instead of a silent skip.
+    media_indices = [i for i, p in enumerate(prepared) if p["kind"] is not None]
     specs = []
     for i in media_indices:
         p = prepared[i]
-        p["kind"] = "image" if p["image"] else "file"
-        media = p["image"] if p["image"] else p["file"]
-        specs.append((p["kind"], media, p["file_name"]))
+        kind = p["kind"]
+        media = p["media"]
+        if kind == "video":
+            # 能力门控 + 校验在入下载队列前完成：未通过门控/校验的视频不入队、
+            # 不下载（错误卡延到 Phase C 发给用户，不吞通知）。
+            # ``None`` 让门控解析 main 上的实时（可能被 patch 的）load_prefs。
+            gate = _video_capability_gate(None)
+            if gate is not None:
+                if not video_notice:
+                    video_notice = _video_gate_notice(gate)
+                logger.info("批量视频被能力门控拦截 from=%s，未入下载队列", from_user)
+                p["blocked"] = "gate"
+                continue
+            prepared[i]["blocked"] = inbound_media.prepare_media_validation("video", media)
+            if prepared[i]["blocked"] is not None:
+                continue
+            p["queued"] = True
+            specs.append(("video", media, p["file_name"], p.get("video_size")))
+            continue
+        # image / file: validation BEFORE queueing (missing aes_key → explicit
+        # error in Phase C, zero download — never a silent skip).
+        prepared[i]["blocked"] = inbound_media.prepare_media_validation(kind, media)
+        if prepared[i]["blocked"] is not None:
+            continue
+        p["queued"] = True
+        specs.append((kind, media, p["file_name"]))
     outcomes = await inbound_media.download_media_batch(
         client, session_dir, specs,
         concurrency=_BATCH_MEDIA_DOWNLOAD_CONCURRENCY,
     )
-    for i, outcome in zip(media_indices, outcomes):
+    # Align by spec order (only queued specs downloaded).  ``queued`` is set
+    # exactly when the spec was appended, so it is the reliable "was queued"
+    # discriminator (result is None otherwise).
+    queued = [i for i in media_indices if prepared[i].get("queued")]
+    for i, outcome in zip(queued, outcomes):
         prepared[i]["result"] = outcome
 
     # ---- Phase C: 严格按原始下标 0..N-1 组装 ----------------------------------
@@ -499,10 +773,45 @@ async def _process_batch_body(
             composed = _format_ref_prompt(ref_text, user_text) if user_text else f"[引用消息]\n{ref_text}\n"
         else:
             composed = user_text
-        if image_media:
-            if not image_media.get("aes_key"):
-                logger.warning("批量图片缺少 aes_key from=%s", from_user)
-                errors.append("部分图片信息不完整，请重新发送。")
+        kind = p["kind"]
+        if kind in ("image", "file", "video"):
+            # Gate-blocked video: notice already collected in video_notice in
+            # Phase B; the composed caption of THIS message is still delivered
+            # alongside the batch prompt (不丢附言), so the message is not
+            # skipped here — only its download is skipped.
+            if kind == "video" and p.get("blocked") == "gate":
+                if composed:
+                    parts.append(composed)
+                    has_text = True
+                continue
+            # Validation blocked (missing aes_key / URL / empty media): explicit
+            # error, zero download — never a silent skip, and the composed
+            # caption of THIS message is still delivered alongside it.
+            if p.get("blocked") is not None:
+                if kind == "video":
+                    errors.append("部分视频信息不完整，请重新发。")
+                elif kind == "image":
+                    logger.warning("批量图片缺少 aes_key/URL from=%s", from_user)
+                    errors.append("部分图片信息不完整，请重新发送。")
+                else:
+                    logger.warning("批量文件缺少 aes_key/URL from=%s", from_user)
+                    errors.append("部分文件信息不完整，请重新发送。")
+                if composed:
+                    parts.append(composed)
+                    has_text = True
+                continue
+            if not p.get("queued") or p["result"] is None:
+                # Not queued and not blocked: defensive — treat as an error,
+                # keep the caption so the user's text is never dropped.
+                if kind == "video":
+                    errors.append("部分视频没处理好，请重新发。")
+                elif kind == "image":
+                    errors.append("部分图片没处理好，请重新发。")
+                else:
+                    errors.append("部分文件没处理好，请重新发。")
+                if composed:
+                    parts.append(composed)
+                    has_text = True
                 continue
             try:
                 res = p["result"]
@@ -514,49 +823,55 @@ async def _process_batch_body(
                 # by the `except Exception` below.
                 if isinstance(res, BaseException):
                     raise res
-                save_path, nbytes, ext, item = res
-                item = _fill_media_provenance(item, p["msg"])
-                _record_media(rec, item)
-                logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
-                image_count += 1
-                if composed:
-                    parts.append(composed)
-                    has_text = True
-                parts.append(f"@{save_path}")
-            except Exception as e:
-                logger.exception("批量图片下载/解密失败: %s", e)
-                if isinstance(e, ValueError) and "过大" in str(e):
-                    errors.append("部分图片太大，发不进来。")
+                if kind == "video":
+                    # Video downloads return the 5-tuple — unpack 5, never 4.
+                    save_path, nbytes, ext, _sha, item = res
                 else:
-                    errors.append("部分图片没处理好，请重新发。")
-        elif file_media:
-            if not file_media.get("aes_key"):
-                logger.warning("批量文件缺少 aes_key from=%s", from_user)
-                errors.append("部分文件信息不完整，请重新发送。")
-                continue
-            try:
-                res = p["result"]
-                if isinstance(res, BaseException):
-                    raise res
-                save_path, nbytes, ext, item = res
+                    save_path, nbytes, ext, item = res
                 item = _fill_media_provenance(item, p["msg"])
                 _record_media(rec, item)
-                logger.info("批量文件已保存 %s (%d bytes)", save_path, nbytes)
-                file_count += 1
+                if kind == "video":
+                    logger.info("批量视频已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
+                    video_count += 1
+                elif kind == "image":
+                    logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
+                    image_count += 1
+                else:
+                    logger.info("批量文件已保存 %s (%d bytes)", save_path, nbytes)
+                    file_count += 1
                 if composed:
                     parts.append(composed)
                     has_text = True
-                safe_orig_name = _main_attr("_sanitize_display_filename", lambda s: s)(file_name)
-                if safe_orig_name:
-                    parts.append(f"[附件（原文件名：{safe_orig_name}）: @{save_path}]")
+                if kind == "file":
+                    safe_orig_name = _main_attr("_sanitize_display_filename", lambda s: s)(file_name)
+                    if safe_orig_name:
+                        parts.append(f"[附件（原文件名：{safe_orig_name}）: @{save_path}]")
+                    else:
+                        parts.append(f"@{save_path}")
                 else:
                     parts.append(f"@{save_path}")
             except Exception as e:
-                logger.exception("批量文件下载/解密失败: %s", e)
-                if isinstance(e, ValueError) and "过大" in str(e):
-                    errors.append("部分文件太大，发不进来。")
+                logger.exception("批量%s下载/解密失败: %s", kind, e)
+                if kind == "video":
+                    if isinstance(e, ValueError) and "过大" in str(e):
+                        errors.append("部分视频太大，发不进来。")
+                    else:
+                        errors.append("部分视频没处理好，请重新发。")
+                elif kind == "image":
+                    if isinstance(e, ValueError) and "过大" in str(e):
+                        errors.append("部分图片太大，发不进来。")
+                    else:
+                        errors.append("部分图片没处理好，请重新发。")
                 else:
-                    errors.append("部分文件没处理好，请重新发。")
+                    if isinstance(e, ValueError) and "过大" in str(e):
+                        errors.append("部分文件太大，发不进来。")
+                    else:
+                        errors.append("部分文件没处理好，请重新发。")
+                # 不丢附言：下载/解密失败时本条消息的附言独立保留，不受整批
+                # has_text 影响（排在另一条文字后的失败附件也必须送达附言）。
+                if composed:
+                    parts.append(composed)
+                    has_text = True
         elif has_voice:
             if voice_text.strip():
                 vtext = voice_text.strip()
@@ -577,9 +892,15 @@ async def _process_batch_body(
         _active_run = _main_attr("_active_run", None)
         if _active_run is not None:
             _active_run.in_reply_phase = True
+        if video_notice and errors:
+            fail_text = video_notice + "\n\n注意：" + "；".join(errors)
+        elif video_notice:
+            fail_text = video_notice
+        else:
+            fail_text = format_error("消息处理失败", errors[0] if errors else "未能解析出有效内容，请重新发送。")
         fail_res = await _send_to_user(
             client,
-            format_error("消息处理失败", errors[0] if errors else "未能解析出有效内容，请重新发送。"),
+            fail_text,
             context_token=context_token,
             to_user=from_user,
         )
@@ -587,7 +908,7 @@ async def _process_batch_body(
             rec.send_ok = _main_attr("send_succeeded", send_succeeded)(fail_res)
         return
 
-    if not has_text and image_count > 0 and file_count == 0:
+    if not has_text and image_count > 0 and file_count == 0 and video_count == 0:
         prompt = (
             f"请结合以下按时间顺序发送的共 {image_count} 张图片，综合描述或分析它们的内容：\n"
             + "\n".join(parts)
@@ -605,20 +926,38 @@ async def _process_batch_body(
     )
     result = await _gate_and_run(client, from_user, context_token, prompt)
     if result is None:
+        # Dangerous-command confirmation was triggered by another message in
+        # this batch: the gate sent its own confirm card, but the collected
+        # video gate notice AND the accumulated validation errors must NOT be
+        # swallowed by the early return (不吞通知、不丢错误).
+        if video_notice or errors:
+            if video_notice and errors:
+                extra_text = video_notice + "\n\n注意：" + "；".join(errors)
+            elif video_notice:
+                extra_text = video_notice
+            else:
+                extra_text = "注意：" + "；".join(errors)
+            await _send_to_user(
+                client, extra_text,
+                context_token=context_token, to_user=from_user,
+            )
         return
     reply, artifacts = result
     multi_media_notice = (
-        "单次消息仅处理首个附件，其余附件已忽略，请分条发送。\n\n"
+        "单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送。\n\n"
         if has_multi_media
         else ""
     )
+    # Gate/error notices must reach the user even when text/images succeeded
+    # alongside blocked videos (不吞通知、不丢附言)。
+    notice_prefix = (video_notice + "\n\n") if video_notice else ""
     err_prefix = ("注意：" + "；".join(errors) + "\n\n") if errors else ""
     _active_run = _main_attr("_active_run", None)
     if _active_run is not None:
         _active_run.in_reply_phase = True
     send_res = await _send_to_user(
         client,
-        multi_media_notice + err_prefix + reply,
+        multi_media_notice + notice_prefix + err_prefix + reply,
         context_token=context_token,
         to_user=from_user,
     )
@@ -652,7 +991,22 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
 
     parts_m = _extract_msg_parts(msg)
     _record_inbound_ref_ids(msg, parts_m)
-    text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, _ic, ref_text = parts_m
+    text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types, media_count, _ic, _vc, ref_text, video_media, video_size, _play_length, has_video, primary_kind, primary_media = parts_m
+    # Media-existence marker for the pending-confirm decision: an attachment
+    # whose payload is missing (bad first image/file) is STILL media, so a
+    # pending danger confirmation must not turn it into a "pure text cancel"
+    # and return before the first-kind error card is delivered (oracle #1).
+    # Driven by the locked primary kind (or the independent has_video marker).
+    has_media = bool(primary_kind)
+    # Single attachment selector (original item_list order): the case branches
+    # below follow this kind so single/batch agree on WHICH attachment wins.
+    # ``primary_media`` (parts[15]) is the payload bound to the primary kind
+    # IN THE SAME extraction pass — a first attachment without a usable media
+    # dict yields None and validation reports missing information for THAT
+    # kind; a later same-type attachment never supplies the payload and the
+    # ``elif has_video`` fallback can never steal the selection.
+    sel_kind = primary_kind if primary_kind in ("image", "file", "video") else None
+    sel_media = primary_media if sel_kind is not None else None
 
     # Seam 3: enrich the current turn record with structured fields.  The
     # prompt (user_text) is filled in later once media/ref composition happens.
@@ -662,8 +1016,11 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
         _record_source_msg_ids(rec, [msg])
         rec.raw_user_text = text
         rec.user_text = text
-        if text.strip().startswith("/"):
-            rec.is_control_cmd = True
+        # S2: is_control_cmd is set ONLY when the message actually enters the
+        # control-command branch (slash interception / pending-confirm消费).
+        # A slash-PREFIXED caption riding on a video/image message goes through
+        # the normal media Q&A flow and must stay ingestible with memory on —
+        # the flag is NOT pre-set here just because the text starts with "/".
 
     if not context_token:
         logger.warning(
@@ -698,8 +1055,18 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     reply_text = text.strip() or voice_text.strip()
     cancelled_notice = ""
     pending = _get_pending_confirm()
+    # S2: the control-command flag is set ONLY on the branches that actually
+    # consume/execute the control flow (confirm token, explicit cancel, or the
+    # slash-interception branch below) — never pre-set for a slash-PREFIXED
+    # caption that rides on media and takes the normal media Q&A path.
     if pending:
+        # A live pending slot forces the control path for EVERY inbound message
+        # (main._inspect_inbound_msg classifies it as control too), so this
+        # message genuinely enters the control-command flow.
         expired = time.time() >= pending.expire_at
+        if not expired:
+            if rec is not None:
+                rec.is_control_cmd = True
         if not expired and reply_text.lower() == _cfg.confirm_token.lower():
             # User confirmed → run pending prompt, send reply, return
             logger.info("[AUDIT] user=%s confirmed dangerous prompt", from_user)
@@ -713,7 +1080,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             if rec is not None:
                 rec.consumed_pending_confirm = True
                 rec.is_control_cmd = True
-            if image_media or file_media:
+            if has_media:
                 logger.info("确认回复携带媒体，媒体部分被忽略 from=%s", from_user)
                 # S3: never archive media that arrived on a consuming message.
                 if rec is not None:
@@ -758,7 +1125,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
         if expired:
             # Expired: don't reply, continue normal flow
             logger.info("[AUDIT] user=%s pending expired, continue normal flow", from_user)
-        elif image_media or file_media:
+        elif has_media:
             # 用户发来新媒体内容：取消待确认并继续处理本条消息（不静默丢弃）
             logger.info("[AUDIT] user=%s cancelled pending by sending new media", from_user)
             if rec is not None:
@@ -781,12 +1148,26 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             return
 
     # ---- Case 1: Message contains an image ----
+    # Dispatch on ``sel_kind`` (the FIRST attachment kind by item_list order,
+    # shared with batch Phase B/C) so single/batch always agree on which
+    # attachment wins.  ``sel_media`` may be None (first attachment without a
+    # usable media dict) or {} (empty-video message): the branch still runs and
+    # validation reports the missing information for the selected kind — the
+    # ``elif has_video`` fallback never steals the selection and a later
+    # same-type attachment never supplies the payload.
     artifacts = []
     reply = ""
-    if image_media:
+    # Declared here (before the media branches) so _video_fail's nonlocal
+    # notices exist: the failure card consumes the applicable notices
+    # (pending-cancel / multi-attachment) ONCE — folded into the first card and
+    # cleared — and sets ``notices_sent`` so the unified exit below never
+    # rebuilds or re-sends them.
+    multi_media_notice = ""
+    notices_sent = False
+    if sel_kind == "image":
         # F10: use PreparedTurn as the discriminator — an invalid media item
         # yields a PreparedTurn with prompt=None, so gate_and_run is NEVER called.
-        prepared = _prepare_media_validation("image", image_media)
+        prepared = _prepare_media_validation("image", sel_media)
         if prepared is not None:
             reply = prepared.error_card or ""
             logger.warning("图片缺少 aes_key from=%s", from_user)
@@ -796,7 +1177,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 # sha256, no event-loop blocking, MediaItem for seam 3.
                 session_dir = _get_session_dir()
                 save_path, nbytes, ext, item = await inbound_media.download_and_save_media(
-                    client, session_dir, "image", image_media,
+                    client, session_dir, "image", sel_media,
                 )
                 item = _fill_media_provenance(item, msg)
                 _record_media(rec, item)
@@ -835,9 +1216,9 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     reply = format_error("图片处理失败", "图片没处理好，请重新发。")
 
     # ---- Case 1.5: Message contains a file (non-image) ----
-    elif file_media:
+    elif sel_kind == "file":
         # F10: discriminator — missing aes_key => error card, no gate_and_run.
-        prepared = _prepare_media_validation("file", file_media)
+        prepared = _prepare_media_validation("file", sel_media)
         if prepared is not None:
             reply = prepared.error_card or ""
             logger.warning("文件缺少 aes_key from=%s", from_user)
@@ -845,7 +1226,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             try:
                 session_dir = _get_session_dir()
                 save_path, nbytes, ext, item = await inbound_media.download_and_save_media(
-                    client, session_dir, "file", file_media, file_name,
+                    client, session_dir, "file", sel_media, file_name,
                 )
                 item = _fill_media_provenance(item, msg)
                 _record_media(rec, item)
@@ -893,6 +1274,153 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 else:
                     reply = format_error("文件处理失败", "文件没处理好，请重新发。")
 
+    # ---- Case 1.7: Message contains a video (agy + video-capable model only) ----
+    # Driven by the ONE-SHOT primary selection: when the first attachment is a
+    # video (``sel_kind == "video"``) this branch runs even when its media dict
+    # is empty or keyless (gate → validation → explicit error, zero download).
+    # The ``has_video`` fallback only applies when the primary selection found
+    # no media item at all — never steals a video-first selection, and never
+    # pairs the primary kind with a later same-type payload.
+    elif sel_kind == "video" or (has_video and sel_kind is None):
+        # M5 unified failure exit.  EVERY per-video failure (capability gate,
+        # missing fields, declared/streaming size cap, download/decrypt error)
+        # goes through ONE helper: the notice/error card is delivered to the
+        # user INDEPENDENTLY via _send_to_user — NEVER folded into the model
+        # input where the model could swallow it.  If this message carries a
+        # user caption (plus optional quote block), ONLY that sanitised caption
+        # goes into ONE _gate_and_run; no caption → card only, zero download.
+        async def _video_fail(card: str) -> bool:
+            """Deliver *card* independently; run the caption (if any) once.
+
+            Returns True when the caller must return early (no caption, or the
+            caption's gate call requested a high-risk confirmation early exit).
+            The card is always delivered BEFORE any such early return.
+            """
+            nonlocal reply, artifacts, cancelled_notice, multi_media_notice
+            nonlocal notices_sent
+            # M5: enter the reply phase BEFORE the first user-visible card send
+            # — same anti-replay semantics as a normal reply (a mid-turn /stop
+            # is still honoured): a same-user follow-up arriving while the card
+            # is delivered but the caption is still processing must NOT be
+            # coalesced into a re-batch that re-sends the failure card and
+            # re-processes the caption.
+            _active_run0 = _main_attr("_active_run", None)
+            if _active_run0 is not None:
+                _active_run0.in_reply_phase = True
+            # M5 notice: this message cancelled a pending dangerous op, or
+            # carries more than one attachment — the user must receive those
+            # notices exactly once.  They ride THIS first card and are consumed
+            # here in EVERY shape (no caption / caption / quote / high-risk
+            # confirmation early exit below), so neither the unified exit nor a
+            # later branch can repeat them and no early exit can drop them.
+            if media_count > 1:
+                multi_media_notice = (
+                    "单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送。\n\n"
+                )
+                logger.info("多附件消息 from=%s count=%d", from_user, media_count)
+            _prefix = cancelled_notice + multi_media_notice
+            _card_text = _prefix + card
+            # Consumed once: cleared BEFORE the send so even a raising send can
+            # never lead to a second delivery of the same notice.
+            cancelled_notice = ""
+            multi_media_notice = ""
+            notices_sent = True
+            _card_res = await _send_to_user(
+                client, _card_text,
+                context_token=context_token, to_user=from_user,
+            )
+            if rec is not None:
+                rec.send_ok = _send_ok_fn(_card_res)
+            _user_text = text.strip()
+            if ref_text:
+                _composed = (
+                    _format_ref_prompt(ref_text, _user_text)
+                    if _user_text else f"[引用消息]\n{ref_text}"
+                )
+            else:
+                _composed = _user_text
+            if not _composed:
+                return True  # card already delivered; nothing else to do
+            _session_dir = _get_session_dir()
+            _extra_roots = inbound_media.resolve_authorized_add_dirs()
+            _caption_prompt = _sanitize(_composed, _session_dir, extra_roots=_extra_roots)
+            _res = await _gate_and_run(client, from_user, context_token, _caption_prompt)
+            if _res is None:
+                return True  # danger confirmation pending; card already delivered
+            reply, artifacts = _res
+            return False
+
+        # Capability gate FIRST: an unsupported backend/model gets a notice
+        # card and the video is NEVER downloaded (no hard adaptation).
+        # ``None`` makes the gate resolve the LIVE (possibly patched)
+        # ``load_prefs`` from main — never a stale module-level binding.
+        gate_detail = _video_capability_gate(None)
+        if gate_detail is not None:
+            logger.info(
+                "视频被能力门控拦截 from=%s backend/model 不支持，未下载", from_user,
+            )
+            if await _video_fail(_video_gate_notice(gate_detail)):
+                return
+        else:
+            # F10: missing aes_key / missing encrypt_query_param/full_url =>
+            # error card, no gate_and_run, no plaintext fallback.
+            prepared = _prepare_media_validation("video", sel_media)
+            if prepared is not None:
+                logger.warning("视频缺少 aes_key/下载地址 from=%s", from_user)
+                if await _video_fail(prepared.error_card or ""):
+                    return
+            else:
+                # M5: the try covers ONLY the download.  The success-path
+                # model call is in the ``else`` below, so a gate/model error can
+                # never be misread as a download failure and re-call the model.
+                try:
+                    session_dir = _get_session_dir()
+                    save_path, nbytes, ext, _sha, item = (
+                        await inbound_media.download_and_save_media(
+                            client, session_dir, "video", sel_media,
+                            video_size=video_size,
+                        )
+                    )
+                    item = _fill_media_provenance(item, msg)
+                    _record_media(rec, item)
+                    logger.info(
+                        "视频已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext,
+                    )
+                except Exception as e:
+                    # ilink 细节（aes_key / CDN / 字节数等）只写日志，不直出给用户
+                    logger.exception("视频下载/解密失败: %s", e)
+                    err_s = str(e)
+                    if isinstance(e, ValueError) and "过大" in err_s:
+                        _mb = max(int(config.max_inbound_video_bytes), 1) / (1024 * 1024)
+                        _mb_text = f"{_mb:g}"
+                        card = format_error(
+                            "文件太大了",
+                            f"视频太大，发不进来（上限 {_mb_text} MB）。请压缩后再发。",
+                        )
+                    else:
+                        card = format_error(
+                            "视频处理失败",
+                            f"视频下载失败（网络错误），请重新发。\n\n详情：{type(e).__name__}: {e}",
+                        )
+                    if await _video_fail(card):
+                        return
+                else:
+                    raw_caption = text.strip()
+                    extra_roots = inbound_media.resolve_authorized_add_dirs()
+                    prompt = (
+                        _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
+                        if raw_caption
+                        else "请读取并分析这个视频的内容"
+                    )
+                    if ref_text:
+                        prompt = _format_ref_prompt(ref_text, prompt)
+                    full_prompt = f"{prompt} @{save_path}"
+                    logger.info("视频理解 from=%s: %s @%s", from_user, prompt, save_path)
+                    result = await _gate_and_run(client, from_user, context_token, full_prompt)
+                    if result is None:
+                        return
+                    reply, artifacts = result
+
     # ---- Case 1.6: Voice message (text transcription passthrough) ----
     elif has_voice:
         if voice_text.strip():
@@ -917,8 +1445,8 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # ---- Case 2: Text-only message (original logic) ----
     else:
         if not text and not ref_text:
-            # 不支持的消息类型（视频 type=5、表情包、卡片等）：item_list 非空
-            # 但没有可处理的文字/图片/语音/文件时给用户一条提示；
+            # 不支持的消息类型（表情包、卡片等）：item_list 非空
+            # 但没有可处理的文字/图片/语音/文件/视频时给用户一条提示；
             # 空 item_list 仍静默 return。
             if unsupported_types and not has_voice:
                 logger.info(
@@ -927,7 +1455,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 _unsupported_res = await _send_to_user(
                     client,
                     (
-                        format_notice('暂不支持该消息类型', '目前支持发送文字、图片、语音（需开启微信语音转文字）和文档文件，暂不支持视频、表情包或卡片消息。')
+                        format_notice('暂不支持该消息类型', '目前支持发送文字、图片、语音（需开启微信语音转文字）、文档文件和视频（仅限 agy 后端 + 支持视频的 Gemini 模型），暂不支持表情包或卡片消息。')
                     ),
                     context_token=context_token,
                     to_user=from_user,
@@ -943,6 +1471,11 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
         # Slash command interception
         if text.startswith("/"):
             logger.info("Slash command from=%s: %.200s", from_user, text)
+            # S2: the flag is set HERE — only when the message actually enters
+            # the control-command branch.  A slash-prefixed caption that rode
+            # on media never reaches this branch (the media cases above win).
+            if rec is not None:
+                rec.is_control_cmd = True
             handled = await _handle_slash(
                 client,
                 text,
@@ -970,11 +1503,13 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             reply, artifacts = result
 
     # ---- Send reply via iLink ----
+    # multi_media_notice was declared before the media branches; the video
+    # failure exit consumed it (with any pending-cancel notice) into its first
+    # card and set ``notices_sent`` — then it is NEVER rebuilt or re-sent here.
     # 多附件提示：单条消息只处理首个媒体项，其余忽略。
-    multi_media_notice = ""
-    if media_count > 1:
+    if media_count > 1 and not notices_sent:
         multi_media_notice = (
-            "单次消息仅处理首个附件，其余附件已忽略，请分条发送。\n\n"
+            "单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送。\n\n"
         )
         logger.info("多附件消息 from=%s count=%d", from_user, media_count)
 

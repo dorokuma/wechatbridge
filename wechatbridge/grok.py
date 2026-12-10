@@ -66,6 +66,10 @@ _GROK_SKIP_DIR_NAMES = frozenset({
     "images",
     "files",
 })
+
+# Top-level inbound dirs: skipped ONLY as direct children of session_dir so a
+# nested output dir (e.g. output/videos/report.pdf) is NOT excluded.
+_GROK_TOP_LEVEL_SKIP_DIR_NAMES = frozenset({"videos"})
 _GROK_SKIP_FILE_NAMES = frozenset({
     "prefs.json",
     "grok_persona.txt",
@@ -655,6 +659,8 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
                     if stat.S_ISDIR(st.st_mode):
                         if name.startswith(".") or name in _GROK_SKIP_DIR_NAMES:
                             continue
+                        if is_root and name in _GROK_TOP_LEVEL_SKIP_DIR_NAMES:
+                            continue
                         try:
                             child = os.open(
                                 name,
@@ -686,6 +692,10 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
         if dir_count > max_dirs or time.monotonic() - t_start > max_scan_time:
             return []
         dirnames[:] = [d for d in dirnames if d not in _GROK_SKIP_DIR_NAMES]
+        if dirpath == session_dir:
+            dirnames[:] = [
+                d for d in dirnames if d not in _GROK_TOP_LEVEL_SKIP_DIR_NAMES
+            ]
         for fn in filenames:
             if fn in _GROK_SKIP_FILE_NAMES or fn.startswith(".initialized."):
                 continue

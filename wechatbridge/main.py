@@ -751,6 +751,7 @@ class _InboundMsgInfo:
     from_user: str
     is_media: bool = False
     image_count: int = 0
+    media_count: int = 0
 
 
 @dataclass
@@ -781,10 +782,19 @@ def _inspect_inbound_msg(msg: dict) -> _InboundMsgInfo:
         if not context_token:
             return _InboundMsgInfo(kind="passthrough", from_user=from_user)
 
-        text, image_media, file_media, _fn, _vt, has_voice, _unsup, _mc, image_count, ref_text = _extract_msg_parts(msg)
+        # Explicit full unpack — never a positional ``_rest[3]`` which is the
+        # fragile ``has_video`` slot and drifts with the tuple layout.
+        (text, image_media, file_media, _fn, _vt, has_voice, _unsup, _mc,
+         image_count, video_count, ref_text, video_media, _vsize, _plen,
+         has_video, primary_kind, _primary_media) = _extract_msg_parts(msg)
         stripped = text.strip()
 
-        if stripped.startswith("/") and not image_media and not file_media:
+        # Independent has_video marker: an empty-media / keyless type=5 item
+        # still blocks slash-command interception (never a control command).
+        # A first attachment with NO URL (image/file) is still a real media
+        # item — its ``/stop``-style caption is a media error, NOT a control
+        # command, so it must not cancel the active task ahead of the body.
+        if stripped.startswith("/") and primary_kind is None and not has_video and video_count == 0 and _mc == 0:
             cmd = stripped.split(maxsplit=1)[0].lower()
             if cmd == "/stop":
                 return _InboundMsgInfo(kind="stop", from_user=from_user)
@@ -794,15 +804,24 @@ def _inspect_inbound_msg(msg: dict) -> _InboundMsgInfo:
         if pending is not None and time.time() < pending.expire_at:
             return _InboundMsgInfo(kind="control", from_user=from_user)
 
-        has_content = bool(stripped or image_media or file_media or has_voice or ref_text)
+        has_content = bool(stripped or image_media or file_media or has_video or has_voice or ref_text)
         if not has_content:
             return _InboundMsgInfo(kind="passthrough", from_user=from_user)
+
+        # The batch merge cap (batch_max_images) counts only images and videos:
+        # plain documents (type == 4) are NOT bound by that cap and must keep
+        # their original coalescing behaviour. ``_mc`` from _extract_msg_parts
+        # includes plain files, so recompute an image+video-only count here.
+        # ``video_count`` accumulates EVERY type=5 item on the same per-item
+        # basis as ``image_count`` (2+ videos in one message = 2 cap units).
+        merge_media_count = image_count + video_count
 
         return _InboundMsgInfo(
             kind="coalesceable",
             from_user=from_user,
-            is_media=bool(image_media or file_media),
+            is_media=bool(primary_kind),
             image_count=image_count,
+            media_count=merge_media_count,
         )
     except Exception as e:
         raw_from = msg.get("from_user_id", "") if isinstance(msg, dict) else ""
@@ -839,6 +858,9 @@ async def _await_inbox(pre_batch: list | None = None) -> tuple:
             batch = list(pre_batch)
             last_info = _inspect_inbound_msg(batch[-1][0])
             img_count = sum(_inspect_inbound_msg(m).image_count for m, _ in batch)
+            # Videos count toward the SAME merge cap (batch_max_images) so a
+            # pure-video burst cannot flood one gather inside the debounce window.
+            media_count = sum(_inspect_inbound_msg(m).media_count for m, _ in batch)
             batch_user = last_info.from_user
         else:
             while not _inbox:
@@ -858,6 +880,7 @@ async def _await_inbox(pre_batch: list | None = None) -> tuple:
             batch = [(first_msg, first_waiter)]
             last_info = first_info
             img_count = first_info.image_count
+            media_count = first_info.media_count
             batch_user = first_info.from_user
 
         loop = asyncio.get_running_loop()
@@ -878,12 +901,31 @@ async def _await_inbox(pre_batch: list | None = None) -> tuple:
                     control_boundary = True
                     break
                 max_imgs = max(1, int(config.batch_max_images))
-                if nxt_info.image_count > 0 and img_count > 0 and (img_count + nxt_info.image_count) > max_imgs:
-                    split_notice = f"单批图片已达上限（最多 {max_imgs} 张），已自动分批处理。"
+                # Media merge cap counts images AND videos together (one cap,
+                # no unbounded pure-video gather inside the debounce window).
+                nxt_media = nxt_info.media_count
+                if nxt_media > 0 and media_count > 0 and (media_count + nxt_media) > max_imgs:
+                    # Keep the familiar wording for an image-only burst; use
+                    # neutral wording whenever a video is involved so a
+                    # pure-video batch never claims it hit an image limit.
+                    has_videos = (
+                        media_count > img_count
+                        or nxt_media > nxt_info.image_count
+                    )
+                    if has_videos:
+                        split_notice = (
+                            f"单批媒体已达上限（最多 {max_imgs} 张图片/视频），"
+                            "已自动分批处理。"
+                        )
+                    else:
+                        split_notice = (
+                            f"单批图片已达上限（最多 {max_imgs} 张），已自动分批处理。"
+                        )
                     break
                 _inbox.popleft()
                 batch.append((nxt_msg, _nxt_waiter))
                 img_count += nxt_info.image_count
+                media_count += nxt_media
                 last_info = nxt_info
 
             if not _inbox and _inbox_arrived is not None:

@@ -24,6 +24,10 @@ _SNAPSHOT_SKIP_DIR_NAMES = frozenset({
     "venv", ".venv", "cache", ".cache", "recall", "images", "files",
 })
 
+# Top-level inbound dirs: skipped ONLY as direct children of the snapshot
+# root (nested output dirs like output/videos must NOT be excluded).
+_TOP_LEVEL_SKIP_DIR_NAMES = frozenset({"videos"})
+
 
 _SNAPSHOT_EXCLUDE_TOP_LEVEL_NAMES = frozenset({
     "prefs.json",
@@ -176,6 +180,8 @@ def _snapshot_regular_files(roots: list) -> dict:
                         continue
                     if name in _SNAPSHOT_SKIP_DIR_NAMES or name in _SENSITIVE_ARTIFACT_DIR_NAMES:
                         continue
+                    if is_root and name in _TOP_LEVEL_SKIP_DIR_NAMES:
+                        continue
                     if name.startswith("."):
                         # hidden dirs are not artifact sources; the only allowed
                         # hidden chain is the top-level .gemini handled above.
@@ -213,10 +219,18 @@ def _snapshot_regular_files(roots: list) -> dict:
     def _walk_path(root: str) -> bool:
         """Non-POSIX fallback: old _os.walk path walk with path_is_under guard."""
         nonlocal file_count, dir_count
+        try:
+            root_real = _os.path.realpath(root)
+        except OSError:
+            root_real = root
         for dirpath, dirnames, filenames in _os.walk(root, followlinks=False):
             dirnames[:] = [
                 d for d in dirnames if d not in _SNAPSHOT_SKIP_DIR_NAMES
             ]
+            if os.path.realpath(dirpath) == root_real:
+                dirnames[:] = [
+                    d for d in dirnames if d not in _TOP_LEVEL_SKIP_DIR_NAMES
+                ]
             parts = _os.path.normpath(dirpath).split(_os.sep)
             if any(p in _SENSITIVE_ARTIFACT_DIR_NAMES for p in parts):
                 dirnames[:] = []

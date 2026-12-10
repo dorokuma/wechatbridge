@@ -40,7 +40,7 @@ flowchart LR
 | 🔀 **5 backends, hot-swap** | `/backend` switches `agy` / `codex` / `grok` / `dsh` / `pig` at runtime — no restart, per-instance workspace & session history |
 | 🧠 **Persistent memory** | Local keyword + same-image dHash recall, optional multimodal vector recall (paraphrase, text↔image search) and fuzzy-zone LLM review — off by default, isolated per instance |
 | 💬 **Quoted replies & smart chunking** | WeChat quoted replies resolve original text via a lightweight `msg_id` index (covering chunked long replies and self-quotes, independent of the memory toggle); long code blocks auto-close and reopen across chunks |
-| 🎤 **Full duplex media** | Voice auto-transcribed; images/files fed straight to the agent; generated files come back over encrypted CDN (100MB cap) |
+| 🎤 **Full duplex media** | Voice auto-transcribed; images/files/videos fed straight to the agent (video only on `agy` + Gemini); generated files come back over encrypted CDN (100MB cap) |
 | 🛡️ **Danger gate** | Your *prompt* is keyword-checked (`rm -rf /`, `mkfs`…) and needs a confirm token before it runs — it does not gate the agent's own tool calls afterward, so trusted users only |
 | ⚡ **Concurrent & RAM-friendly** | Single-user serial queue with built-in systemd cgroup memory-limit template |
 | 🐍 **One `pip` away** | Plain Python — `pipx` / `uv` or run from source; expired QR codes auto-refresh without exiting |
@@ -237,6 +237,8 @@ Config file load order: `$WECHATBRIDGE_ENV_FILE` → `$XDG_CONFIG_HOME/wechatbri
 | `AGY_TIMEOUT` | `600` | CLI run timeout in seconds (agy / grok / codex) |
 | `WECHATBRIDGE_MAX_OUTBOUND_BYTES` | `104857600` | max file size sent back to WeChat (100 MB) |
 | `WECHATBRIDGE_MAX_INBOUND_BYTES` | `20971520` | max inbound image/file after download (20 MB) |
+| `WECHATBRIDGE_MAX_INBOUND_VIDEO_BYTES` | `104857600` | max inbound video size (100 MB, aligned with the official iLink SDK `WEIXIN_MEDIA_MAX_BYTES`) — video understanding requires agy + a video-capable (Gemini) model |
+| `WECHATBRIDGE_INBOUND_VIDEO_TIMEOUT` | `120` | inbound video download timeout in seconds (larger default for big videos on slow links) |
 | `WECHATBRIDGE_PROGRESS_NOTICE` | `true` | one-shot "still working" notice after `WECHATBRIDGE_PROGRESS_NOTICE_DELAY` |
 | `WECHATBRIDGE_PROGRESS_NOTICE_DELAY` | `30` | seconds before the progress notice fires |
 | `WECHATBRIDGE_CONFIRM_TOKEN` | `y` | reply this token to approve a gated dangerous prompt |
@@ -341,7 +343,19 @@ What the bridge actually enforces — read this before exposing it to anyone:
 
 - **Auto-approve CLIs.** agy runs with `--dangerously-skip-permissions`, grok with `--always-approve` (unless planning mode), dsh tools have no host path restrictions. Only give this bot to people you trust — it is not a multi-tenant sandbox.
 - **The danger gate matches keywords**, not intent. Defaults catch `rm -rf /`, pipe-to-shell, `mkfs`, `format c:` and a few heavy Chinese phrases — a bare "delete" is *not* gated. Customize via `WECHATBRIDGE_CONFIRM_KEYWORDS`; confirm with `WECHATBRIDGE_CONFIRM_TOKEN` (default `y`) within `WECHATBRIDGE_PENDING_TTL`.
-- **Inbound media:** size-capped (default 20 MB), streamed, CDN hosts allowlisted, AES-128-ECB decrypt; a missing `aes_key` returns a clear error.
+- **Inbound media:** size-capped (20 MB for images/files, 100 MB for videos), streamed, CDN hosts allowlisted, AES-128-ECB decrypt; a missing `aes_key` returns a clear error. Videos are downloaded with an O(1)-memory streaming decryptor and saved under `session_dir/videos/` (excluded from artifact fallback scans and covered by the session TTL cleanup).
+
+**Native video understanding — backend support matrix (aligned with the official iLink protocol, `@tencent-weixin/openclaw-weixin` 2.4.10):**
+
+| Backend | Video understanding | Notes |
+|---|---|---|
+| `agy` | ✅ Supported (Gemini models only) | Default agy model and Gemini models pass; any other explicitly configured model (`claude*` or unknown) is rejected with a `/model gemini-...` hint |
+| `codex` | ❌ Not supported | Notice card, video is never downloaded — switch with `/backend agy` |
+| `grok` | ❌ Not supported | Notice card, video is never downloaded — switch with `/backend agy` |
+| `dsh` | ❌ Not supported | Notice card, video is never downloaded — switch with `/backend agy` |
+| `pig` | ❌ Not supported | Notice card, video is never downloaded — switch with `/backend agy` |
+
+The video cap (100 MiB, `WECHATBRIDGE_MAX_INBOUND_VIDEO_BYTES`) and download timeout (`WECHATBRIDGE_INBOUND_VIDEO_TIMEOUT`, default 120 s) match the official iLink limits; an inbound `video_size` already over the cap is rejected before any download starts.
 - **Outbound artifacts:** only from the allowed session tree, `realpath`-checked, capped at `WECHATBRIDGE_MAX_OUTBOUND_BYTES`. The credential scanner also blocks files containing host OAuth tokens or `MAGPIE_API_KEY` material.
 - **Concurrency:** strictly serial — the bridge serves one user, so messages are handled one at a time (a queued message waits for the running one; no "busy" reply).
 - **Isolation:** the child process runs with `HOME` (and `USERPROFILE` on Windows) pointed at the session dir; common secret-style env vars are stripped before spawning.
@@ -349,7 +363,7 @@ What the bridge actually enforces — read this before exposing it to anyone:
 - **Long replies** are chunked (`WECHATBRIDGE_MESSAGE_CHUNK`, default 2000 chars).
 - **dsh-specific:** private state (`dsh_memory.jsonl`, session IDs) lives outside the child session tree so one-level `../` can't reach it — but two-level traversal still can, and that is accepted on purpose. Same trust model: trusted users only.
 
-**Known limitations:** not a standalone agent (you need at least one backend CLI); voice is WeChat-side transcription only; no video, no native voice-bubble replies; one WeChat binding per process (multi-account = multi-instance); artifact send-back is best-effort within allowed paths; `/mcp`/`/agent` are guidance, not an in-bridge MCP host; dsh's `/model`/`/planning`/`/persona`/`/add-dir` are not wired yet.
+**Known limitations:** not a standalone agent (you need at least one backend CLI); voice is WeChat-side transcription only; inbound video understanding works only on the `agy` backend with a video-capable (Gemini) model — other backends get a notice card and the video is never downloaded; no native voice-bubble replies; one WeChat binding per process (multi-account = multi-instance); artifact send-back is best-effort within allowed paths; `/mcp`/`/agent` are guidance, not an in-bridge MCP host; dsh's `/model`/`/planning`/`/persona`/`/add-dir` are not wired yet.
 
 </details>
 

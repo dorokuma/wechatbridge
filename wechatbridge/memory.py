@@ -394,8 +394,11 @@ def _ingest_turn_sync(p: dict) -> None:
         media_root = os.path.join(base, "media")
         sha_by_ord: dict = {}
         for item in p["media"]:
-            if getattr(item, "kind", "") == "voice":
-                continue  # voice is transcript-only, already in user_text
+            if getattr(item, "kind", "") in ("voice", "video"):
+                # voice is transcript-only, already in user_text; video stays
+                # under session videos/ TTL — never archive the whole file
+                # (would double 100 MiB on disk and bypass the videos TTL).
+                continue
             fp = getattr(item, "local_path", "")
             if not fp or not os.path.isfile(fp):
                 continue
