@@ -110,10 +110,14 @@ wechatbridge
 
 设置 `WECHATBRIDGE_MEMORY=on` 后，机器人会把历史对话和收到的图片保存在本地 `~/.local/share/wechatbridge/<实例名>/memory/` 目录（默认关闭，不占资源）。下次提问时，它会自动跳过当前对话最近 10 轮或 30 分钟内的内容，从更早的记录里找回相关上下文和相似图片。
 
-默认模式下检索完全在本地离线完成，不连接外部网络。如需按语义搜对话、图文互搜，或开启相关性二次筛选（`WECHATBRIDGE_RECALL_RERANK=on`），可按需配置 `gemini` 或 `openai-compatible` 向量接口；外部接口超时会自动退回本地结果，安装 `numpy`（`pipx inject wechatbridge-cli numpy`）还可加速本地向量计算。
+默认模式下，关键词检索和相似图片匹配完全在本地离线完成，不连接网络。开启向量检索后，`gemini` 同时支持对话语义检索与图文互搜，`openai-compatible` 仅支持纯文本语义检索（图片仍走本地离线匹配）；两种向量模式都可搭配 `WECHATBRIDGE_RECALL_RERANK=on` 做相关性二次筛选。外部接口超时会自动退回本地结果，安装 `numpy`（`pipx inject wechatbridge-cli numpy`）还可加速本地向量计算。
 
 > [!IMPORTANT]
-> **隐私说明：** 默认 `WECHATBRIDGE_EMBED_PROVIDER=none` 时，所有对话与图片都只保存在你的本机，不会发往外部网络。只有主动设为 `WECHATBRIDGE_EMBED_PROVIDER=gemini` 时，脱敏后的对话文本与非敏感图片才会发送到付费层级的 Google Gemini API 用于计算向量或相关性打分。请确认接受该数据传输后再开启外部接口。
+> **隐私说明：**
+> - **默认 `WECHATBRIDGE_EMBED_PROVIDER=none`**：所有对话与图片都只保存在本机，不发起任何网络请求。
+> - **设为 `gemini`**：脱敏后的对话文本与非敏感图片会发往付费层级的 Google Gemini API（`WECHATBRIDGE_GEMINI_BASE_URL`）计算多模态向量。
+> - **设为 `openai-compatible`**：仅将脱敏后的对话文本（不含图片）发往你配置的 `WECHATBRIDGE_OPENAI_EMBED_BASE_URL`（默认指向本机 `http://127.0.0.1:11434/v1`，数据是否离开本机取决于你填写的是本机/内网服务还是外部第三方接口）。
+> - **开启 `WECHATBRIDGE_RECALL_RERANK=on`**：仅在启用上述任一向量模式时生效，会将脱敏后的提问与候选文本片段（不含图片）发往付费层级的 Google Gemini API，或发往你配置的 `WECHATBRIDGE_RECALL_RERANK_BASE_URL`（`systemone` 筛选接口）。请确认接受对应的数据去向后再开启。
 
 ## 配置说明
 
@@ -159,16 +163,16 @@ wechatbridge
 | `WECHATBRIDGE_RECALL_HALF_LIFE_DAYS` / `WECHATBRIDGE_RECALL_IMAGE_HAMMING` | `90` / `6` | 历史记录时间衰减半衰期（天）与相似图片匹配距离上限（`0` 至 `64`）。 |
 | `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_TURNS` / `WECHATBRIDGE_RECALL_EXCLUDE_RECENT_MINUTES` | `10` / `30` | 检索时跳过当前对话最近 `N` 轮或 `M` 分钟内的记录。 |
 | `WECHATBRIDGE_MEMORY_MEDIA_MAX_MB` / `WECHATBRIDGE_MEMORY_REPLY_MAX_BYTES` | `2048` / `16384` | 归档图片总磁盘上限（MB）与单条消息最多保存的字节数。 |
-| `WECHATBRIDGE_EMBED_PROVIDER` | `none` | 向量检索接口：`none`（纯本地离线）、`gemini` 或 `openai-compatible`。 |
-| `WECHATBRIDGE_EMBED_MODEL` / `WECHATBRIDGE_EMBED_DIM` | `gemini-embedding-2` / `768` | Gemini 向量模型名称与向量维度。 |
+| `WECHATBRIDGE_EMBED_PROVIDER` | `none` | 向量检索接口：`none`（纯本地离线）、`gemini`（文本与图文多模态向量）或 `openai-compatible`（仅文本向量）。 |
+| `WECHATBRIDGE_EMBED_MODEL` / `WECHATBRIDGE_EMBED_DIM` | `gemini-embedding-2` / `768` | Gemini 向量模型名称，以及通用向量维度（`gemini` 与 `openai-compatible` 共用）。 |
 | `WECHATBRIDGE_GEMINI_API_KEY` / `WECHATBRIDGE_GEMINI_BASE_URL` | _空_ / 官方地址 | Gemini API 密钥（请保存在权限 `0600` 的 `.env` 中）与接口地址。 |
-| `WECHATBRIDGE_OPENAI_EMBED_BASE_URL` / `WECHATBRIDGE_OPENAI_EMBED_MODEL` / `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | `http://127.0.0.1:11434/v1` / `nomic-embed-text` / _空_ | Ollama 或 OpenAI 兼容向量服务的地址、模型名与可选密钥。 |
-| `WECHATBRIDGE_RECALL_RERANK` / `WECHATBRIDGE_RECALL_RERANK_PROVIDER` / `WECHATBRIDGE_RECALL_RERANK_MODEL` | `off` / `auto` / `gemini-decision-1` | 相关性二次筛选开关、协议（`gemini` 或 `systemone`）与模型名（Cloudflare 用 `@cf/cloudflare/clef`，Magpie 用 `group/classifier`）。 |
+| `WECHATBRIDGE_OPENAI_EMBED_BASE_URL` / `WECHATBRIDGE_OPENAI_EMBED_MODEL` / `WECHATBRIDGE_OPENAI_EMBED_API_KEY` | `http://127.0.0.1:11434/v1` / `nomic-embed-text` / _空_ | Ollama 或 OpenAI 兼容文本向量服务的地址、模型名与可选密钥（仅发送脱敏文本）。 |
+| `WECHATBRIDGE_RECALL_RERANK` / `WECHATBRIDGE_RECALL_RERANK_PROVIDER` / `WECHATBRIDGE_RECALL_RERANK_MODEL` | `off` / `auto` / `gemini-decision-1` | 相关性二次筛选开关（需启用向量检索）、接口类型（`auto`、`gemini` 或 `systemone`；配置了筛选地址时 `auto` 自动走 `systemone`）与模型名（Cloudflare 用 `@cf/cloudflare/clef`，Magpie 用 `group/classifier`）。 |
 | `WECHATBRIDGE_RECALL_RERANK_BASE_URL` / `WECHATBRIDGE_RECALL_RERANK_API_KEY` / `WECHATBRIDGE_RECALL_RERANK_DECISION_THRESHOLD` | _空_ / _空_ / `0.5` | 二次筛选接口地址、可选密钥与通过分数阈值（`0.05` 至 `0.95`）。 |
 | `WECHATBRIDGE_RECALL_TIMEOUT_S` / `WECHATBRIDGE_EMBED_DAILY_TOKEN_LIMIT` / `WECHATBRIDGE_EMBED_CACHE_MAX_ROWS` | `3.0` / `500000` / `20000` | 外部向量与筛选接口的总超时秒数、每日 Token 上限及内存缓存向量条数。 |
 | `WECHATBRIDGE_RECALL_VEC_TEXT_LOW` / `WECHATBRIDGE_RECALL_VEC_TEXT_HIGH` | `0.58` / `0.75` | 文本与文本向量检索的最低与直接命中相似度阈值。 |
-| `WECHATBRIDGE_RECALL_VEC_IMAGE_LOW` / `WECHATBRIDGE_RECALL_VEC_IMAGE_HIGH` | `0.62` / `0.78` | 图片与图片向量检索的最低与直接命中相似度阈值。 |
-| `WECHATBRIDGE_RECALL_VEC_CROSS_LOW` / `WECHATBRIDGE_RECALL_VEC_CROSS_HIGH` | `0.33` / `0.40` | 图文互搜向量检索的最低与直接命中相似度阈值。 |
+| `WECHATBRIDGE_RECALL_VEC_IMAGE_LOW` / `WECHATBRIDGE_RECALL_VEC_IMAGE_HIGH` | `0.62` / `0.78` | 图片与图片向量检索的最低与直接命中相似度阈值（仅 `gemini` 生效）。 |
+| `WECHATBRIDGE_RECALL_VEC_CROSS_LOW` / `WECHATBRIDGE_RECALL_VEC_CROSS_HIGH` | `0.33` / `0.40` | 图文互搜向量检索的最低与直接命中相似度阈值（仅 `gemini` 生效）。 |
 
 </details>
 
