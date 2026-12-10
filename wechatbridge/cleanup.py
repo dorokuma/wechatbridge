@@ -8,6 +8,7 @@ re-exported by ``runner_common``.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import threading
@@ -36,6 +37,7 @@ def host_dsh_home() -> str:  # noqa: F811 - facade wrapper
 _SESSION_TEMP_REL_DIRS = (
     "images",
     "files",
+    "videos",
     "recall",
     ".cache",
     os.path.join(".gemini", "antigravity-cli", "scratch"),
@@ -57,6 +59,195 @@ _SESSION_TEMP_PIG_REL_DIRS = frozenset({
     os.path.join(".pig", "logs"),
     os.path.join(".pig", "cache"),
 })
+
+# ``videos/`` holds pre-existing user files too: the TTL sweep only deletes
+# files the bridge itself generated — the fixed ``vid_`` prefix from
+# ``inbound_media.VIDEO_FILE_PREFIX`` + exactly 12 lowercase hex chars
+# (``uuid.uuid4().hex[:12]``) + a sniffed video extension or the ``.part``
+# temp suffix.  Everything else (a user's ``old.mp4``, ``vid_family.mp4``,
+# symlinks, subdirectories) survives.  The full-match regex below is the
+# single ownership filter — do not loosen it to a bare ``vid_*`` prefix.
+_VIDEO_BRIDGE_RE = re.compile(
+    r"^vid_[0-9a-f]{12}\.(?:mp4|webm|mkv|mov|part)$"
+)
+
+
+def _is_bridge_generated_video(name: str) -> bool:
+    """True only for exact bridge-generated video file names under ``videos/``.
+
+    Must match ``vid_<12 lowercase hex>.<mp4|webm|mkv|mov|part>`` exactly —
+    the naming scheme emitted by ``download_and_save_video``.  Anything else
+    (a user's ``old.mp4``, ``vid_family.mp4``, an upper-case or wrong-length
+    id, a directory/link name) is not bridge-owned and must survive cleanup.
+    """
+    return bool(_VIDEO_BRIDGE_RE.fullmatch(name))
+
+
+def _part_cutoff(cutoff: float) -> float:
+    """Floor the ``.part`` deletion cutoff to a 10-minute grace window.
+
+    Even with retention_days=0 (cutoff == now), a freshly created ``.part``
+    that is not YET in the in-process active registry (e.g. created by another
+    worker process) must not be deleted mid-write; 10 minutes is well beyond
+    any single download's start/commit gap while still reclaiming truly stale
+    temps.  Active parts of THIS process are always skipped via
+    ``is_active_part`` regardless of mtime.
+    """
+    return min(cutoff, time.time() - 600)
+
+
+def _is_active_part(path: str) -> bool:
+    """Shared active-``.part`` registry (leaf module, no import cycle)."""
+    return config.is_active_part(path)
+
+
+def _sweep_videos_fd(root: str, cutoff: float,
+                     videos_fd: int | None) -> int:
+    """Sweep bridge-generated videos given an ALREADY-OPEN videos fd (or None).
+
+    Shared worker for :func:`_remove_old_bridge_videos` (opens its own fd)
+    and :func:`_remove_old_bridge_videos_anchored` (hands down a fd opened via
+    a verified base→user→videos chain).  All per-name rules live here once.
+    """
+    removed = 0
+    part_cutoff = _part_cutoff(cutoff)
+    try:
+        if videos_fd is not None:
+            names = os.listdir(videos_fd)
+        else:
+            names = os.listdir(root)
+        for name in names:
+            if not _is_bridge_generated_video(name):
+                # Not bridge-owned: never lstat/delete, never follow a link.
+                continue
+            is_part = name.endswith(".part")
+            if is_part and _is_active_part(os.path.join(root, name)):
+                # A live download still holds this temp fd open — deleting its
+                # directory entry mid-write would break the final replace.
+                continue
+            this_cutoff = part_cutoff if is_part else cutoff
+            try:
+                if videos_fd is not None:
+                    # lstat has no dir_fd; stat(..., follow_symlinks=False) is
+                    # the exact non-following equivalent anchored on videos_fd.
+                    st = os.stat(name, dir_fd=videos_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(st.st_mode) or st.st_mtime >= this_cutoff:
+                        continue
+                    os.unlink(name, dir_fd=videos_fd)
+                else:
+                    path = os.path.join(root, name)
+                    st = os.lstat(path)
+                    if not stat.S_ISREG(st.st_mode) or st.st_mtime >= this_cutoff:
+                        continue
+                    os.unlink(path)
+                removed += 1
+                logger.info("Session cleanup: removed %s", os.path.join(root, name))
+            except FileNotFoundError:
+                # Raced with another cleaner / process.
+                continue
+            except OSError as e:
+                logger.warning("Session cleanup failed %s: %s", os.path.join(root, name), e)
+    except OSError as e:
+        logger.warning("Session cleanup videos list failed %s: %s", root, e)
+    return removed
+
+
+def _use_videos_dir_fd() -> bool:
+    """True when POSIX dir_fd anchoring is available for the videos sweep."""
+    return (
+        os.name == "posix"
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+        and os.unlink in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+    )
+
+
+def _remove_old_bridge_videos(root: str, cutoff: float) -> int:
+    """TTL-clean bridge-generated files directly under one ``videos/`` root.
+
+    Opens its OWN videos fd (used by direct callers/tests).  A symlinked root
+    is refused.  On Windows / no-dir_fd platforms a non-following path scan
+    is used instead.  Hard rules: top level only; exact bridge names; regular
+    files only (no symlink unlink); active ``.part`` files are never touched.
+    """
+    if os.path.islink(root):
+        logger.warning("Session cleanup: refusing symlinked videos root %s", root)
+        return 0
+    if not os.path.isdir(root):
+        return 0
+    videos_fd: int | None = None
+    if _use_videos_dir_fd():
+        try:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            videos_fd = os.open(root, flags)
+        except OSError as e:
+            logger.warning("Session cleanup: cannot open videos root %s: %s", root, e)
+            return 0
+    try:
+        return _sweep_videos_fd(root, cutoff, videos_fd)
+    finally:
+        if videos_fd is not None:
+            os.close(videos_fd)
+
+
+def _is_reparse_dir(path: str) -> bool:
+    """Windows junction/reparse detection for cleanup (never follow into it)."""
+    if os.path.islink(path):
+        return True
+    if os.name == "nt" and hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):
+        try:
+            return bool(os.lstat(path).st_file_attributes &
+                        stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except (OSError, AttributeError):
+            return False
+    return False
+
+
+def _remove_old_bridge_videos_anchored(
+    base: str, user_name: str, cutoff: float,
+) -> int:
+    """M2: open base→user→videos as a relative fd CHAIN from verified base.
+
+    Never hands a pre-joined ``user_dir/videos`` string to ``os.open`` (which
+    would only anchor the LAST component): each level is opened relative to
+    the previously verified fd, so a swapped intermediate directory cannot
+    retarget the sweep onto a foreign tree.  All three fds are held for the
+    whole sweep and closed in ``finally``.  Windows / no-dir_fd still refuses
+    symlinks and directory junctions, then uses a path-based sweep.
+    """
+    user_dir = os.path.join(base, user_name)
+    videos_dir = os.path.join(user_dir, "videos")
+    if not _use_videos_dir_fd():
+        # Windows / no-dir_fd: refuse symlinks and junctions at every level.
+        if _is_reparse_dir(user_dir) or _is_reparse_dir(videos_dir):
+            logger.warning("Session cleanup: refusing link/junction in %s", videos_dir)
+            return 0
+        if not os.path.isdir(videos_dir):
+            return 0
+        return _sweep_videos_fd(videos_dir, cutoff, None)
+
+    base_fd = user_fd = videos_fd = None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        base_fd = os.open(base, flags)
+        user_fd = os.open(user_name, flags, dir_fd=base_fd)
+        try:
+            videos_fd = os.open("videos", flags, dir_fd=user_fd)
+        except FileNotFoundError:
+            return 0  # no videos dir yet — nothing to clean
+        return _sweep_videos_fd(videos_dir, cutoff, videos_fd)
+    except OSError as e:
+        logger.warning("Session cleanup: cannot anchor videos sweep %s: %s",
+                       videos_dir, e)
+        return 0
+    finally:
+        for fd in (videos_fd, user_fd, base_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 _HISTORY_CONVERSATIONS_REL = os.path.join(
@@ -123,6 +314,11 @@ def _remove_old_files_under(root: str, cutoff: float) -> int:
     ``lib64``) are removed immediately — they are never useful and previously
     caused getmtime noise. Intact files/links still age out by ``lstat`` mtime.
     """
+    if os.path.islink(root):
+        # The cleaning root itself is a symlink: skip entirely, never walk
+        # into (or unlink through) the link target outside the session.
+        logger.warning("Session cleanup: refusing symlinked temp root %s", root)
+        return 0
     if not os.path.isdir(root):
         return 0
     removed = 0
@@ -945,6 +1141,11 @@ def clean_session_data(
                 if name.startswith("."):
                     continue
                 user_dir = os.path.join(base, name)
+                if os.path.islink(user_dir):
+                    # A symlinked user dir retargets every temp-root delete
+                    # onto the link target outside session_base_dir: skip.
+                    logger.warning("Session cleanup: refusing symlinked user dir %s", user_dir)
+                    continue
                 if not os.path.isdir(user_dir):
                     continue
                 for rel in _SESSION_TEMP_REL_DIRS:
@@ -954,6 +1155,14 @@ def clean_session_data(
                         # may retarget .pig ancestors) always wins.
                         removed += _clean_pig_temp_root_7d(
                             user_dir, rel, temp_cutoff
+                        )
+                        continue
+                    if rel == "videos":
+                        # videos/ may contain pre-existing user files: only the
+                        # bridge-generated vid_*.{ext|.part} files are TTL-managed.
+                        # M2: anchor base→user→videos as a relative fd chain.
+                        removed += _remove_old_bridge_videos_anchored(
+                            base, name, temp_cutoff
                         )
                         continue
                     removed += _remove_old_files_under(

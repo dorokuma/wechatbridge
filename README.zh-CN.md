@@ -40,7 +40,7 @@ flowchart LR
 | 🔀 **5 套后端热切换** | `/backend` 在 `agy` / `codex` / `grok` / `dsh` / `pig` 间秒切——免重启，按实例隔离的工作区与会话历史 |
 | 🧠 **持久记忆** | 本地关键词 + 同图 dHash，按需开启多模态向量召回（换说法、以文搜图 / 以图搜文）与模糊区 LLM 复核，默认关闭且按实例隔离 |
 | 💬 **引用还原与智能分片** | 微信引用回复按 `msg_id` 轻量索引还原原文（覆盖长回复分片与自引用，独立于记忆开关），长代码块跨分片自动闭合续开 |
-| 🎤 **全媒体双向收发** | 语音自动转文字、图片/文件直喂 Agent、AI 生成的文件经加密 CDN 自动发回微信（默认上限 100MB） |
+| 🎤 **全媒体双向收发** | 语音自动转文字、图片/文件/视频直喂 Agent（视频仅限 `agy` + Gemini）、AI 生成的文件经加密 CDN 自动发回微信（默认上限 100MB） |
 | 🛡️ **高危命令闸门** | 仅对**你发的 prompt** 做关键词检查（`rm -rf /`、`mkfs`…），命中需回复确认口令才放行——不拦截 Agent 随后自行发起的工具执行，只适合可信用户 |
 | ⚡ **并发与小内存友好** | 单用户串行队列、防并发冲撞与内置 systemd cgroup 内存保护模板 |
 | 🐍 **一条命令装好** | 纯 Python，`pipx` / `uv` 或源码启动都行；二维码过期自动刷新不退出 |
@@ -238,6 +238,8 @@ WECHATBRIDGE_RECALL_RERANK_MODEL=group/classifier
 | `AGY_TIMEOUT` | `600` | CLI 执行超时秒数（agy / grok / codex） |
 | `WECHATBRIDGE_MAX_OUTBOUND_BYTES` | `104857600` | 回传微信文件大小上限（100 MB） |
 | `WECHATBRIDGE_MAX_INBOUND_BYTES` | `20971520` | 入站图片/文件下载后上限（20 MB） |
+| `WECHATBRIDGE_MAX_INBOUND_VIDEO_BYTES` | `104857600` | 入站视频上限（100 MB，对齐官方 iLink SDK 的 `WEIXIN_MEDIA_MAX_BYTES`）——视频理解仅限 agy + 支持视频的 Gemini 模型 |
+| `WECHATBRIDGE_INBOUND_VIDEO_TIMEOUT` | `120` | 入站视频下载超时秒数（大视频在慢链路下需要更长超时） |
 | `WECHATBRIDGE_PROGRESS_NOTICE` | `true` | 处理超过 `WECHATBRIDGE_PROGRESS_NOTICE_DELAY` 秒发一次「仍在处理中」提示 |
 | `WECHATBRIDGE_PROGRESS_NOTICE_DELAY` | `30` | 进度提示触发阈值（秒） |
 | `WECHATBRIDGE_CONFIRM_TOKEN` | `y` | 危险闸门确认口令 |
@@ -342,7 +344,19 @@ launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist
 
 - **CLI 自动批准。** agy 带 `--dangerously-skip-permissions`，grok 带 `--always-approve`（planning 模式除外），dsh 的工具无宿主路径约束。只给你信任的人用，这不是多租户沙箱。
 - **危险闸门是关键词匹配**，不识别意图。默认盯 `rm -rf /`、管道进 shell、`mkfs`、`format c:` 和少量重型中文句式——一个单独的「删除」*不会*拦。列表用 `WECHATBRIDGE_CONFIRM_KEYWORDS` 自定义；确认口令 `WECHATBRIDGE_CONFIRM_TOKEN`（默认 `y`），时限 `WECHATBRIDGE_PENDING_TTL`。
-- **入站媒体：** 大小上限（默认 20 MB）、流式下载、CDN 域名白名单、AES-128-ECB 解密；缺 `aes_key` 会明确报错。
+- **入站媒体：** 大小上限（图片/文件默认 20 MB，视频 100 MB）、流式下载、CDN 域名白名单、AES-128-ECB 解密；缺 `aes_key` 会明确报错。视频以 O(1) 内存的流式解密器落盘到 `session_dir/videos/`（不进入产物 fallback 扫描，受会话 TTL 自动清理）。
+
+**原生视频理解——5 后端支持矩阵（对齐微信官方 iLink 协议，`@tencent-weixin/openclaw-weixin` 2.4.10）：**
+
+| 后端 | 视频理解 | 说明 |
+|---|---|---|
+| `agy` | ✅ 支持（仅限 Gemini 模型） | 默认模型与 Gemini 模型放行；显式配置的其它模型（`claude` 开头或未知模型）会被拒并提示 `/model gemini-...` |
+| `codex` | ❌ 不支持 | 直接回提示卡片，视频不下载——用 `/backend agy` 切换 |
+| `grok` | ❌ 不支持 | 直接回提示卡片，视频不下载——用 `/backend agy` 切换 |
+| `dsh` | ❌ 不支持 | 直接回提示卡片，视频不下载——用 `/backend agy` 切换 |
+| `pig` | ❌ 不支持 | 直接回提示卡片，视频不下载——用 `/backend agy` 切换 |
+
+视频上限 100 MiB（`WECHATBRIDGE_MAX_INBOUND_VIDEO_BYTES`）与下载超时（`WECHATBRIDGE_INBOUND_VIDEO_TIMEOUT`，默认 120 秒）对齐官方 iLink 限制；入站 `video_size` 已超限时在下载前快速拒绝。
 - **出站产物：** 只从会话允许目录发出，经 `realpath` 校验，不超过 `WECHATBRIDGE_MAX_OUTBOUND_BYTES`。凭据扫描还会拦下含宿主 OAuth token 或 `MAGPIE_API_KEY` 内容的文件。
 - **并发：** 严格串行——桥只服务一个用户，消息一条条处理（排队的消息等上一条跑完，不再回「忙」）。
 - **隔离：** 子进程 `HOME`（Windows 另设 `USERPROFILE`）指到会话目录；常见密钥类环境变量在拉起子进程前剥掉。
@@ -350,7 +364,7 @@ launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist
 - **长回复**按字数切块（`WECHATBRIDGE_MESSAGE_CHUNK`，默认 2000 字符）。
 - **dsh 特有：** 私有状态（`dsh_memory.jsonl`、会话 ID）放在子进程会话目录树之外，一级 `../` 摸不到——但两级穿越仍然可达，这是有意接受的。同一信任模型：只给可信用户用。
 
-**已知限制：** 不是独立 agent（至少需要一个后端 CLI）；语音只靠微信转写，没有本地 ASR；不收发视频、不回原生语音气泡；一个进程绑一个微信号（多号 = 多实例）；产物回传是允许路径内的尽力而为；`/mcp`/`/agent` 是引导不是桥内 MCP 宿主；dsh 的 `/model`/`/planning`/`/persona`/`/add-dir` 暂未接通。
+**已知限制：** 不是独立 agent（至少需要一个后端 CLI）；语音只靠微信转写，没有本地 ASR；入站视频理解仅 `agy` 后端 + 支持视频的 Gemini 模型可用，其余后端回提示卡片且视频不下载；不回原生语音气泡；一个进程绑一个微信号（多号 = 多实例）；产物回传是允许路径内的尽力而为；`/mcp`/`/agent` 是引导不是桥内 MCP 宿主；dsh 的 `/model`/`/planning`/`/persona`/`/add-dir` 暂未接通。
 
 </details>
 

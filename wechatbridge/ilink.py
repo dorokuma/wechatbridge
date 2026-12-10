@@ -108,6 +108,14 @@ def ilink_delivery_accepted(ret, message_id) -> bool:
     return bool(message_id)
 
 
+def _media_log_host(url: str) -> str:
+    """Host-only, log-safe rendering of a media URL (no query / userinfo)."""
+    try:
+        return (urlparse(url).hostname or "?").lower()
+    except Exception:
+        return "?"
+
+
 def _is_allowed_media_url(url: str) -> bool:
     """Only allow downloads from WeChat CDN hosts or the configured CDN base host."""
     try:
@@ -171,6 +179,46 @@ def _common_headers(has_auth: bool = False, bot_token: str = "") -> Dict[str, st
 # ---------------------------------------------------------------------------
 # Image decryption helpers
 # ---------------------------------------------------------------------------
+
+
+def _write_chunk(path: str, data: bytes) -> None:
+    """Worker-thread helper: append one decrypted chunk to the temp file.
+
+    Kept for backward compatibility; the streaming decryptor now holds one
+    exclusive-open temp file object for the whole stream (no per-chunk reopen).
+    """
+    with open(path, "ab") as f:
+        f.write(data)
+        f.flush()
+
+
+def _open_exclusive_0600(path: str):
+    """Open *path* for append with exclusive create and mode 0600.
+
+    ``O_CREAT | O_EXCL | O_WRONLY`` plus ``O_NOFOLLOW`` where the platform
+    defines it: the temp file is created (never truncating a pre-existing
+    symlink target) and lands 0600 regardless of the process umask.
+
+    A pre-existing entry at *path* is NEVER overwritten or followed: when it
+    is a symlink (raced-in or stale) the link itself is unlinked (one目录项，
+    never the target) and the exclusive create is retried exactly once.  Any
+    other pre-existing entry (real file) is a hard error — the temp name must
+    be unique.
+    """
+    try:
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        if not os.path.islink(path):
+            raise
+        os.unlink(path)  # drop the link itself, never touch its target
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags, 0o600)
+    return os.fdopen(fd, "ab")
 
 
 def _parse_aes_key(aes_key_b64: str) -> bytes:
@@ -1130,3 +1178,427 @@ class ILinkClient:
             )
         logger.info("Media decrypted: %d bytes -> %d bytes", enc_len, len(plaintext))
         return plaintext
+
+    async def download_and_decrypt_media_to_path(
+        self,
+        media: dict,
+        dest,
+        *,
+        max_bytes: int,
+        timeout: float,
+    ) -> tuple[str, int]:
+        """Stream-download CDN ciphertext, AES-128-ECB decrypt and write to *dest*.
+
+        Same URL allowlist / size-cap / failure semantics as
+        :meth:`download_and_decrypt_media`, but memory is O(1) regardless of
+        file size: ciphertext chunks are decrypted incrementally and flushed
+        to the target while a single SHA-256 is updated in the same pass.
+        *dest* may be a filesystem path (str) OR an already-open file object
+        (the caller's exclusive temp fd): with a path the decryptor creates
+        the temp file (``dest`` + ``.part``) ONCE with
+        ``O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`` mode 0600 (never a plain
+        truncating open — a raced-in symlink at the temp name can never be
+        followed or truncated), keeps it open for the whole stream and
+        atomically replaces *dest* only on success; with a file object the
+        plaintext is written into that object directly and it is never closed
+        here.  The whole stream runs under ONE monotonic deadline: response
+        headers, every chunk read, the final EOF wait, every background disk
+        write AND the final flush/close are each bounded by ``asyncio.wait_for
+        (..., timeout=到期即抛)``.  Each write is a shielded ``to_thread`` task;
+        on ANY exit path (normal / timeout / cancel) the reader task and the
+        in-flight write worker are joined UNTIL THEY TRULY RETURN before the
+        temp file is closed/removed, so no late write overlaps close/unlink or
+        recreates the temp after cleanup.
+        On ANY failure (URL, size cap, network, decrypt) the temp file is
+        removed (path mode only) and a clear exception is raised: ``ValueError``
+        for over-size / bad input, ``RuntimeError`` for download/decrypt
+        failure. Success returns ``(sha256_hex, nbytes)``.
+
+        Args:
+            media: iLink media dict (``aes_key`` required, plus
+                ``encrypt_query_param`` or ``full_url``).
+            dest: final plaintext destination path, or an open file object.
+            max_bytes: hard cap for BOTH ciphertext and plaintext bytes.
+            timeout: httpx timeout (seconds) for the whole stream.
+        """
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.padding import PKCS7
+
+        encrypt_query_param = media.get("encrypt_query_param", "")
+        aes_key_b64 = media.get("aes_key", "")
+        full_url = media.get("full_url", "")
+
+        if not aes_key_b64 or (not encrypt_query_param and not full_url):
+            raise ValueError("media 缺少 aes_key 或 encrypt_query_param/full_url")
+
+        try:
+            key = _parse_aes_key(aes_key_b64)
+        except Exception:
+            raise ValueError("aes_key 解析失败") from None
+
+        if full_url:
+            if _is_allowed_media_url(full_url):
+                url = full_url
+            elif encrypt_query_param:
+                logger.warning(
+                    "CDN full_url host=%s 不在白名单内，回退到构造URL",
+                    _media_log_host(full_url),
+                )
+                url = f"{config.cdn_base_url}/download?encrypted_query_param={quote(encrypt_query_param)}"
+            else:
+                raise ValueError("拒绝非微信 CDN 下载地址") from None
+        else:
+            url = f"{config.cdn_base_url}/download?encrypted_query_param={quote(encrypt_query_param)}"
+
+        if not _is_allowed_media_url(url):
+            raise ValueError("拒绝非微信 CDN 下载地址") from None
+
+        # Plain/cipher caps: ciphertext is PKCS#7 padded, so a *valid* payload
+        # of plain_limit bytes can occupy up to 16*(plain//16 + 1) cipher
+        # bytes — exactly one cipher slack block above the plaintext cap
+        # (shared口径 with inbound_media._check_video_declared_size).
+        plain_limit = max(int(max_bytes), 1)
+        cipher_limit = 16 * (plain_limit // 16 + 1)
+        url_host = _media_log_host(url)
+        logger.info("Streaming media download: host=%s", url_host)
+        t0 = time.time()
+        deadline = time.monotonic() + float(timeout)
+        # fd-aware write target: caller-supplied open object (never closed,
+        # no temp, no rename) or an exclusive-create 0600 temp beside dest_path
+        # that is atomically renamed onto dest only on success.
+        is_file_obj = not isinstance(dest, str)
+        dest_path = dest if is_file_obj else str(dest)
+        tmp_path = "" if is_file_obj else dest_path + ".part"
+        if not is_file_obj:
+            parent = os.path.dirname(os.path.abspath(dest_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            # Exclusive 0600 temp file (O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW):
+            # a raced-in symlink at dest_path + ".part" can never be followed
+            # or truncated by the write, and the temp lands 0600 regardless of
+            # the process umask.  The file object is kept OPEN for the whole
+            # stream (append-only) so the final os.replace never races a late
+            # writer reopening the path.
+            tmp_fo = _open_exclusive_0600(tmp_path)
+        else:
+            tmp_fo = None
+        sha = hashlib.sha256()
+        cipher = Cipher(algorithms.AES(key), modes.ECB())
+        decryptor = cipher.decryptor()
+        unpadder = PKCS7(128).unpadder()
+
+        # ---- Whole-stream deadline (Python 3.10-compatible asyncio.wait_for) ----
+        # Every awaitable point of the stream lifetime — response headers,
+        # each chunk read, the FINAL EOF wait, and every background disk write
+        # — is wrapped so a late/slow response or a late EOF can never hold
+        # the pipeline past `timeout`.
+        def _remaining() -> float:
+            # Already-expired budget raises immediately — never a max(0.01, ...)
+            # floor that would keep the stream alive indefinitely.
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            return left
+
+        async def _join_task(task):
+            """Join a to_thread worker UNTIL it truly returns.
+
+            ``wait_for``/``shield`` timeouts and outer cancellation detach the
+            awaiting coroutine but NOT the running thread.  Loop until the
+            worker's Task is done, swallow its own exception, and report (via
+            the return value) whether a cancellation was absorbed so the
+            caller can re-raise it AFTER fd close / .part unlink.  No close or
+            unlink may overlap an in-flight write.
+            """
+            if task is None:
+                return False
+            absorbed = False
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    absorbed = True
+                except BaseException:
+                    break
+            try:
+                task.result()  # consume (ignore) the worker's own exception
+            except BaseException:
+                pass
+            return absorbed
+
+        async def _read_stream(stream_cm, write_task_holder) -> None:
+            """Reader: open the stream, validate headers, decrypt and hand each
+            chunk to the writer task; EOF/异常可靠送达消费者（无队列哨兵）。
+
+            Runs as its own task inside the SAME ``async with stream(...)``
+            context, so the context exit (stream close) happens before the
+            writer task is awaited in the caller's ``finally``.
+            """
+            async with stream_cm as resp:
+                # 3xx redirects could jump off the CDN allowlist —
+                # follow_redirects=False means we see them raw; reject.
+                if getattr(resp, "is_redirect", False) or 300 <= getattr(resp, "status_code", 200) < 400:
+                    _st = getattr(resp, "status_code", "3xx")
+                    logger.error("流式媒体下载 HTTP %s（重定向拒绝）", _st)
+                    raise RuntimeError(f"视频下载失败（HTTP {_st} 重定向拒绝）") from None
+                resp.raise_for_status()
+                try:
+                    _hdrs = resp.headers
+                except Exception:
+                    _hdrs = {}
+                encoding = ((_hdrs.get("content-encoding") or "").strip().lower())
+                if encoding and encoding != "identity":
+                    logger.error("流式媒体下载 Content-Encoding %s 拒绝", encoding)
+                    raise RuntimeError(
+                        f"视频下载失败（Content-Encoding {encoding}）"
+                    ) from None
+                try:
+                    cl = resp.headers.get("content-length")
+                except Exception:
+                    cl = None  # 无 header 访问能力的测试替身：由流式上限兜底
+                if cl is not None:
+                    try:
+                        declared = int(cl)
+                    except ValueError:
+                        declared = None  # 非法 Content-Length 头忽略，由流式上限兜底
+                    if declared is not None and declared > cipher_limit:
+                        raise ValueError(
+                            f"入站文件过大（Content-Length {cl} > {cipher_limit} 字节）"
+                        ) from None
+                aiter_ = resp.aiter_bytes()
+                while True:
+                    try:
+                        piece = await asyncio.wait_for(
+                            anext(aiter_), timeout=_remaining()
+                        )
+                    except StopAsyncIteration:
+                        break  # stream EOF reached within budget
+                    except asyncio.TimeoutError:
+                        logger.error("流式媒体下载超期（%.0fs，等块/EOF）", timeout)
+                        raise RuntimeError(f"下载超时（{timeout:.0f}s）") from None
+                    if not piece:
+                        continue
+                    enc_total_holder[0] += len(piece)
+                    if enc_total_holder[0] > cipher_limit:
+                        raise ValueError(
+                            f"入站文件过大（>{cipher_limit} 字节，已中止下载）"
+                        ) from None
+                    block = rem[0] + piece
+                    aligned = (len(block) // 16) * 16
+                    rem[0] = block[aligned:]  # carry the unaligned tail forward
+                    if not aligned:
+                        continue
+                    pt = decryptor.update(block[:aligned])
+                    chunk = last_block[0] + pt
+                    last_block[0] = b""
+                    if len(chunk) >= 16:
+                        # Hold back the final 16 bytes so the PKCS#7 pad can be
+                        # stripped before the pad bytes are ever hashed/written.
+                        emit = chunk[:-16]
+                        last_block[0] = chunk[-16:]
+                    else:
+                        emit = chunk
+                    if not emit:
+                        continue
+                    unp = unpadder.update(emit)
+                    plain_total_holder[0] += len(unp)
+                    if plain_total_holder[0] > plain_limit:
+                        raise ValueError(
+                            f"入站解密后文件过大（>{plain_limit} 字节，已中止下载）"
+                        ) from None
+                    sha.update(unp)
+                    # Explicit, awaitable background write task under the same
+                    # deadline.  shield() keeps the to_thread worker alive if
+                    # wait_for times out; the caller's finally then joins it
+                    # unconditionally, so no close/unlink overlaps a write.
+                    write_fut = asyncio.ensure_future(
+                        asyncio.to_thread(
+                            dest.write if is_file_obj else tmp_fo.write, unp
+                        )
+                    )
+                    write_task_holder[0] = write_fut
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(write_fut), timeout=_remaining()
+                        )
+                    except asyncio.TimeoutError:
+                        logger.error("流式媒体下载超期（%.0fs，等写盘）", timeout)
+                        raise RuntimeError(f"下载超时（{timeout:.0f}s）") from None
+
+        # Non-local counters shared between reader/writer coroutines (single
+        # event loop, no threads touch these — plain closures are safe).
+        # The last aligned plaintext block is held back (never hashed nor
+        # written) so the PKCS#7 pad can be stripped before hashing/writing —
+        # same O(1)-memory trick as _decrypt_aes_ecb_stream.
+        enc_total_holder = [0]
+        plain_total_holder = [0]
+        rem = [b""]
+        last_block = [b""]
+        write_task_holder: list = [None]
+        finalized = False
+        ok = False
+        # Set to True ONLY after tmp_fo.close() has actually returned (inside
+        # the success-path flush/close worker or the finally close task).  A
+        # flush() that raises must leave this False so the finally still owns
+        # the close — never gate close on a flag flipped BEFORE flush succeeds.
+        tmp_fo_closed = [False]
+        reader_task: asyncio.Task | None = None
+        try:
+            # Constructing the stream context can itself raise (e.g. a
+            # ConnectError from the transport) BEFORE the reader task exists.
+            # It is raised INSIDE the main try/finally so the finally block
+            # still runs: ok stays False, any .part left behind by an earlier
+            # attempt is removed, and httpx.RequestError maps to the same clear
+            # RuntimeError as an in-stream network failure.
+            stream_cm = self.http_client.stream(
+                "GET", url, timeout=timeout,
+                follow_redirects=False,
+                headers={"Accept-Encoding": "identity"},
+            )
+            reader_task = asyncio.create_task(_read_stream(stream_cm, write_task_holder))
+            try:
+                await asyncio.wait_for(reader_task, timeout=_remaining())
+            except asyncio.TimeoutError:
+                logger.error("流式媒体下载超期（%.0fs，总时限）", timeout)
+                raise RuntimeError(f"下载超时（{timeout:.0f}s）") from None
+            # Reader finished within budget: its exceptions (header validation,
+            # size caps, chunk timeouts) already propagated through the task.
+            if enc_total_holder[0] == 0:
+                raise ValueError("视频内容为空（密文 0 字节）") from None
+            if rem[0]:
+                raise ValueError("密文长度不是 16 的倍数，解密失败") from None
+            # finalize() merges the last cipher block; the unpadder strips
+            # PKCS#7 padding with FULL validation (every pad byte checked,
+            # not just the last one) — malformed padding raises ValueError.
+            final_pt = decryptor.finalize()
+            finalized = True
+            try:
+                tail = unpadder.update(last_block[0] + final_pt) + unpadder.finalize()
+            except ValueError:
+                # cryptography's unpadder rejects malformed PKCS#7.
+                raise ValueError("PKCS#7 填充无效，解密失败") from None
+            plain_total_holder[0] += len(tail)
+            if plain_total_holder[0] > plain_limit:
+                raise ValueError(
+                    f"入站解密后文件过大（{plain_total_holder[0]} > {plain_limit} 字节）"
+                ) from None
+            if tail:
+                sha.update(tail)
+                write_fut = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        dest.write if is_file_obj else tmp_fo.write, tail
+                    )
+                )
+                write_task_holder[0] = write_fut
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(write_fut), timeout=_remaining()
+                    )
+                except asyncio.TimeoutError:
+                    logger.error("流式媒体下载超期（%.0fs，等尾块写盘）", timeout)
+                    raise RuntimeError(f"下载超时（{timeout:.0f}s）") from None
+            if not is_file_obj:
+                # Final flush + close are part of the SAME bounded write
+                # pipeline: one to_thread worker under the same deadline, so a
+                # slow fsync can never block the event loop or outlive the
+                # budget.  The caller's finally joins this worker too.
+                def _flush_then_close():
+                    tmp_fo.flush()
+                    tmp_fo.close()
+                    # close() returned — hand ownership to nobody else.
+                    tmp_fo_closed[0] = True
+
+                fc_fut = asyncio.ensure_future(asyncio.to_thread(_flush_then_close))
+                write_task_holder[0] = fc_fut
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(fc_fut), timeout=_remaining()
+                    )
+                except asyncio.TimeoutError:
+                    logger.error("流式媒体下载超期（%.0fs，刷盘）", timeout)
+                    raise RuntimeError(f"下载超时（{timeout:.0f}s）") from None
+                os.replace(tmp_path, dest_path)
+            else:
+                # Caller-supplied file object (the video path): flush the
+                # buffered writes inside the SAME bounded write pipeline so a
+                # slow flush cannot block the event loop or outlive the
+                # deadline.  The caller's finally joins this worker before it
+                # closes the fd / unlinks the .part.  The caller still owns
+                # the object — never close it here.
+                flush_fut = asyncio.ensure_future(asyncio.to_thread(dest.flush))
+                write_task_holder[0] = flush_fut
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(flush_fut), timeout=_remaining()
+                    )
+                except asyncio.TimeoutError:
+                    logger.error("流式媒体下载超期（%.0fs，刷盘）", timeout)
+                    raise RuntimeError(f"下载超时（{timeout:.0f}s）") from None
+            ok = True
+        except httpx.HTTPStatusError as e:
+            logger.error("流式媒体下载 HTTP %s", e.response.status_code)
+            raise RuntimeError(f"视频下载失败（HTTP {e.response.status_code}）") from None
+        except httpx.TimeoutException:
+            logger.error("流式媒体下载超时（%.1fs）", timeout)
+            raise RuntimeError(f"视频下载超时（{timeout:.0f}s）") from None
+        except httpx.RequestError as e:
+            logger.error("流式媒体下载网络错误: %s", type(e).__name__)
+            raise RuntimeError("视频下载失败（网络错误）") from None
+        except asyncio.TimeoutError:
+            logger.error("流式媒体下载超时（%.0fs）", timeout)
+            raise RuntimeError(f"视频下载超时（{timeout:.0f}s）") from None
+        except (ValueError, RuntimeError):
+            raise
+        except Exception as e:
+            logger.error("流式媒体下载/解密异常: %s: %s", type(e).__name__, e)
+            raise RuntimeError("视频解密失败") from None
+        finally:
+            # Drain order on EVERY exit path (normal / error / cancel):
+            # 1) stop the reader (its async with stream context exits) and join;
+            # 2) UNCONDITIONALLY join the in-flight to_thread worker until it
+            #    truly returns — shield/timeout/cancel never detach the thread;
+            # 3) only THEN close a still-open temp fd and unlink the .part.
+            # A late write can never recreate .part after cleanup, and no
+            # close/unlink ever overlaps a live write.
+            absorbed_cancel = False
+            if reader_task is not None and not reader_task.done():
+                reader_task.cancel()
+            if await _join_task(reader_task):
+                absorbed_cancel = True
+            if await _join_task(write_task_holder[0]):
+                absorbed_cancel = True
+            # The finally is the SOLE owner of any close that has not yet
+            # genuinely completed (flush raised, an earlier failure, or a
+            # cancelled/timed-out flush worker whose close never ran).  Wrap
+            # close() in its OWN to_thread task and join it through the same
+            # shield loop as the write workers — a bare `await
+            # asyncio.to_thread(tmp_fo.close)` would detach the thread on
+            # cancellation and let os.remove overlap the still-open fd.
+            if tmp_fo is not None and not tmp_fo_closed[0]:
+                close_task = asyncio.ensure_future(asyncio.to_thread(tmp_fo.close))
+                if await _join_task(close_task):
+                    absorbed_cancel = True
+                tmp_fo_closed[0] = True
+            tmp_fo = None
+            # Only AFTER the close thread has fully returned do we unlink the
+            # temp path — otherwise a slow close could still be flushing to
+            # the just-removed directory entry (and Windows would refuse the
+            # unlink of an open fd entirely).
+            if not ok and not is_file_obj:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if not finalized:
+                logger.debug("流式媒体下载中断，解密器已废弃")
+            # Re-raise AFTER close/unlink so a cancelled /stop never gets
+            # replaced by a decryption error and the caller sees cancellation.
+            if absorbed_cancel:
+                raise asyncio.CancelledError()
+
+        elapsed = time.time() - t0
+        logger.info(
+            "Streaming media saved: ciphertext=%d plaintext=%d in %.3fs",
+            enc_total_holder[0], plain_total_holder[0], elapsed,
+        )
+        return sha.hexdigest(), plain_total_holder[0]

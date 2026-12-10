@@ -7,6 +7,7 @@ string-copied stand-ins of the user-facing copy.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import math
@@ -4558,8 +4559,20 @@ class TestProcessMessageMediaNotices(unittest.IsolatedAsyncioTestCase):
         from wechatbridge.config import config
         self.main = main_mod
         self.td = tempfile.mkdtemp(prefix="wb-pm-")
+        # Cleanup regressions in this class drive the REAL clean_session_data,
+        # which unconditionally sweeps the bridge-private dsh state dir and —
+        # when an explicit DSH_HOME is configured — the machine-wide
+        # DSH_HOME/sessions tree.  Pin BOTH dsh roots inside a throwaway temp
+        # dir so running the tests can never delete host data outside them.
+        self._dsh_td = tempfile.mkdtemp(prefix="wb-pm-dsh-")
+        self.dsh_state = os.path.join(self._dsh_td, "dsh_state")
+        self.dsh_home = os.path.join(self._dsh_td, "dsh_home")
+        os.makedirs(self.dsh_state)
+        os.makedirs(self.dsh_home)
         self._patchers = [
             mock.patch.object(config, "session_base_dir", self.td),
+            mock.patch.object(config, "dsh_state_dir", self.dsh_state),
+            mock.patch.object(config, "dsh_home", self.dsh_home),
         ]
         for p in self._patchers:
             p.start()
@@ -4568,6 +4581,7 @@ class TestProcessMessageMediaNotices(unittest.IsolatedAsyncioTestCase):
         for p in self._patchers:
             p.stop()
         shutil.rmtree(self.td, ignore_errors=True)
+        shutil.rmtree(self._dsh_td, ignore_errors=True)
 
     def _client(self):
         client = MagicMock()
@@ -4577,12 +4591,1101 @@ class TestProcessMessageMediaNotices(unittest.IsolatedAsyncioTestCase):
         client.send_message = AsyncMock(return_value=True)
         return client
 
-    async def test_unsupported_type_notice(self):
+    def _write_prefs(self, *, backend="agy", model="", by_backend=None, sess=None):
+        """Write a REAL session prefs.json for the video gate's single snapshot.
+
+        The gate (M8) resolves backend/model through prefs.py's normalisation
+        and the active ``by_backend`` slot, so patches on load_prefs/_get_backend
+        alone are not enough — they must be reflected in this one file.
+        """
+        sess = sess or os.path.join(self.td, "main")
+        os.makedirs(sess, exist_ok=True)
+        payload = {"backend": backend, "model": model}
+        if by_backend is not None:
+            payload["by_backend"] = by_backend
+        with open(os.path.join(sess, "prefs.json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+
+    # ---- v1.22.0 native video understanding (type=5 video_item) ----
+
+    def _video_msg(self, text="", video_size=None, aes_key="AAAA"):
+        items = []
+        if text:
+            items.append({"type": 1, "text_item": {"text": text}})
+        video_item = {"media": {"encrypt_query_param": "vq", "aes_key": aes_key}}
+        if video_size is not None:
+            video_item["video_size"] = video_size
+        items.append({"type": 5, "video_item": video_item})
+        return {"from_user_id": "u1", "context_token": "ctx", "item_list": items}
+
+    async def test_video_item_parse_and_unsupported_type_no_longer_5(self):
+        from wechatbridge.message_flow import _extract_msg_parts
+        msg = {
+            "item_list": [{
+                "type": 5,
+                "video_item": {
+                    "media": {"encrypt_query_param": "vq", "aes_key": "k"},
+                    "video_size": 12345,
+                    "play_length": 60,
+                },
+            }],
+        }
+        parts = _extract_msg_parts(msg)
+        text, image_media, file_media, file_name, voice_text, has_voice, unsupported_types = parts[:7]
+        video_media, video_size, play_length = parts[11], parts[12], parts[13]
+        self.assertEqual(text, "")
+        self.assertEqual(unsupported_types, [])  # type=5 is no longer unsupported
+        self.assertIsNotNone(video_media)
+        self.assertEqual(video_media["encrypt_query_param"], "vq")
+        self.assertEqual(video_size, 12345)
+        self.assertEqual(play_length, 60)
+        # type=6 stays unsupported
+        parts6 = _extract_msg_parts({"item_list": [{"type": 6}]})
+        self.assertEqual(parts6[6], [6])
+
+    async def test_video_ref_summary_is_video(self):
+        from wechatbridge.message_flow import _extract_ref_text
+        msg = {
+            "item_list": [{
+                "type": 1,
+                "text_item": {"text": "看看这个"},
+                "ref_msg": {"message_item": {"type": 5, "video_item": {}}},
+            }],
+        }
+        self.assertEqual(_extract_ref_text(msg), "[视频]")
+
+    async def test_video_missing_aes_key_rejected_without_download(self):
         client = self._client()
+        # media dict without aes_key (encrypt_query_param present) -> hard
+        # reject error card; gate_and_run and downloads never happen, and no
+        # plaintext-download fallback is attempted.
         msg = {
             "from_user_id": "u1",
             "context_token": "ctx",
-            "item_list": [{"type": 5, "video_item": {}}],
+            "item_list": [{
+                "type": 5,
+                "video_item": {"media": {"encrypt_query_param": "vq"}},
+            }],
+        }
+        client.download_and_decrypt_media = AsyncMock(side_effect=AssertionError("must not download"))
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=AssertionError("must not download"))
+        with mock.patch.object(
+            self.main, "gate_and_run", new=AsyncMock(return_value=("ok", []))
+        ) as gate, mock.patch.object(
+            self.main, "_get_backend", return_value="agy"
+        ), mock.patch.object(
+            self.main, "load_prefs", return_value={"backend": "agy", "model": ""}
+        ):
+            await self.main.process_message(client, msg)
+        gate.assert_not_awaited()
+        texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
+        self.assertTrue(any("视频处理失败" in t for t in texts), texts)
+
+    async def test_video_non_agy_backend_blocked_without_download(self):
+        client = self._client()
+        msg = self._video_msg()
+        self._write_prefs(backend="codex")
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=AssertionError("must not download"))
+        with mock.patch.object(
+            self.main, "gate_and_run", new=AsyncMock(return_value=("ok", []))
+        ) as gate, mock.patch.object(
+            self.main, "_get_backend", return_value="codex"
+        ):
+            await self.main.process_message(client, msg)
+        gate.assert_not_awaited()
+        texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
+        hit = [t for t in texts if "当前后端不支持视频理解" in t]
+        self.assertTrue(hit, texts)
+        self.assertIn("/backend agy", "\n".join(hit))
+        # gate notice must be a known bridge bubble title
+        from wechatbridge.formatting import is_bridge_formatted_reply
+        self.assertTrue(is_bridge_formatted_reply(hit[0]))
+
+    async def test_video_agy_claude_model_blocked(self):
+        client = self._client()
+        msg = self._video_msg()
+        self._write_prefs(backend="agy", model="Claude-Sonnet")
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=AssertionError("must not download"))
+        with mock.patch.object(
+            self.main, "gate_and_run", new=AsyncMock(return_value=("ok", []))
+        ) as gate, mock.patch.object(
+            self.main, "_get_backend", return_value="agy"
+        ), mock.patch.object(
+            self.main, "load_prefs", return_value={"backend": "agy", "model": "Claude-Sonnet"}
+        ):
+            await self.main.process_message(client, msg)
+        gate.assert_not_awaited()
+        texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
+        hit = [t for t in texts if "不支持视频理解" in t]
+        self.assertTrue(hit, texts)
+        self.assertIn("/model gemini-", "\n".join(hit))
+
+    async def test_video_agy_gemini_passthrough_prompt(self):
+        client = self._client()
+        msg = self._video_msg(text="分析这个视频")
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        client.download_and_decrypt_media_to_path = AsyncMock(
+            return_value=(hashlib.sha256(mp4).hexdigest(), len(mp4))
+        )
+        # Emulate the real streaming writer: the plaintext lands in the
+        # caller-owned temp file object passed in, then download_and_save_video
+        # sniffs + renames it.
+        def _fake_stream(media, dest, *, max_bytes, timeout):
+            dest.write(mp4)
+            dest.flush()
+            return hashlib.sha256(mp4).hexdigest(), len(mp4)
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=_fake_stream)
+        with mock.patch.object(
+            self.main, "gate_and_run", new=AsyncMock(return_value=("分析完毕", []))
+        ) as gate, mock.patch.object(
+            self.main, "_get_backend", return_value="agy"
+        ), mock.patch.object(
+            self.main, "load_prefs", return_value={"backend": "agy", "model": ""}
+        ), mock.patch.object(
+            self.main, "get_session_dir", return_value=self.td
+        ):
+            await self.main.process_message(client, msg)
+        gate.assert_awaited_once()
+        prompt = gate.await_args.args[3]
+        self.assertIn("分析这个视频", prompt)
+        self.assertIn("@", prompt)
+        videos_dir = os.path.join(self.td, "videos")
+        self.assertTrue(os.path.isdir(videos_dir))
+        saved = os.listdir(videos_dir)
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(saved[0].endswith(".mp4"))  # ftyp magic -> mp4
+        with open(os.path.join(videos_dir, saved[0]), "rb") as f:
+            self.assertEqual(f.read(), mp4)
+        texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
+        self.assertTrue(any(t.strip().endswith("分析完毕") for t in texts), texts)
+
+    async def test_video_oversize_declared_size_fast_reject(self):
+        client = self._client()
+        from wechatbridge.config import config as cfg
+        msg = self._video_msg(video_size=cfg.max_inbound_video_bytes + 1024)
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=AssertionError("must not download"))
+        with mock.patch.object(
+            self.main, "gate_and_run", new=AsyncMock(return_value=("ok", []))
+        ) as gate, mock.patch.object(
+            self.main, "_get_backend", return_value="agy"
+        ), mock.patch.object(
+            self.main, "load_prefs", return_value={"backend": "agy", "model": ""}
+        ), mock.patch.object(
+            self.main, "get_session_dir", return_value=self.td
+        ):
+            await self.main.process_message(client, msg)
+        gate.assert_not_awaited()
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
+        self.assertTrue(any("文件太大了" in t for t in texts), texts)
+
+    async def test_videos_dir_isolated_and_ttl_cleaned(self):
+        from wechatbridge.artifacts import (
+            _SNAPSHOT_SKIP_DIR_NAMES, _TOP_LEVEL_SKIP_DIR_NAMES,
+        )
+        from wechatbridge.grok import (
+            _GROK_SKIP_DIR_NAMES, _GROK_TOP_LEVEL_SKIP_DIR_NAMES,
+        )
+        from wechatbridge.cleanup import _SESSION_TEMP_REL_DIRS
+        # videos is excluded ONLY as a direct child of the session root
+        # (nested output/videos must not be excluded).
+        self.assertIn("videos", _TOP_LEVEL_SKIP_DIR_NAMES)
+        self.assertIn("videos", _GROK_TOP_LEVEL_SKIP_DIR_NAMES)
+        self.assertNotIn("videos", _SNAPSHOT_SKIP_DIR_NAMES)
+        self.assertNotIn("videos", _GROK_SKIP_DIR_NAMES)
+        self.assertIn("videos", _SESSION_TEMP_REL_DIRS)
+        # TTL cleanup removes ONLY bridge-generated (vid_*) videos under
+        # <user_dir>/videos; a pre-existing non-bridge file (user's old.mp4)
+        # and a symlink target outside the session MUST survive (must-fix #1).
+        from wechatbridge import cleanup as cleanup_mod
+        user_dir = os.path.join(self.td, "u1", "videos")
+        os.makedirs(user_dir)
+        # Bridge-generated old video -> must be cleaned.
+        old_bridge = os.path.join(user_dir, "vid_aaaaaaaaaaaa.mp4")
+        with open(old_bridge, "wb") as f:
+            f.write(b"\x00" * 16)
+        # Stale .part temp -> must be cleaned.
+        old_part = os.path.join(user_dir, "vid_bbbbbbbbbbbb.part")
+        with open(old_part, "wb") as f:
+            f.write(b"\x00" * 16)
+        # Non-bridge user file -> must SURVIVE.
+        old_video = os.path.join(user_dir, "old.mp4")
+        with open(old_video, "wb") as f:
+            f.write(b"\x00" * 16)
+        # Symlink inside videos pointing outside -> target must SURVIVE.
+        # Placed under a SEPARATE base dir so session_base_dir resolves to u1
+        # unambiguously (workspace.get_session_dir picks a single user dir).
+        outside_base = os.path.join(self.td, "ext")
+        outside = os.path.join(outside_base, "u1")
+        os.makedirs(outside)
+        keep_target = os.path.join(outside, "keep.txt")
+        with open(keep_target, "wb") as f:
+            f.write(b"keep me")
+        link = os.path.join(user_dir, "vid_cccccccccccc.mp4")
+        os.symlink(keep_target, link)
+        old_ts = time.time() - 30 * 86400
+        for p in (old_bridge, old_part, old_video):
+            os.utime(p, (old_ts, old_ts))
+        with mock.patch.object(cleanup_mod.config, "session_base_dir", self.td):
+            removed = cleanup_mod.clean_session_data(retention_days=7)
+        self.assertGreaterEqual(removed, 2)
+        self.assertFalse(os.path.exists(old_bridge), "bridge video must be cleaned")
+        self.assertFalse(os.path.exists(old_part), "bridge .part must be cleaned")
+        self.assertTrue(os.path.exists(old_video), "non-bridge old.mp4 must survive")
+        self.assertTrue(os.path.exists(keep_target), "symlink target must survive")
+        self.assertTrue(os.path.islink(link), "symlink itself must survive")
+
+    # ---- C-gate: batch video must-fix regressions (v1.22.1) ----
+
+    async def test_batch_videos_go_through_download_media_batch(self):
+        """Batch videos download natively via download_media_batch (kind=video,
+        4-tuple spec with video_size) — never disguised as kind=file with
+        media=None; download_and_decrypt_media must not see None media."""
+        import wechatbridge.main as mm
+        import wechatbridge.inbound_media as im
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        # M10: a session dir with spaces must not break @path extraction.
+        spaced_base = tempfile.mkdtemp(prefix="wb spaced batch ")
+        self.addCleanup(lambda: shutil.rmtree(spaced_base, ignore_errors=True))
+
+        def _vmsg(ctx, param):
+            return {
+                "from_user_id": "u1", "context_token": ctx,
+                "item_list": [{"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": param, "aes_key": "AAAA"},
+                    "video_size": 4096,
+                }}],
+            }
+
+        seen_specs = []
+        real_batch = im.download_media_batch
+
+        async def spy_batch(client_, session_dir, specs, concurrency=3):
+            seen_specs.extend(specs)
+            return await real_batch(client_, session_dir, specs, concurrency=concurrency)
+
+        def _fake_stream(media, dest, *, max_bytes, timeout):
+            dest.write(mp4)
+            dest.flush()
+            return hashlib.sha256(mp4).hexdigest(), len(mp4)
+
+        client = self._client()
+        client.download_and_decrypt_media = AsyncMock(side_effect=AssertionError("must not use buffered path"))
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=_fake_stream)
+        sent = []
+        gate_prompts = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        async def fake_gate(client_, user, ctx, prompt, **kw):
+            gate_prompts.append(prompt)
+            return ("ok", [])
+
+        with mock.patch.object(mm.config, "session_base_dir", spaced_base), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(mm, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(mm, "_get_backend", return_value="agy"), \
+             mock.patch.object(mm, "load_prefs", return_value={"backend": "agy", "model": ""}), \
+             mock.patch.object(im, "download_media_batch", side_effect=spy_batch):
+            sess_dir = mm.get_session_dir()
+            await mm._process_batch_body(client, [_vmsg("c-0", "va"), _vmsg("c-1", "vb")])
+        # Two native video specs, NOT kind=file / media=None
+        self.assertEqual(len(seen_specs), 2)
+        for kind, media, _fn, vsize in seen_specs:
+            self.assertEqual(kind, "video")
+            self.assertIsNotNone(media)
+            self.assertEqual(vsize, 4096)
+        client.download_and_decrypt_media.assert_not_awaited()
+        # Must-fix #6: BOTH videos really streamed (2 downloads) and the model
+        # prompt carries BOTH @videos/... paths — not just spec shapes.
+        self.assertEqual(client.download_and_decrypt_media_to_path.await_count, 2)
+        self.assertEqual(len(gate_prompts), 1)
+        prompt = gate_prompts[0]
+        # M10: video references occupy their OWN lines — extract per-line
+        # (never prompt.split(), which truncates paths containing spaces).
+        video_paths = [
+            line.strip()[1:]
+            for line in prompt.splitlines()
+            if line.strip().startswith("@")
+        ]
+        # M10: compare the FULL normalised @... paths against the FULL
+        # normalised paths of the actual regular files on disk — not just
+        # basenames, and never a hard-coded "/videos/" (native Windows works).
+        # Exactly length 2, same set AND same multiplicity.
+        self.assertEqual(len(video_paths), 2, prompt)
+        self.assertTrue(all(" " in p for p in video_paths),
+                        "paths must retain the spaced session dir")
+        videos_dir = os.path.join(sess_dir, "videos")
+        disk_paths = [
+            os.path.normpath(os.path.join(videos_dir, n))
+            for n in os.listdir(videos_dir)
+            if n.startswith("vid_") and os.path.isfile(os.path.join(videos_dir, n))
+        ]
+        self.assertEqual(len(disk_paths), 2, disk_paths)
+        self.assertEqual(
+            sorted(os.path.normpath(p) for p in video_paths),
+            sorted(disk_paths),
+        )
+        # No error card: both videos went through the native batch path.
+        joined = "\n".join(sent)
+        self.assertNotIn("视频", joined)
+        self.assertNotIn("没处理好", joined)
+
+    async def test_batch_gated_video_notice_reaches_user_with_text(self):
+        """Text + gated video: the video is never downloaded, but the gate
+        notice still reaches the user alongside the processed text."""
+        import wechatbridge.main as mm
+        msg_text = {
+            "from_user_id": "u1", "context_token": "c-0",
+            "item_list": [{"type": 1, "text_item": {"text": "看看这个"}}],
+        }
+        msg_video = self._video_msg()
+        client = self._client()
+        self._write_prefs(backend="codex")
+        client.download_and_decrypt_media = AsyncMock(side_effect=AssertionError("must not download"))
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=AssertionError("must not download"))
+        sent = []
+        prompts = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        async def fake_gate(client_, user, ctx, prompt, **kw):
+            prompts.append(prompt)
+            return ("ok", [])
+
+        with mock.patch.object(mm.config, "session_base_dir", self.td), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(mm, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(mm, "_get_backend", return_value="codex"):
+            await mm._process_batch_body(client, [msg_text, msg_video])
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        client.download_and_decrypt_media.assert_not_awaited()
+        joined = "\n".join(sent)
+        self.assertIn("看看这个", "\n".join(prompts))  # text still processed
+        self.assertIn("当前后端不支持视频理解", joined)  # notice NOT swallowed
+        self.assertIn("/backend agy", joined)
+
+    async def test_batch_urlless_video_gets_error_card(self):
+        """type=5 video_item without encrypt_query_param/full_url: routed as a
+        video message, zero download, clear error card to the user."""
+        import wechatbridge.main as mm
+        msg = {
+            "from_user_id": "u1", "context_token": "ctx",
+            "item_list": [{"type": 5, "video_item": {"media": {"aes_key": "AAAA"}}}],
+        }
+        client = self._client()
+        client.download_and_decrypt_media = AsyncMock(side_effect=AssertionError("must not download"))
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=AssertionError("must not download"))
+        with mock.patch.object(
+            self.main, "gate_and_run", new=AsyncMock(return_value=("ok", []))
+        ) as gate, mock.patch.object(
+            self.main, "_get_backend", return_value="agy"
+        ), mock.patch.object(
+            self.main, "load_prefs", return_value={"backend": "agy", "model": ""}
+        ):
+            await self.main.process_message(client, msg)
+        gate.assert_not_awaited()
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
+        self.assertTrue(any("视频处理失败" in t for t in texts), texts)
+
+    async def test_batch_video_without_aes_key_or_url_real_batch_error(self):
+        """Must-fix #4/#6: REAL batch (_process_batch_body, >=2 messages) with
+        a keyless / URL-less video: zero download, explicit video error to the
+        user, and the OTHER message's text still processed normally."""
+        import wechatbridge.main as mm
+        # msg1: type=5 with aes_key but NO download URL -> validation error.
+        # msg2: plain text -> must reach the prompt.
+        msg_video = {
+            "from_user_id": "u1", "context_token": "c-0",
+            "item_list": [{"type": 5, "video_item": {"media": {"aes_key": "AAAA"}}}],
+        }
+        msg_text = {
+            "from_user_id": "u1", "context_token": "c-1",
+            "item_list": [{"type": 1, "text_item": {"text": "你好"}}],
+        }
+        client = self._client()
+        client.download_and_decrypt_media = AsyncMock(side_effect=AssertionError("must not download"))
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=AssertionError("must not download"))
+        sent = []
+        prompts = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        async def fake_gate(client_, user, ctx, prompt, **kw):
+            prompts.append(prompt)
+            return ("ok", [])
+
+        with mock.patch.object(mm.config, "session_base_dir", self.td), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(mm, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(mm, "_get_backend", return_value="agy"), \
+             mock.patch.object(mm, "load_prefs", return_value={"backend": "agy", "model": ""}):
+            await mm._process_batch_body(client, [msg_video, msg_text])
+        # Zero downloads of any kind.
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        client.download_and_decrypt_media.assert_not_awaited()
+        joined = "\n".join(sent)
+        # Explicit video error reaches the user (not a silent skip).
+        self.assertTrue("视频" in joined and "不完整" in joined, joined)
+        # The other message's text is still processed into the prompt.
+        self.assertIn("你好", "\n".join(prompts))
+
+    async def test_batch_video_missing_aes_key_real_batch_error(self):
+        """Must-fix #4/#6 oracle probe: batch msg with video_item media having
+        a full_url but NO aes_key — zero download, explicit video error card,
+        the sibling text message still processed (no silent continue)."""
+        import wechatbridge.main as mm
+        msg_video = {
+            "from_user_id": "u1", "context_token": "c-0",
+            "item_list": [{"type": 5, "video_item": {
+                "media": {"full_url": "https://evil.example/v"},
+            }}],
+        }
+        msg_text = {
+            "from_user_id": "u1", "context_token": "c-1",
+            "item_list": [{"type": 1, "text_item": {"text": "你好"}}],
+        }
+        client = self._client()
+        client.download_and_decrypt_media = AsyncMock(side_effect=AssertionError("must not download"))
+        client.download_and_decrypt_media_to_path = AsyncMock(side_effect=AssertionError("must not download"))
+        sent = []
+        prompts = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        async def fake_gate(client_, user, ctx, prompt, **kw):
+            prompts.append(prompt)
+            return ("ok", [])
+
+        with mock.patch.object(mm.config, "session_base_dir", self.td), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(mm, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(mm, "_get_backend", return_value="agy"), \
+             mock.patch.object(mm, "load_prefs", return_value={"backend": "agy", "model": ""}):
+            await mm._process_batch_body(client, [msg_video, msg_text])
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        client.download_and_decrypt_media.assert_not_awaited()
+        joined = "\n".join(sent)
+        self.assertTrue("视频" in joined and ("不完整" in joined or "失败" in joined), joined)
+        self.assertIn("你好", "\n".join(prompts))
+
+    async def test_m5_single_video_gate_failure_keeps_caption(self):
+        """M5: a single video blocked by the capability gate delivers the
+        notice card INDEPENDENTLY via send_to_user; the model sees ONLY the
+        sanitised caption (never the card folded into the prompt); zero
+        download.  The gate notice and caption must not be conflated."""
+        client = self._client()
+        self._write_prefs(backend="agy", model="claude-sonnet")
+        client.download_and_decrypt_media_to_path = AsyncMock(
+            side_effect=AssertionError("must not download")
+        )
+        prompts = []
+        sent = []
+
+        async def fake_gate(client_, user, ctx, prompt, **kw):
+            prompts.append(prompt)
+            return ("ok", [])
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        msg = {
+            "from_user_id": "u", "context_token": "ctx",
+            "item_list": [
+                {"type": 1, "text_item": {"text": "请总结这个故事"}},
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q", "aes_key": "AAAA"},
+                }},
+            ],
+        }
+        with mock.patch.object(self.main, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(self.main, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.main, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()):
+            await self.main.process_message(client, msg)
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        # The card is delivered to the user as its own message.
+        self.assertTrue(any("不支持视频理解" in s for s in sent), sent)
+        # The model sees the caption ONLY — the card must NOT be in its input.
+        self.assertTrue(prompts, "caption must go through the high-risk gate")
+        self.assertIn("请总结这个故事", prompts[0])
+        self.assertNotIn("不支持视频理解", prompts[0])
+
+    async def test_m5_video_oversize_card_independent_model_called_once(self):
+        """M5: a declared-oversize video delivers its 'too large' card
+        INDEPENDENTLY via send_to_user; the caption goes into EXACTLY ONE
+        _gate_and_run with NO card text in the model prompt.  A model-side
+        exception is never retried as a 'download failure'."""
+        from wechatbridge.config import config as cfg
+        client = self._client()
+        self._write_prefs(backend="agy", model="gemini-2.5-pro")
+        client.download_and_decrypt_media_to_path = AsyncMock(
+            side_effect=AssertionError("oversize must not download"))
+        prompts = []
+        sent = []
+
+        async def fake_gate(client_, user, ctx, prompt, **kw):
+            prompts.append(prompt)
+            return ("ok", [])
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        msg = {
+            "from_user_id": "u", "context_token": "ctx",
+            "item_list": [
+                {"type": 1, "text_item": {"text": "讲讲这个"}},
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q", "aes_key": "AAAA"},
+                    "video_size": cfg.max_inbound_video_bytes + 16 * 1024,
+                }},
+            ],
+        }
+        with mock.patch.object(self.main, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(self.main, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.main, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()):
+            await self.main.process_message(client, msg)
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        # Card delivered independently to the user.
+        self.assertTrue(any("太大" in s for s in sent), sent)
+        # Model called EXACTLY ONCE, with only the caption (no card text).
+        self.assertEqual(len(prompts), 1, prompts)
+        self.assertIn("讲讲这个", prompts[0])
+        self.assertNotIn("太大", prompts[0])
+
+    async def test_m5_video_fail_no_caption_sets_reply_phase_and_carries_notices(self):
+        """M5 (must): before the FIRST user-visible card of _video_fail the
+        reply phase is set (anti-replay: a same-user follow-up during the
+        card-send window cannot re-batch into a duplicate card); a no-caption
+        failure card carrying a pending-cancel notice delivers that notice
+        WITH the card exactly once."""
+        client = self._client()
+        self._write_prefs(backend="codex")  # capability-gate failure path
+        client.download_and_decrypt_media_to_path = AsyncMock(
+            side_effect=AssertionError("must not download")
+        )
+        sent = []
+        phase_seen_at_send = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            active = getattr(self.main, "_active_run", None)
+            phase_seen_at_send.append(
+                bool(active is not None and active.in_reply_phase)
+            )
+            return SendResult.OK
+
+        msg = {
+            "from_user_id": "u", "context_token": "ctx",
+            "item_list": [
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q", "aes_key": "AAAA"},
+                }},
+            ],
+        }
+        # A live, unexpired pending slot: sending new media cancels it and
+        # produces the cancelled_notice that must ride the first card.
+        import types
+        pending = types.SimpleNamespace(
+            prompt="rm -rf /", expire_at=time.time() + 60, action="llm",
+        )
+        run = self.main._ActiveRunState(
+            task=None, from_user="u", is_coalesceable=True, started_at=time.monotonic(),
+            batch_items=[],
+        )
+        with mock.patch.object(self.main, "gate_and_run", new=AsyncMock(return_value=("ok", []))), \
+             mock.patch.object(self.main, "_get_backend", return_value="codex"), \
+             mock.patch.object(self.main, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.main, "pending_confirm", pending), \
+             mock.patch.object(self.main, "_active_run", run):
+            await self.main.process_message(client, msg)
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        self.assertTrue(sent, "card must be delivered")
+        self.assertTrue(any("已取消待确认" in s for s in sent), sent)
+        # The cancelled notice rides the card exactly ONCE.
+        self.assertEqual(sum("已取消待确认" in s for s in sent), 1, sent)
+        self.assertTrue(phase_seen_at_send and all(phase_seen_at_send),
+                        "in_reply_phase must be set BEFORE the first card send")
+        self.assertTrue(run.in_reply_phase)
+        self.assertIsNone(self.main.pending_confirm, "pending slot consumed")
+
+    async def test_m5_video_fail_multi_media_no_caption_notice_once(self):
+        """M5 (should): a no-caption failure card on a MULTI-attachment
+        message carries the 'only first attachment processed' notice WITH the
+        card exactly once (not lost, not repeated at a unified exit)."""
+        client = self._client()
+        self._write_prefs(backend="codex")  # capability-gate failure path
+        client.download_and_decrypt_media_to_path = AsyncMock(
+            side_effect=AssertionError("must not download")
+        )
+        sent = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        msg = {
+            "from_user_id": "u", "context_token": "ctx",
+            "item_list": [
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q1", "aes_key": "AAAA"},
+                }},
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q2", "aes_key": "BBBB"},
+                }},
+            ],
+        }
+        with mock.patch.object(self.main, "gate_and_run", new=AsyncMock(return_value=("ok", []))), \
+             mock.patch.object(self.main, "_get_backend", return_value="codex"), \
+             mock.patch.object(self.main, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()):
+            await self.main.process_message(client, msg)
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        self.assertTrue(sent, "card must be delivered")
+        self.assertEqual(sum("仅处理首个附件" in s for s in sent), 1, sent)
+        self.assertTrue(any("不支持视频理解" in s for s in sent), sent)
+
+    async def test_r7_video_fail_quote_no_caption_notice_exactly_once(self):
+        """R7 (oracle #1): no type=1 body + a ref_msg quote + TWO videos →
+        the video failure card carries the multi-attachment notice EXACTLY
+        ONCE, and the follow-up model reply never rebuilds it (zero downloads,
+        ONE gate_and_run carrying only the quote block)."""
+        client = self._client()
+        self._write_prefs(backend="codex")  # capability-gate failure path
+        client.download_and_decrypt_media_to_path = AsyncMock(
+            side_effect=AssertionError("must not download")
+        )
+        sent = []
+        prompts = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        async def fake_gate(client_, from_user, ctx, prompt, **kw):
+            prompts.append(prompt)
+            return ("模型回复", [])
+
+        msg = {
+            "from_user_id": "u", "context_token": "ctx",
+            "ref_msg": {"message_item": {"text_item": {"text": "引用正文"}}},
+            "item_list": [
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q1", "aes_key": "AAAA"},
+                }},
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q2", "aes_key": "BBBB"},
+                }},
+            ],
+        }
+        run = self.main._ActiveRunState(
+            task=None, from_user="u", is_coalesceable=True,
+            started_at=time.monotonic(), batch_items=[],
+        )
+        with mock.patch.object(self.main, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(self.main, "_get_backend", return_value="codex"), \
+             mock.patch.object(self.main, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.main, "pending_confirm", None), \
+             mock.patch.object(self.main, "_active_run", run):
+            await self.main.process_message(client, msg)
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        self.assertEqual(len(prompts), 1, prompts)
+        self.assertEqual(prompts[0], "[引用消息]\n引用正文")
+        self.assertNotIn("仅处理首个附件", prompts[0])
+        # Card + model reply, and the notice appears EXACTLY once overall.
+        self.assertEqual(len(sent), 2, sent)
+        self.assertEqual(sum("仅处理首个附件" in s for s in sent), 1, sent)
+        self.assertIn("仅处理首个附件", sent[0], sent)
+        self.assertNotIn("仅处理首个附件", sent[1], sent)
+        self.assertTrue(run.in_reply_phase)
+
+    async def test_r7_video_fail_caption_danger_exit_keeps_notices(self):
+        """R7 (reviewer #5): a caption whose gate call ends in the high-risk
+        confirmation early exit (_gate_and_run → None) must still deliver the
+        applicable notices — the pending-cancel notice AND the
+        multi-attachment notice ride the failure card exactly once each, so
+        the early exit neither loses nor repeats them."""
+        client = self._client()
+        self._write_prefs(backend="codex")  # capability-gate failure path
+        client.download_and_decrypt_media_to_path = AsyncMock(
+            side_effect=AssertionError("must not download")
+        )
+        sent = []
+        prompts = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        async def fake_gate(client_, from_user, ctx, prompt, **kw):
+            prompts.append(prompt)
+            return None  # danger confirmation pending → early exit
+
+        msg = {
+            "from_user_id": "u", "context_token": "ctx",
+            "item_list": [
+                {"type": 1, "text_item": {"text": "请看这段 rm -rf /"}},
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q1", "aes_key": "AAAA"},
+                }},
+                {"type": 5, "video_item": {
+                    "media": {"encrypt_query_param": "q2", "aes_key": "BBBB"},
+                }},
+            ],
+        }
+        import types
+        pending = types.SimpleNamespace(
+            prompt="rm -rf /", expire_at=time.time() + 60, action="llm",
+        )
+        run = self.main._ActiveRunState(
+            task=None, from_user="u", is_coalesceable=True,
+            started_at=time.monotonic(), batch_items=[],
+        )
+        with mock.patch.object(self.main, "gate_and_run", side_effect=fake_gate), \
+             mock.patch.object(self.main, "_get_backend", return_value="codex"), \
+             mock.patch.object(self.main, "send_to_user", side_effect=fake_send), \
+             mock.patch.object(self.main, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(self.main, "pending_confirm", pending), \
+             mock.patch.object(self.main, "_active_run", run):
+            await self.main.process_message(client, msg)
+        client.download_and_decrypt_media_to_path.assert_not_awaited()
+        self.assertEqual(len(prompts), 1, prompts)
+        self.assertIn("请看这段", prompts[0])
+        self.assertNotIn("仅处理首个附件", prompts[0])
+        # Early exit after the ONE card: nothing lost, nothing duplicated.
+        self.assertEqual(len(sent), 1, sent)
+        self.assertEqual(sum("已取消待确认" in s for s in sent), 1, sent)
+        self.assertEqual(sum("仅处理首个附件" in s for s in sent), 1, sent)
+        self.assertIn("已取消待确认", sent[0], sent)
+        self.assertIn("仅处理首个附件", sent[0], sent)
+        self.assertIn("不支持视频理解", sent[0], sent)
+
+    async def test_m8_top_gemini_active_claude_slot_blocked(self):
+        """M8: a top-level Gemini model paired with an active Claude slot
+        (by_backend.agy.model=claude) must be BLOCKED — the gate must use the
+        same active-slot resolution as prefs.load_prefs()."""
+        from wechatbridge.message_flow import _video_capability_gate
+        sess = os.path.join(self.td, "main")
+        self._write_prefs(
+            backend="agy", model="gemini-2.5-pro", sess=sess,
+            by_backend={"agy": {"model": "claude-sonnet"}},
+        )
+        with mock.patch.object(self.main, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.main, "get_session_dir", return_value=sess):
+            self.assertIsNotNone(_video_capability_gate(None))
+
+    async def test_m6_first_bad_image_no_second_image_download(self):
+        """M6: a first image WITHOUT a URL followed by a good second image must
+        NOT download the second one — the first attachment locks the payload."""
+        import wechatbridge.main as mm
+        from wechatbridge.message_flow import _extract_msg_parts
+        msg = {
+            "from_user_id": "u", "context_token": "ctx",
+            "item_list": [
+                {"type": 1, "text_item": {"text": "看这两张"}},
+                {"type": 2, "image_item": {"media": {}}},
+                {"type": 2, "image_item": {"media": {
+                    "encrypt_query_param": "good", "aes_key": "AAAA",
+                }}},
+            ],
+        }
+        parts = _extract_msg_parts(msg)
+        self.assertEqual(parts[15], "image")  # primary_kind
+        self.assertIsNone(parts[16])  # primary_media locked to first (no URL)
+        client = self._client()
+        client.download_and_decrypt_media = AsyncMock(
+            side_effect=AssertionError("must not download second image")
+        )
+        client.download_and_decrypt_media_to_path = AsyncMock(
+            side_effect=AssertionError("must not download")
+        )
+        sent = []
+
+        async def fake_send(client_, text, **kw):
+            sent.append(text)
+            return SendResult.OK
+
+        with mock.patch.object(mm.config, "session_base_dir", self.td), \
+             mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+             mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+             mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+             mock.patch.object(mm, "gate_and_run", new=AsyncMock(return_value=("ok", []))), \
+             mock.patch.object(mm, "send_to_user", side_effect=fake_send):
+            await mm._process_batch_body(client, [msg, self._video_msg_empty_ctx()])
+        client.download_and_decrypt_media.assert_not_awaited()
+        self.assertTrue(any("图片" in s and "不完整" in s for s in sent), sent)
+
+    def _video_msg_empty_ctx(self):
+        return {
+            "from_user_id": "u", "context_token": "ctx2",
+            "item_list": [{"type": 1, "text_item": {"text": "后续"}}],
+        }
+
+    async def test_m6_ref_index_follows_primary_kind_not_has_video(self):
+        """M6: an image-first message with a later video must be indexed as
+        [图片], not [视频] (no ``or has_video``)."""
+        from wechatbridge import message_flow as mf
+        from wechatbridge import ref_index as ri
+        msg = {
+            "message_id": "m-img-first",
+            "item_list": [
+                {"type": 2, "image_item": {"media": {}}},
+                {"type": 5, "video_item": {"media": {"aes_key": "A"}}},
+            ],
+        }
+        parts = mf._extract_msg_parts(msg)
+        # ref index record path uses a patched record_ref_messages to capture
+        # the summary without touching the real index store.
+        captured = []
+        with mock.patch.object(mf, "record_ref_messages",
+                               side_effect=lambda rows: captured.append(rows)):
+            mf._record_inbound_ref_ids(msg, parts)
+        summaries = [s for _id, s in (captured[0] if captured else [])]
+        self.assertTrue(any("[图片]" == s for s in summaries), captured)
+        self.assertFalse(any("[视频]" == s for s in summaries), captured)
+
+    async def test_oracle2_ref_index_file_first_image_after_no_text(self):
+        """oracle should #2: a FILE followed by an IMAGE with NO text indexes
+        as ``[文件] <name>`` — strictly by primary_kind, never ``[图片]``
+        (image_count>0 must not outrank the primary file kind)."""
+        from wechatbridge import message_flow as mf
+        msg = {
+            "message_id": "m-file-first",
+            "item_list": [
+                {"type": 4, "file_item": {
+                    "file_name": "notes.txt",
+                    "media": {"encrypt_query_param": "fq", "aes_key": "A"},
+                }},
+                {"type": 2, "image_item": {
+                    "media": {"encrypt_query_param": "iq", "aes_key": "B"},
+                }},
+            ],
+        }
+        parts = mf._extract_msg_parts(msg)
+        self.assertEqual(parts[15], "file")  # primary_kind locks to file
+        captured = []
+        with mock.patch.object(mf, "record_ref_messages",
+                               side_effect=lambda rows: captured.append(rows)):
+            mf._record_inbound_ref_ids(msg, parts)
+        summaries = [s for _id, s in (captured[0] if captured else [])]
+        self.assertTrue(summaries, captured)
+        self.assertTrue(all(s == "[文件] notes.txt" for s in summaries), captured)
+        self.assertFalse(any("[图片]" == s for s in summaries), captured)
+
+    async def test_oracle1_pending_confirm_bad_first_media_error_card(self):
+        """oracle should #1: with a LIVE pending danger confirmation, a bad
+        first image/file (no URL) + good second item must NOT be treated as a
+        'pure text cancel'.  The pending slot is cleared and the first-kind
+        '信息不完整' error card is delivered, with ZERO download."""
+        import wechatbridge.main as mm
+        for item_type, card_word in ((2, "图片"), (4, "文件")):
+            with self.subTest(item_type=item_type):
+                msg = {
+                    "from_user_id": "u", "context_token": "ctx",
+                    "item_list": [
+                        {"type": 1, "text_item": {"text": "看看"}},
+                        {"type": item_type, ("image_item" if item_type == 2 else "file_item"): {"media": {}}},
+                        {"type": item_type, ("image_item" if item_type == 2 else "file_item"): {
+                            "media": {"encrypt_query_param": "good", "aes_key": "AAAA"},
+                        }},
+                    ],
+                }
+                pending = mm.PendingConfirm(prompt="rm -rf /", expire_at=time.time() + 60)
+                client = self._client()
+                client.download_and_decrypt_media = AsyncMock(
+                    side_effect=AssertionError("must not download"))
+                client.download_and_decrypt_media_to_path = AsyncMock(
+                    side_effect=AssertionError("must not download"))
+                sent = []
+
+                async def fake_send(client_, text, **kw):
+                    sent.append(text)
+                    return SendResult.OK
+
+                with mock.patch.object(mm, "pending_confirm", pending), \
+                     mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+                     mock.patch.object(mm, "maybe_notify_admin", new=AsyncMock()), \
+                     mock.patch.object(mm, "send_artifacts_back", new=AsyncMock()), \
+                     mock.patch.object(mm, "gate_and_run", new=AsyncMock(return_value=("ok", []))), \
+                     mock.patch.object(mm, "send_to_user", side_effect=fake_send):
+                    await mm.process_message(client, msg)
+                client.download_and_decrypt_media.assert_not_awaited()
+                client.download_and_decrypt_media_to_path.assert_not_awaited()
+                # The first-kind error card MUST be delivered (oracle's
+                # failure was "only 已取消, no card").  A leading cancel notice
+                # for the consumed pending slot is acceptable.
+                self.assertTrue(
+                    any(card_word in s and "不完整" in s for s in sent), sent,
+                )
+
+    async def test_video_gate_explicit_gemini_passes_unknown_model_blocked(self):
+        """Gate model rule: explicit gemini-* passes; explicit unknown model
+        blocked (only default/empty model + gemini pass)."""
+        from wechatbridge.message_flow import _video_capability_gate
+        sess = os.path.join(self.td, "main")
+        with mock.patch.object(self.main, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.main, "get_session_dir", return_value=sess):
+            for model in ("", "gemini-2.5-pro", "GEMINI-FLASH"):
+                self._write_prefs(backend="agy", model=model, sess=sess)
+                self.assertIsNone(_video_capability_gate(None), model)
+            for model in ("gpt-5", "claude-sonnet"):
+                self._write_prefs(backend="agy", model=model, sess=sess)
+                self.assertIsNotNone(_video_capability_gate(None), model)
+
+    async def test_video_gate_normalised_family_and_corrupt_prefs_fail_closed(self):
+        """Must-fix #8: normalised family matching rejects pseudo-contains
+        names (not-gemini / vendor/not-gemini), and a prefs.json that EXISTS
+        but is corrupt fails closed (a missing file still passes by default)."""
+        from wechatbridge.message_flow import (
+            _video_capability_gate, _model_is_video_capable,
+        )
+        # Normalised family: empty passes; real gemini families pass; pseudo-
+        # contains and vendor-prefixed non-gemini are refused.
+        self.assertTrue(_model_is_video_capable(""))
+        self.assertTrue(_model_is_video_capable("gemini-2.5-pro"))
+        self.assertTrue(_model_is_video_capable("google/gemini-3-pro"))
+        self.assertFalse(_model_is_video_capable("not-gemini"))
+        self.assertFalse(_model_is_video_capable("my-gemini-x"))
+        self.assertFalse(_model_is_video_capable("vendor/not-gemini"))
+        self.assertFalse(_model_is_video_capable("claude-sonnet"))
+        sess = os.path.join(self.td, "main")
+        with mock.patch.object(self.main, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.main, "get_session_dir", return_value=sess):
+            self._write_prefs(backend="agy", model="not-gemini", sess=sess)
+            self.assertIsNotNone(_video_capability_gate(None))
+        # Corrupt prefs.json (exists but invalid JSON) -> fail closed even
+        # though load_prefs() itself would fall back to defaults.
+        prefs_path = os.path.join(self.td, "prefs.json")
+        with open(prefs_path, "w") as f:
+            f.write("{ this is not valid json")
+        with mock.patch.object(self.main, "_get_backend", return_value="agy"), \
+             mock.patch.object(self.main, "get_session_dir", return_value=self.td), \
+             mock.patch.object(self.main, "load_prefs",
+                               return_value={"backend": "agy", "model": ""}):
+            self.assertIsNotNone(_video_capability_gate(None),
+                                 "corrupt prefs.json must fail closed for video")
+
+    async def test_nested_output_videos_not_excluded_from_snapshot(self):
+        """output/videos/report.pdf under the session root is a fallback
+        artifact; the top-level session videos/ dir is excluded."""
+        from wechatbridge.artifacts import _snapshot_regular_files
+        root = os.path.join(self.td, "nested-sess")
+        os.makedirs(os.path.join(root, "output", "videos"))
+        os.makedirs(os.path.join(root, "videos"))
+        report = os.path.join(root, "output", "videos", "report.pdf")
+        inbound = os.path.join(root, "videos", "inbound.mp4")
+        for p in (report, inbound):
+            with open(p, "wb") as f:
+                f.write(b"x")
+        snap = _snapshot_regular_files([root])
+        self.assertIn(os.path.realpath(report), snap)
+        self.assertNotIn(os.path.realpath(inbound), snap)
+
+    async def test_symlink_videos_dir_cleanup_not_followed(self):
+        """cleanup never walks into / deletes through a symlinked videos dir
+        (target files outside the session survive)."""
+        from wechatbridge import cleanup as cleanup_mod
+        user_dir = os.path.join(self.td, "u2")
+        outside = os.path.join(self.td, "outside")
+        os.makedirs(outside)
+        os.makedirs(user_dir)
+        keep_target = os.path.join(outside, "keep.txt")
+        with open(keep_target, "wb") as f:
+            f.write(b"keep me")
+        os.symlink(outside, os.path.join(user_dir, "videos"))
+        with mock.patch.object(cleanup_mod.config, "session_base_dir", self.td):
+            cleanup_mod.clean_session_data(retention_days=0)
+        self.assertTrue(os.path.exists(keep_target), "symlink target must survive cleanup")
+
+    async def test_memory_ingest_skips_video_whole_file(self):
+        """_ingest_turn_sync never archives a kind=video file into memory."""
+        from wechatbridge.memory import _ingest_turn_sync
+        from wechatbridge import memory as memory_mod
+        from wechatbridge import memory_store
+        from wechatbridge import security
+        base = os.path.join(self.td, "mem-inst")
+        sess = os.path.join(self.td, "mem-sess")
+        os.makedirs(sess, exist_ok=True)
+        vid = os.path.join(sess, "videos", "clip.mp4")
+        os.makedirs(os.path.dirname(vid))
+        vid_bytes = b"\x00" * 1024
+        with open(vid, "wb") as f:
+            f.write(vid_bytes)
+        vid_sha = hashlib.sha256(vid_bytes).hexdigest()
+
+        class _Item:
+            kind = "video"
+            local_path = vid
+            mime = "video/mp4"
+            sha256 = ""
+            size = 1024
+            original_name = ""
+            source_msg_id = ""
+            transcript = ""
+
+        with mock.patch.object(memory_store, "ensure_memory_dirs",
+                               return_value=base):
+            _ingest_turn_sync({
+                "epoch": None, "ts": time.time(), "user_text": "视频",
+                "reply_text": "ok", "media": (_Item(),), "instance": "default",
+                "dedup_key": None, "backend": "agy", "model": "m",
+                "status": "ok", "continued": False, "send_ok": True,
+                "artifacts": "[]", "session_dir": sess,
+            })
+        conn = memory_store.get_connection(os.path.join(base, "memory.db"))
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM media WHERE kind='video'").fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM media").fetchone()[0], 0)
+        finally:
+            conn.close()
+        # Must-fix #6: archives are named by SHA256 — check the media/ dir for
+        # the video's SHA256 file (not merely the original filename).
+        media_root = os.path.join(base, "media")
+        archived_paths = set()
+        if os.path.isdir(media_root):
+            for _root, _dirs, files in os.walk(media_root):
+                for fn in files:
+                    archived_paths.add(fn)
+        self.assertNotIn(vid_sha, archived_paths,
+                         "video SHA256-named archive must not exist")
+        self.assertNotIn("clip.mp4", archived_paths)
+
+    async def test_unsupported_type_notice(self):
+        client = self._client()
+        # type=6 is a genuinely unknown type now that type=5 (video_item) is
+        # natively parsed and gated by backend capability.
+        msg = {
+            "from_user_id": "u1",
+            "context_token": "ctx",
+            "item_list": [{"type": 6, "some_item": {}}],
         }
         await self.main.process_message(client, msg)
         texts = [c.kwargs["text"] for c in client.send_message.await_args_list]
@@ -4746,7 +5849,7 @@ class TestPigCredentialScanRegression(unittest.TestCase):
         from wechatbridge.runner_common import is_sensitive_artifact_path
         from wechatbridge.config import config
 
-        key = "sk-test-magpie-env-key-abcdef1234"
+        key = "sk_test_magpie_env_key_abcdef1234"
         with tempfile.TemporaryDirectory() as td:
             sess = os.path.join(td, "sess")
             os.makedirs(sess)
@@ -6149,7 +7252,7 @@ class TestBatchCoalesceAndInterrupt(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(worker, return_exceptions=True)
 
         self.assertEqual(len(sent), 1)
-        self.assertIn("单次消息仅处理首个附件，其余附件已忽略", sent[0])
+        self.assertIn("单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送", sent[0])
 
 
 class TestV113Optimizations(unittest.IsolatedAsyncioTestCase):
@@ -6594,6 +7697,561 @@ class TestCGateFixRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(plain, raw)
         finally:
             await client.close()
+
+    async def test_v1220_stream_decrypt_to_path_roundtrip_and_hash(self):
+        """v1.22.0: streaming AES-128-ECB decrypt-to-path writes the plaintext,
+        computes SHA-256 in the same pass, and renames atomically."""
+        import base64
+        from wechatbridge import ilink as il
+        raw = os.urandom(80 * 1024)  # >64 KiB, multiple AES chunks
+        key = bytes(range(16))
+        ciphertext = il._encrypt_aes_ecb(raw, key)
+        client = il.ILinkClient()
+        try:
+            media = {
+                "aes_key": base64.b64encode(key).decode(),
+                "encrypt_query_param": "q-stream",
+            }
+
+            class _Resp:
+                headers = {"content-length": str(len(ciphertext))}
+
+                def raise_for_status(self):
+                    pass
+
+                async def aiter_bytes(self):
+                    # chunked delivery, like a real CDN stream
+                    for i in range(0, len(ciphertext), 16384):
+                        yield ciphertext[i:i + 16384]
+
+            class _Stream:
+                def __init__(self, *a, **kw):
+                    pass
+
+                async def __aenter__(self):
+                    return _Resp()
+
+                async def __aexit__(self, *a):
+                    return False
+
+            client.http_client.stream = _Stream
+            dest = os.path.join(self.base, "out", "vid.mp4")
+            sha, nbytes = await client.download_and_decrypt_media_to_path(
+                media, dest, max_bytes=10 * 1024 * 1024, timeout=30.0,
+            )
+            with open(dest, "rb") as f:
+                saved = f.read()
+            self.assertEqual(saved, raw)
+            self.assertEqual(nbytes, len(raw))
+            self.assertEqual(sha, hashlib.sha256(raw).hexdigest())
+            # atomic: no .part leftover
+            self.assertFalse(os.path.exists(dest + ".part"))
+        finally:
+            await client.close()
+
+    async def test_v1220_stream_decrypt_to_path_oversize_and_cleanup(self):
+        """v1.22.0: ciphertext over the cap is rejected with a clear 过大
+        ValueError (no dest file, no .part leftover); network failure raises
+        RuntimeError instead — the two failure kinds stay distinguishable."""
+        import base64
+        import httpx as _httpx
+        from wechatbridge import ilink as il
+        key = bytes(range(16))
+        ciphertext = il._encrypt_aes_ecb(os.urandom(32 * 1024), key)
+        client = il.ILinkClient()
+        try:
+            media = {
+                "aes_key": base64.b64encode(key).decode(),
+                "encrypt_query_param": "q-big",
+            }
+
+            class _BigResp:
+                headers = {}
+
+                def raise_for_status(self):
+                    pass
+
+                async def aiter_bytes(self):
+                    yield ciphertext
+
+            class _BigStream:
+                def __init__(self, *a, **kw):
+                    pass
+
+                async def __aenter__(self):
+                    return _BigResp()
+
+                async def __aexit__(self, *a):
+                    return False
+
+            client.http_client.stream = _BigStream
+            dest = os.path.join(self.base, "vid-big.mp4")
+            with self.assertRaises(ValueError) as cm:
+                await client.download_and_decrypt_media_to_path(
+                    media, dest, max_bytes=16 * 1024, timeout=30.0,
+                )
+            self.assertIn("过大", str(cm.exception))
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+            # network failure -> RuntimeError (distinct from 过大 ValueError)
+            def _boom(*a, **kw):
+                raise _httpx.ConnectError("down")
+
+            client.http_client.stream = _boom
+            with self.assertRaises(RuntimeError):
+                await client.download_and_decrypt_media_to_path(
+                    media, dest, max_bytes=10 * 1024 * 1024, timeout=30.0,
+                )
+            self.assertFalse(os.path.exists(dest + ".part"))
+        finally:
+            await client.close()
+
+    async def test_v1221_stream_unaligned_chunks_roundtrip_sha(self):
+        """C-gate must-fix: non-16-byte-aligned chunk delivery (1-byte and
+        20-byte pieces) must still produce the exact plaintext + SHA-256 —
+        the unaligned tail must be carried forward between blocks."""
+        import base64
+        from wechatbridge import ilink as il
+        raw = os.urandom(48 + 13)
+        key = bytes(range(16))
+        ct = il._encrypt_aes_ecb(raw, key)
+        client = il.ILinkClient()
+        try:
+            media = {"aes_key": base64.b64encode(key).decode(),
+                     "encrypt_query_param": "q-align"}
+
+            class _R:
+                headers = {}
+
+                def raise_for_status(self):
+                    pass
+
+                async def aiter_bytes(self):
+                    i = 0
+                    while i < len(ct):
+                        step = 1 if (i // 20) % 2 == 0 else 20
+                        yield ct[i:i + step]
+                        i += step
+
+            class _S:
+                def __init__(self, *a, **kw):
+                    pass
+
+                async def __aenter__(self):
+                    return _R()
+
+                async def __aexit__(self, *a):
+                    return False
+
+            client.http_client.stream = _S
+            dest = os.path.join(self.base, "align.bin")
+            sha, nbytes = await client.download_and_decrypt_media_to_path(
+                media, dest, max_bytes=len(raw), timeout=30.0,
+            )
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), raw)
+            self.assertEqual(nbytes, len(raw))
+            self.assertEqual(sha, hashlib.sha256(raw).hexdigest())
+            self.assertFalse(os.path.exists(dest + ".part"))
+        finally:
+            await client.close()
+
+    async def test_v1221_stream_malformed_padding_and_empty_rejected(self):
+        """C-gate must-fix: malformed PKCS#7 padding (full unpadder validation,
+        not just the last byte), truncated non-aligned ciphertext and 0-byte
+        ciphertext all raise ValueError; an all-pad block yields an empty
+        plaintext (inbound_media then rejects 0-byte content)."""
+        import base64
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.padding import PKCS7
+        from wechatbridge import ilink as il
+        key = bytes(range(16))
+        ct = il._encrypt_aes_ecb(os.urandom(48), key)
+        client = il.ILinkClient()
+
+        def _mk(body: bytes):
+            class _R:
+                headers = {}
+
+                def raise_for_status(self):
+                    pass
+
+                async def aiter_bytes(self):
+                    if body:
+                        yield body
+
+            class _S:
+                def __init__(self, *a, **kw):
+                    pass
+
+                async def __aenter__(self):
+                    return _R()
+
+                async def __aexit__(self, *a):
+                    return False
+
+            return _S
+
+        try:
+            media = {"aes_key": base64.b64encode(key).decode(),
+                     "encrypt_query_param": "q-bad"}
+            # malformed PKCS#7: last block decrypts to 15 zeros + 0x10 pad
+            enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+            bad = enc.update(b"\x00" * 15 + b"\x10") + enc.finalize()
+            client.http_client.stream = _mk(bad)
+            with self.assertRaises(ValueError):
+                await client.download_and_decrypt_media_to_path(
+                    media, os.path.join(self.base, "bad.bin"),
+                    max_bytes=1024, timeout=30.0,
+                )
+            # truncated non-aligned ciphertext -> 密文不是 16 的倍数
+            client.http_client.stream = _mk(ct[:-3])
+            with self.assertRaises(ValueError):
+                await client.download_and_decrypt_media_to_path(
+                    media, os.path.join(self.base, "trunc.bin"),
+                    max_bytes=1024, timeout=30.0,
+                )
+            # 0-byte ciphertext -> ValueError
+            client.http_client.stream = _mk(b"")
+            with self.assertRaises(ValueError):
+                await client.download_and_decrypt_media_to_path(
+                    media, os.path.join(self.base, "empty.bin"),
+                    max_bytes=1024, timeout=30.0,
+                )
+            # All-pad ciphertext: ciphertext whose DECRYPTED last block is the
+            # PKCS#7 pad block itself (16 bytes of 0x10) -> full strip ->
+            # 0-byte plaintext (no crash); inbound_media then rejects it.
+            enc16 = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+            padblock = enc16.update(b"\x10" * 16) + enc16.finalize()
+            client.http_client.stream = _mk(padblock)
+            _sha, n = await client.download_and_decrypt_media_to_path(
+                media, os.path.join(self.base, "allpad.bin"),
+                max_bytes=1024, timeout=30.0,
+            )
+            self.assertEqual(n, 0)
+            self.assertEqual(os.path.getsize(os.path.join(self.base, "allpad.bin")), 0)
+            # download_and_save_video rejects the 0-byte plaintext and cleans up
+            from wechatbridge import inbound_media as im
+            sess = os.path.join(self.base, "emptysess")
+            os.makedirs(sess, exist_ok=True)
+            client.http_client.stream = _mk(padblock)
+            with self.assertRaises(ValueError) as cm:
+                await im.download_and_save_video(client, sess, media)
+            self.assertIn("视频内容为空", str(cm.exception))
+            videos_dir = os.path.join(sess, "videos")
+            leftovers = os.listdir(videos_dir) if os.path.isdir(videos_dir) else []
+            self.assertEqual(leftovers, [], "0-byte video must leave no temp files")
+        finally:
+            await client.close()
+
+    async def test_v1221_redirect_rejected_and_deadline_enforced(self):
+        """C-gate must-fix: a 3xx response is refused (RuntimeError, no
+        redirect following), and the whole-download deadline aborts a slow
+        drip stream (RuntimeError 下载超时)."""
+        import base64
+        from wechatbridge import ilink as il
+        key = bytes(range(16))
+        ct = il._encrypt_aes_ecb(os.urandom(48), key)
+        client = il.ILinkClient()
+
+        class _Redir:
+            headers = {}
+            status_code = 302
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_bytes(self):
+                yield b""
+
+        # Must-fix #6: the mock HTTP client must RECORD the request kwargs so
+        # the test can assert follow_redirects=False was actually passed —
+        # removing the flag from production code must turn this test red.
+        seen_kwargs = []
+
+        class _SRedir:
+            def __init__(self, *a, **kw):
+                seen_kwargs.append(kw)
+
+            async def __aenter__(self):
+                return _Redir()
+
+            async def __aexit__(self, *a):
+                return False
+
+        try:
+            media = {"aes_key": base64.b64encode(key).decode(),
+                     "encrypt_query_param": "q-redir"}
+            client.http_client.stream = _SRedir
+            with self.assertRaises(RuntimeError):
+                await client.download_and_decrypt_media_to_path(
+                    media, os.path.join(self.base, "redir.bin"),
+                    max_bytes=1024, timeout=30.0,
+                )
+            self.assertFalse(os.path.exists(os.path.join(self.base, "redir.bin")))
+            # The request must have been issued with follow_redirects=False
+            # AND Accept-Encoding: identity (both override client defaults).
+            self.assertTrue(seen_kwargs, "stream() was never called")
+            self.assertIs(seen_kwargs[0].get("follow_redirects"), False)
+            self.assertEqual(
+                seen_kwargs[0].get("headers", {}).get("Accept-Encoding"), "identity"
+            )
+
+            class _Drip:
+                headers = {}
+
+                def raise_for_status(self):
+                    pass
+
+                async def aiter_bytes(self):
+                    for i in range(3):
+                        await asyncio.sleep(0.05)
+                        yield ct[i * 16:(i + 1) * 16]
+
+            class _SDrip:
+                def __init__(self, *a, **kw):
+                    pass
+
+                async def __aenter__(self):
+                    return _Drip()
+
+                async def __aexit__(self, *a):
+                    return False
+
+            client.http_client.stream = _SDrip
+            with self.assertRaises(RuntimeError) as cm:
+                await client.download_and_decrypt_media_to_path(
+                    media, os.path.join(self.base, "drip.bin"),
+                    max_bytes=1024, timeout=0.06,
+                )
+            self.assertIn("超时", str(cm.exception))
+            self.assertFalse(os.path.exists(os.path.join(self.base, "drip.bin")))
+        finally:
+            await client.close()
+
+    async def test_v1221_plain_cap_boundary_P_and_P_plus_1(self):
+        """C-gate must-fix: plaintext exactly P (cipher 16*(P//16+1)) succeeds;
+        P+1 is rejected (过大)."""
+        import base64
+        from wechatbridge import ilink as il
+        from wechatbridge.inbound_media import video_cipher_limit
+        key = bytes(range(16))
+        P = 32
+        cipher_limit = video_cipher_limit(P)
+        self.assertEqual(cipher_limit, 16 * (P // 16 + 1))
+        raw_p = os.urandom(P)
+        ct_p = il._encrypt_aes_ecb(raw_p, key)
+        self.assertLessEqual(len(ct_p), cipher_limit)
+        raw_p1 = os.urandom(P + 1)
+        ct_p1 = il._encrypt_aes_ecb(raw_p1, key)
+        client = il.ILinkClient()
+
+        class _R:
+            def __init__(self, body):
+                self._body = body
+                self.headers = {}
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_bytes(self):
+                yield self._body
+
+        class _S:
+            def __init__(self, body):
+                self._body = body
+
+            def __call__(self, *a, **kw):
+                return _Ctx(self._body)
+
+        class _Ctx:
+            def __init__(self, body):
+                self._r = _R(body)
+
+            async def __aenter__(self):
+                return self._r
+
+            async def __aexit__(self, *a):
+                return False
+
+        try:
+            media = {"aes_key": base64.b64encode(key).decode(),
+                     "encrypt_query_param": "q-cap"}
+            client.http_client.stream = _S(ct_p)
+            dest = os.path.join(self.base, "cap.bin")
+            _sha, n = await client.download_and_decrypt_media_to_path(
+                media, dest, max_bytes=P, timeout=30.0,
+            )
+            self.assertEqual(n, P)
+            client.http_client.stream = _S(ct_p1)
+            with self.assertRaises(ValueError) as cm:
+                await client.download_and_decrypt_media_to_path(
+                    media, os.path.join(self.base, "cap1.bin"),
+                    max_bytes=P, timeout=30.0,
+                )
+            self.assertIn("过大", str(cm.exception))
+            self.assertFalse(os.path.exists(os.path.join(self.base, "cap1.bin")))
+        finally:
+            await client.close()
+
+    async def test_v1221_container_magic_real_heads(self):
+        """C-gate should-fix: real magic heads — mp4 ftyp(isom), mov ftyp(qt  ),
+        webm EBML+webm, mkv EBML+matroska; OggS is NOT webm (→ mp4 default)."""
+        from wechatbridge import inbound_media as im
+        self.assertEqual(
+            im.detect_video_container_from_head(
+                b"\x00\x00\x00\x00ftypisom" + b"\x00" * 56),
+            ("mp4", "video/mp4"),
+        )
+        self.assertEqual(
+            im.detect_video_container_from_head(
+                b"\x00\x00\x00\x00ftypqt  " + b"\x00" * 56),
+            ("mov", "video/quicktime"),
+        )
+        # Real EBML DocType element headers: a 4-byte ID, a ROOT SIZE VINT,
+        # then the root's children.  DocType (0x42 0x82) is parsed by VINT
+        # syntax inside the bounded window, not a naked substring search.
+        std_webm = bytes.fromhex(
+            "1a45dfa39f4286810142f7810142f2810442f38108"
+            "4282847765626d4287810442858102"
+        )
+        std_mkv = bytes.fromhex(
+            "1a45dfa3a34286810142f7810142f2810442f38108"
+            "4282886d6174726f736b614287810442858102"
+        )
+        self.assertEqual(len(std_webm), 36)
+        self.assertEqual(
+            im.detect_video_container_from_head(std_webm),
+            ("webm", "video/webm"),
+        )
+        # M7: the fixture's DocType VINT must declare 8 bytes (0x88) to match
+        # the real 8-byte "matroska" — assert the parser returns it exactly.
+        self.assertEqual(im._parse_ebml_doctype(std_mkv), "matroska")
+        self.assertEqual(
+            im.detect_video_container_from_head(std_mkv),
+            ("mkv", "video/x-matroska"),
+        )
+        # A "webm" substring OUTSIDE the DocType element must NOT flip the
+        # container (old naked-substring bug): DocType says matroska.
+        self.assertEqual(
+            im.detect_video_container_from_head(std_mkv + b"webm" + b"\x00" * 38),
+            ("mkv", "video/x-matroska"),
+        )
+        # M7: an UNKNOWN-length root (0xFF, all-1 data bits) in a short header
+        # must scan the whole window, not be mistaken for length 127 / an ID.
+        unknown_webm = bytes.fromhex(
+            "1a45dfa3ff4286810142f7810142f2810442f38108"
+            "4282847765626d4287810442858102"
+        )
+        self.assertEqual(
+            im.detect_video_container_from_head(unknown_webm),
+            ("webm", "video/webm"),
+        )
+        # M7: 0x81 is a legal 1-byte length VINT of 1 (NOT unknown).
+        self.assertEqual(
+            im._parse_ebml_vint(b"\x81", 0),
+            (1, 1, False),
+        )
+        self.assertEqual(
+            im._parse_ebml_vint(b"\xff", 0),
+            (127, 1, True),
+        )
+        # M7 finite-root window-truncation: cut AFTER the complete DocType
+        # element but BEFORE the declared root's last child.  The parser must
+        # still find DocType=webm within the clamped window (not fall back to
+        # mkv).  std_webm's complete DocType element ends at offset 28.
+        self.assertEqual(im._parse_ebml_doctype(std_webm[:28]), "webm")
+        self.assertEqual(
+            im.detect_video_container_from_head(std_webm[:28]),
+            ("webm", "video/webm"),
+        )
+        # A truncation BEFORE the DocType element still falls back to mkv.
+        self.assertEqual(
+            im.detect_video_container_from_head(std_webm[:20]),
+            ("mkv", "video/x-matroska"),
+        )
+        # Malformed / truncated EBML element stream -> mkv fallback, no crash.
+        self.assertEqual(
+            im.detect_video_container_from_head(b"\x1a\x45\xdf\xa3" + b"\x00" * 60),
+            ("mkv", "video/x-matroska"),
+        )
+        # OggS is explicitly unsupported -> ValueError, never mp4/webm.
+        with self.assertRaises(ValueError) as cm:
+            im.detect_video_container_from_head(b"OggS" + b"\x00" * 60)
+        self.assertIn("ogg", str(cm.exception))
+
+    async def test_v1221_nested_output_videos_not_excluded_grok(self):
+        """Must-fix #6: REAL grok scan — _scan_grok_session_artifacts excludes
+        the top-level session videos/ dir only; nested output/videos/report.pdf
+        IS collected (previously this test re-called artifacts instead of grok)."""
+        from wechatbridge import grok as grok_mod
+        root = os.path.join(self.base, "grok-nested")
+        os.makedirs(os.path.join(root, "output", "videos"))
+        os.makedirs(os.path.join(root, "videos"))
+        report = os.path.join(root, "output", "videos", "report.pdf")
+        inbound = os.path.join(root, "videos", "inbound.mp4")
+        for p in (report, inbound):
+            with open(p, "wb") as f:
+                f.write(b"x")
+        # Real grok scan entry point (not the artifacts module again).
+        # Returns (basename, realpath) tuples.
+        found = grok_mod._scan_grok_session_artifacts(root, since=time.time() - 5)
+        found_real = {real for _name, real in found}
+        self.assertIn(os.path.realpath(report), found_real)
+        self.assertNotIn(os.path.realpath(inbound), found_real)
+
+    async def test_v1221_video_oversize_rejected_and_video_ext_sniff(self):
+        """v1.22.1 + must-fix #5: declared video_size over the 100 MiB cipher
+        cap fast-rejects before any download; magic sniffing maps
+        ftyp(isom)→mp4, ftyp(qt  )→mov, EBML DocType=webm→webm,
+        DocType=matroska→mkv; OggS raises ValueError (explicit reject, NOT
+        mp4); unknown→mp4."""
+        from wechatbridge import inbound_media as im
+        from wechatbridge.config import config as cfg
+        self.assertEqual(cfg.max_inbound_video_bytes, 100 * 1024 * 1024)
+        # cipher_limit == 16*(plain//16+1) == plain + 16 for this aligned cap
+        cipher_limit = im.video_cipher_limit(cfg.max_inbound_video_bytes)
+        self.assertEqual(cipher_limit, cfg.max_inbound_video_bytes + 16)
+        with self.assertRaises(ValueError) as cm:
+            im._check_video_declared_size(cfg.max_inbound_video_bytes + 16 * 1024)
+        self.assertIn("过大", str(cm.exception))
+        # within the cipher cap (incl. the one PKCS#7 slack block) passes
+        im._check_video_declared_size(cfg.max_inbound_video_bytes)
+        im._check_video_declared_size(cipher_limit)
+        im._check_video_declared_size(None)
+        # ext sniffing (real magic; real EBML root-size + DocType, not substring)
+        std_webm = bytes.fromhex(
+            "1a45dfa39f4286810142f7810142f2810442f38108"
+            "4282847765626d4287810442858102"
+        )
+        std_mkv = bytes.fromhex(
+            "1a45dfa3a34286810142f7810142f2810442f38108"
+            "4282886d6174726f736b614287810442858102"
+        )
+        self.assertEqual(im._parse_ebml_doctype(std_mkv), "matroska")
+        self.assertEqual(im.detect_video_ext_from_head(b"\x00\x00\x00\x00ftypisom"), "mp4")
+        self.assertEqual(im.detect_video_ext_from_head(std_webm), "webm")
+        self.assertEqual(im.detect_video_ext_from_head(std_mkv), "mkv")
+        # M7: unknown-length (0xFF) short WebM head is still recognised.
+        self.assertEqual(
+            im.detect_video_ext_from_head(
+                b"\x1a\x45\xdf\xa3\xff" + std_webm[5:]
+            ),
+            "webm",
+        )
+        # A legal EC 80 (Void, length 0) child before DocType is skipped.
+        void_webm = b"\x1a\x45\xdf\xa3\xa1\xec\x80" + std_webm[5:]
+        self.assertEqual(im.detect_video_ext_from_head(void_webm), "webm")
+        # malformed EBML -> mkv fallback
+        self.assertEqual(im.detect_video_ext_from_head(b"\x1a\x45\xdf\xa3" + b"\x00" * 12), "mkv")
+        # OggS: explicit reject, never mp4
+        with self.assertRaises(ValueError) as cm:
+            im.detect_video_ext_from_head(b"OggS" + b"\x00" * 12)
+        self.assertIn("ogg", str(cm.exception))
+        self.assertEqual(im.detect_video_ext_from_head(b"\x00" * 16), "mp4")
+        with self.assertRaises(ValueError):
+            im.detect_video_ext_from_head(b"")
 
     async def test_d_gemini_scratch_missing_no_fd_leak(self):
         """Must-fix 4: a .gemini dir lacking antigravity-cli/scratch must not
@@ -7271,18 +8929,18 @@ class TestV116SingleUserAndRefAndFallback(unittest.IsolatedAsyncioTestCase):
             }],
         }
         parts = _extract_msg_parts(msg)
-        self.assertEqual(parts[-1], "原引用内容")
+        self.assertEqual(parts[10], "原引用内容")
 
         # title fallback
         msg2 = {"item_list": [{"type": 1, "ref_msg": {"title": "引用标题"}}], "refer_msg": None}
-        self.assertEqual(_extract_msg_parts(msg2)[-1], "引用标题")
+        self.assertEqual(_extract_msg_parts(msg2)[10], "引用标题")
 
         # top-level refer_msg + @path injection sanitised
         msg3 = {
             "item_list": [{"type": 1, "text_item": {"text": "x"}}],
             "refer_msg": {"title": "看这个 @/etc/passwd 内容"},
         }
-        ref = _extract_msg_parts(msg3)[-1]
+        ref = _extract_msg_parts(msg3)[10]
         self.assertIn("[blocked-path]", ref)
         self.assertNotIn("@/etc/passwd", ref)
 
@@ -12733,7 +14391,7 @@ class TestV1191RefMsgIdLookup(unittest.IsolatedAsyncioTestCase):
         self.ri.record_ref_message("7535264684780301960", "这是机器人之前回复的内容")
         msg = self._quote_msg("7535264684780301960", "你能看到我的引用吗？")
         self.assertEqual(_extract_ref_text(msg), "这是机器人之前回复的内容")
-        self.assertEqual(_extract_msg_parts(msg)[-1], "这是机器人之前回复的内容")
+        self.assertEqual(_extract_msg_parts(msg)[10], "这是机器人之前回复的内容")
 
         # Direct text_item/title still wins over msg_id index when both exist.
         msg_direct = {
@@ -13746,6 +15404,1946 @@ class TestPerfHotpathRegressions(unittest.TestCase):
             self.td.name,
         )
         self.assertEqual(res_space.text, "see [my doc]")
+
+
+class TestWCB1220R2Regression(unittest.IsolatedAsyncioTestCase):
+    """Round-2 8-defect closure: real concurrency / deadline / gate tests."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.base = self._td.name
+        self._pin_dsh_roots()
+
+    def _pin_dsh_roots(self):
+        """Pin BOTH dsh roots inside a throwaway temp dir.
+
+        The M2 regressions drive the REAL clean_session_data, which
+        unconditionally sweeps the bridge-private dsh state dir and — when an
+        explicit DSH_HOME is configured — the machine-wide DSH_HOME/sessions
+        tree.  Neither may ever resolve to the host's real dsh root here.
+        """
+        from wechatbridge.config import config as _cfg
+        self._dsh_td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dsh_td.cleanup)
+        self.dsh_state = os.path.join(self._dsh_td.name, "dsh_state")
+        self.dsh_home = os.path.join(self._dsh_td.name, "dsh_home")
+        os.makedirs(self.dsh_state)
+        os.makedirs(self.dsh_home)
+        for attr, val in (("dsh_state_dir", self.dsh_state),
+                          ("dsh_home", self.dsh_home)):
+            p = mock.patch.object(_cfg, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _video_msg(self, ctx):
+        return {
+            "from_user_id": "u1", "context_token": ctx,
+            "item_list": [{"type": 5, "video_item": {
+                "media": {"encrypt_query_param": "q", "aes_key": "AAAA"},
+                "video_size": 4096,
+            }}],
+        }
+
+    def _file_msg(self, ctx):
+        return {
+            "from_user_id": "u1", "context_token": ctx,
+            "item_list": [{"type": 4, "file_item": {
+                "media": {"encrypt_query_param": "q", "aes_key": "AAAA"},
+                "file_name": "doc.pdf",
+            }}],
+        }
+
+    async def test_s1_multi_video_item_counts_each_video(self):
+        """S1: two type=5 items in ONE message count as 2 (not 1), matching
+        the per-item image count — and _inspect_inbound_msg's media_count too."""
+        import wechatbridge.main as mm
+        from wechatbridge.message_flow import _extract_msg_parts
+        msg = {
+            "from_user_id": "u1", "context_token": "ctx",
+            "item_list": [
+                {"type": 5, "video_item": {"media": {"aes_key": "A"}}},
+                {"type": 5, "video_item": {"media": {"aes_key": "B"}}},
+            ],
+        }
+        parts = _extract_msg_parts(msg)
+        self.assertEqual(parts[9], 2)  # video_count (new index)
+        self.assertEqual(parts[7], 2)  # media_count
+        info = mm._inspect_inbound_msg(msg)
+        self.assertEqual(info.media_count, 2)
+        self.assertEqual(info.image_count, 0)
+
+    async def test_m6_urlless_first_image_stop_caption_not_control(self):
+        """M6: a first image WITHOUT a URL carrying a ``/stop`` caption must
+        be classified as media (not a control command that cancels the active
+        task) — consistent with the body reporting a media error."""
+        import wechatbridge.main as mm
+        msg = {
+            "from_user_id": "u1", "context_token": "ctx",
+            "item_list": [
+                {"type": 1, "text_item": {"text": "/stop"}},
+                {"type": 2, "image_item": {"media": {}}},
+            ],
+        }
+        info = mm._inspect_inbound_msg(msg)
+        self.assertEqual(info.kind, "coalesceable")
+        self.assertTrue(info.is_media)
+
+    async def test_m2_posix_ttl_uses_dir_fd_not_path_fallback(self):
+        """M2 (production entry): clean_session_data → _remove_old_bridge_videos_anchored
+        must open the base→user→videos chain as a RELATIVE fd chain (two
+        dir_fd-relative opens: user under base_fd, videos under user_fd) and
+        sweep with os.listdir(videos_fd)/os.stat(..., dir_fd=videos_fd,
+        follow_symlinks=False)/os.unlink(..., dir_fd=videos_fd) — never the
+        path fallback.  Exact bridge naming, regular-file-only and mtime
+        filtering are asserted with the same fixtures."""
+        from wechatbridge import cleanup as cm
+        from wechatbridge import config as cfg_mod
+        if not (os.name == "posix" and hasattr(os, "O_DIRECTORY")
+                and os.unlink in os.supports_dir_fd
+                and os.stat in os.supports_dir_fd):
+            self.skipTest("dir_fd unsupported")
+        videos = os.path.join(self.base, "u1", "videos")
+        os.makedirs(videos)
+        target = os.path.join(videos, "vid_0123456789ab.mp4")
+        with open(target, "wb") as f:
+            f.write(b"x")
+        old = time.time() - 30 * 86400
+        os.utime(target, (old, old))
+        # Survivors: non-bridge name + a stale symlink with a bridge name.
+        keep_name = os.path.join(videos, "vid_family.mp4")
+        with open(keep_name, "wb") as f:
+            f.write(b"keep")
+        os.utime(keep_name, (old, old))
+        outside = os.path.join(self.base, "outside.mp4")
+        with open(outside, "wb") as f:
+            f.write(b"out")
+        os.utime(outside, (old, old))
+        link = os.path.join(videos, "vid_fedcba987654.mp4")
+        os.symlink(outside, link)
+        os.utime(link, (old, old), follow_symlinks=False)
+
+        # Capture the ORIGINAL callables BEFORE patching (cm.os IS os, so a
+        # captured reference picked up after patching would be the mock itself).
+        real_unlink = os.unlink
+        real_stat = os.stat
+        real_listdir = os.listdir
+        real_open = os.open
+        unlink_calls = []   # (path, dir_fd)
+        stat_calls = []     # (path, dir_fd, follow_symlinks)
+        listdir_calls = []  # (arg)
+        open_calls = []     # (path, dir_fd)
+
+        def spy_unlink(path, *a, **kw):
+            unlink_calls.append((path, kw.get("dir_fd")))
+            return real_unlink(path, *a, **kw)
+
+        def spy_stat(path, *a, **kw):
+            stat_calls.append((path, kw.get("dir_fd"), kw.get("follow_symlinks")))
+            return real_stat(path, *a, **kw)
+
+        def spy_listdir(path, *a, **kw):
+            listdir_calls.append(path)
+            return real_listdir(path, *a, **kw)
+
+        def spy_open(path, flags, *a, **kw):
+            open_calls.append((path, kw.get("dir_fd")))
+            return real_open(path, flags, *a, **kw)
+
+        # Patching os.unlink/os.stat globally removes them from the real
+        # os.supports_dir_fd SET; extend the set with the spies so the anchored
+        # path is still taken (we are testing the dir_fd chain, not capability).
+        real_sdf = set(os.supports_dir_fd)
+        with mock.patch.object(cm.os, "unlink", side_effect=spy_unlink) as mu, \
+             mock.patch.object(cm.os, "stat", side_effect=spy_stat) as ms, \
+             mock.patch.object(cm.os, "listdir", side_effect=spy_listdir), \
+             mock.patch.object(cm.os, "open", side_effect=spy_open), \
+             mock.patch.object(cm.os, "supports_dir_fd", real_sdf | {mu, ms}), \
+             mock.patch.object(cfg_mod.config, "session_base_dir", self.base):
+            removed = cm.clean_session_data(retention_days=7)
+
+        self.assertGreaterEqual(removed, 1)
+        self.assertFalse(os.path.lexists(target), "exact bridge file must be removed")
+        self.assertTrue(os.path.lexists(keep_name), "non-bridge name must survive")
+        self.assertTrue(os.path.lexists(link), "stale symlink must not be unlinked")
+        self.assertTrue(os.path.exists(outside), "symlink target must survive")
+        # mtime filter: a stale NON-bridge file must survive too.
+        stale_other = os.path.join(videos, "old_notes.txt")
+        with open(stale_other, "wb") as f:
+            f.write(b"notes")
+        os.utime(stale_other, (old, old))
+        self.assertTrue(os.path.lexists(stale_other),
+                        "non-bridge file must survive even when stale")
+        # Production entry opens the relative chain: base (no dir_fd), then
+        # "u1" relative to base_fd, then "videos" relative to user_fd.
+        opens_by_name = {p: d for p, d in open_calls}
+        self.assertIn("u1", opens_by_name,
+                      f"must os.open(user_name, dir_fd=base_fd): {open_calls}")
+        self.assertIn("videos", opens_by_name,
+                      f"must open videos relative to user_fd: {open_calls}")
+        self.assertIsNotNone(opens_by_name.get("u1"), "user dir must open via dir_fd")
+        self.assertIsNotNone(opens_by_name.get("videos"), "videos must open via dir_fd")
+        # listdir on the videos fd (an int), never a path for the videos sweep.
+        self.assertTrue(listdir_calls, "must os.listdir(videos_fd)")
+        self.assertTrue(
+            any(isinstance(p, int) for p in listdir_calls),
+            f"videos sweep must os.listdir(videos_fd): {listdir_calls}",
+        )
+        videos_fd_arg = next(p for p in listdir_calls if isinstance(p, int))
+        # unlink anchored on videos_fd with the exact relative name.
+        self.assertTrue(
+            ("vid_0123456789ab.mp4", videos_fd_arg) in unlink_calls,
+            f"must os.unlink(name, dir_fd=videos_fd): {unlink_calls}",
+        )
+        # stat non-following, anchored on videos_fd.
+        self.assertTrue(
+            any(p == "vid_0123456789ab.mp4" and d == videos_fd_arg
+                and f is False for p, d, f in stat_calls),
+            f"must os.stat(name, dir_fd=..., follow_symlinks=False): {stat_calls}",
+        )
+
+    async def test_m2_videos_ttl_only_removes_exact_bridge_regular_files(self):
+        """M2: TTL sweep of videos/ deletes ONLY an exact bridge-generated
+        regular file at top level.  Non-bridge names, user subdirectories
+        (even empty), nested bridge-looking files, and an intact stale
+        symlink are ALL preserved; no recursion, no symlink unlink.
+        """
+        from wechatbridge import cleanup as cleanup_mod
+        user_dir = os.path.join(self.base, "u1")
+        videos = os.path.join(user_dir, "videos")
+        os.makedirs(videos)
+
+        def stale(path, data=b"x"):
+            with open(path, "wb") as f:
+                f.write(data)
+            old = time.time() - 30 * 86400
+            os.utime(path, (old, old), follow_symlinks=False)
+
+        # The ONLY file that must be deleted: exact vid_<12hex>.<ext>.
+        bridge = os.path.join(videos, "vid_0123456789ab.mp4")
+        stale(bridge)
+        # Non-bridge look-alikes — must survive.
+        name_like = os.path.join(videos, "vid_family.mp4")
+        stale(name_like)
+        plain = os.path.join(videos, "old.mp4")
+        stale(plain)
+        # Expired user subdirectory with a bridge-looking file inside — the
+        # directory AND its content must survive (no recursion).
+        nested_dir = os.path.join(videos, "album")
+        os.makedirs(nested_dir)
+        nested = os.path.join(nested_dir, "vid_abcdef012345.mp4")
+        stale(nested)
+        # Empty user subdirectory — must survive (never prune).
+        empty_dir = os.path.join(videos, "empty")
+        os.makedirs(empty_dir)
+        # Intact stale symlink with a matching name — must NOT be unlinked.
+        outside = os.path.join(self.base, "outside.mp4")
+        stale(outside)
+        link = os.path.join(videos, "vid_fedcba987654.mp4")
+        os.symlink(outside, link)
+        old = time.time() - 30 * 86400
+        os.utime(link, (old, old), follow_symlinks=False)
+
+        with mock.patch.object(cleanup_mod.config, "session_base_dir", self.base):
+            removed = cleanup_mod.clean_session_data(retention_days=7)
+
+        self.assertGreaterEqual(removed, 1)
+        self.assertFalse(os.path.lexists(bridge), "exact bridge file must be removed")
+        for keep in (name_like, plain, nested_dir, nested, empty_dir, link):
+            self.assertTrue(os.path.lexists(keep), f"{keep} must survive TTL cleanup")
+        self.assertTrue(os.path.islink(link), "intact symlink must not be unlinked")
+        self.assertTrue(os.path.exists(outside), "symlink target must survive")
+        self.assertTrue(os.path.isfile(nested), "nested bridge-looking file must survive")
+
+    async def test_s1_plain_file_batch_ignores_media_cap(self):
+        """S1: plain documents (type=4) are NOT counted by the image/video
+        merge cap, so a pure-file burst stays one batch even beyond
+        batch_max_images. media_count must count only images and videos.
+        """
+        import wechatbridge.main as mm
+        from collections import deque
+        with mock.patch.object(mm.config, "session_base_dir", self.base), \
+             mock.patch.object(mm.config, "batch_debounce_text_s", 0.01), \
+             mock.patch.object(mm.config, "batch_debounce_media_s", 0.01), \
+             mock.patch.object(mm.config, "batch_debounce_max_s", 0.2), \
+             mock.patch.object(mm.config, "batch_max_images", 2), \
+             mock.patch.object(mm, "_inbox", deque()), \
+             mock.patch.object(mm, "_inbox_arrived", None), \
+             mock.patch.object(mm, "pending_confirm", None):
+            for i in range(4):
+                mm._inbox.append((self._file_msg(f"f-{i}"), None))
+            result, _waiters = await mm._await_inbox()
+        # A pure-file batch of 4 is NOT split by the cap (files don't count).
+        self.assertIsInstance(result, dict)
+        self.assertEqual(len(result["_batch_msgs"]), 4)
+        self.assertFalse(result.get("_split_notice"), result)
+
+    async def test_s1_video_batch_split_notice_wording(self):
+        """S1 / must-fix #2: a pure-video burst IN the debounce window is
+        bounded by batch_max_images (same cap as images), not an unbounded
+        gather; 3 videos with cap=2 must split into 2 with a split notice.
+        The notice must be neutral (about images/videos), never claiming an
+        'image limit' for a video-only burst.  Exercises the real _await_inbox
+        merge logic with an isolated inbox (no module-global waiter state).
+        """
+        import wechatbridge.main as mm
+        from collections import deque
+        with mock.patch.object(mm.config, "session_base_dir", self.base), \
+             mock.patch.object(mm.config, "batch_debounce_text_s", 0.01), \
+             mock.patch.object(mm.config, "batch_debounce_media_s", 0.01), \
+             mock.patch.object(mm.config, "batch_debounce_max_s", 0.2), \
+             mock.patch.object(mm.config, "batch_max_images", 2), \
+             mock.patch.object(mm, "_inbox", deque()), \
+             mock.patch.object(mm, "_inbox_arrived", None), \
+             mock.patch.object(mm, "pending_confirm", None):
+            for i in range(3):
+                mm._inbox.append((self._video_msg(f"v-{i}"), None))
+            result, _waiters = await mm._await_inbox()
+        self.assertIsInstance(result, dict)
+        self.assertEqual(len(result["_batch_msgs"]), 2)
+        notice = result.get("_split_notice", "")
+        self.assertIn("已达上限", notice)
+        self.assertIn("图片/视频", notice)
+        self.assertNotIn("单批图片已达上限", notice)
+
+    async def test_video_batch_semaphore_peak_and_cancel_drain(self):
+        """Must-fix #3: videos share the SAME Semaphore as images/files.  A
+        real download_media_batch(concurrency=1) with 4 videos must have peak
+        1; concurrency=3 → peak <= 3; cancellation drains in-flight tasks."""
+        import wechatbridge.inbound_media as im
+
+        for concurrency, expected in ((1, 1), (3, 3)):
+            state = {"active": 0, "peak": 0}
+
+            async def fake_video(client, session_dir, media, video_size=None):
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                await asyncio.sleep(0.03)
+                state["active"] -= 1
+                return ("p", 4, "mp4", "sha", object())
+
+            specs = [("video", {"aes_key": "AA", "encrypt_query_param": "q"}, "", 16)] * 4
+            with mock.patch.object(im, "download_and_save_video", side_effect=fake_video):
+                await im.download_media_batch(
+                    MagicMock(), self.base, specs, concurrency=concurrency
+                )
+            if concurrency == 1:
+                self.assertEqual(state["peak"], 1)
+            else:
+                self.assertLessEqual(state["peak"], 3)
+
+        # Cancellation drains in-flight video tasks (no orphan streams).
+        started = []
+
+        async def slow_video(client, session_dir, media, video_size=None):
+            started.append(asyncio.current_task())
+            await asyncio.sleep(5)
+            return ("p", 4, "mp4", "sha", object())
+
+        with mock.patch.object(im, "download_and_save_video", side_effect=slow_video):
+            task = asyncio.create_task(
+                im.download_media_batch(
+                    MagicMock(), self.base,
+                    [("video", {"aes_key": "AA"}, "", 16)] * 4,
+                    concurrency=1,
+                )
+            )
+            await asyncio.sleep(0.05)
+            self.assertTrue(started)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(all(t.cancelled() or t.done() for t in started))
+
+    async def test_late_eof_times_out_and_cleans_part(self):
+        """Should-fix #7: a slow stream whose LAST chunk arrives in time but
+        whose EOF is late must be aborted by the total-deadline wait_for, and
+        the .part file must be removed."""
+        import base64
+        from wechatbridge import ilink as il
+        key = bytes(range(16))
+        ct = il._encrypt_aes_ecb(os.urandom(16), key)
+        client = il.ILinkClient()
+
+        class _LateEofResp:
+            headers = {}
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_bytes(self):
+                yield ct  # last chunk in time
+                await asyncio.sleep(2)  # EOF arrives way past deadline
+
+        class _LateEofStream:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return _LateEofResp()
+
+            async def __aexit__(self, *a):
+                return False
+
+        try:
+            media = {"aes_key": base64.b64encode(key).decode(),
+                     "encrypt_query_param": "q-eof"}
+            client.http_client.stream = _LateEofStream
+            dest = os.path.join(self.base, "late-eof.bin")
+            with self.assertRaises(RuntimeError) as cm:
+                await client.download_and_decrypt_media_to_path(
+                    media, dest, max_bytes=1024, timeout=0.15,
+                )
+            self.assertIn("超时", str(cm.exception))
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(dest + ".part"))
+        finally:
+            await client.close()
+
+    async def test_stream_timeout_joins_inflight_write_before_return(self):
+        """M3/M4 regression: when the 0.2s deadline fires while a to_thread
+        write() is still blocked, download_and_decrypt_media_to_path must NOT
+        return to its caller until that write() has truly returned (so its
+        close()/unlink() can never overlap the in-flight write)."""
+        import base64
+        from wechatbridge import ilink as il
+        key = bytes(range(16))
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        class _BlockingDest:
+            def write(self, data):
+                entered.set()
+                release.wait(3)
+                finished.set()
+                return len(data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class _Resp:
+            headers = {}
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_bytes(self):
+                yield b"\x00" * 32  # one 16-byte plaintext emit -> one write()
+                # EOF
+
+        class _Stream:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return _Resp()
+
+            async def __aexit__(self, *a):
+                return False
+
+        client = il.ILinkClient()
+        media = {
+            "aes_key": base64.b64encode(key).decode(),
+            "encrypt_query_param": "q-join",
+        }
+        client.http_client.stream = _Stream
+        task = None
+        try:
+            task = asyncio.create_task(
+                client.download_and_decrypt_media_to_path(
+                    media, _BlockingDest(), max_bytes=10 ** 7, timeout=0.2,
+                )
+            )
+            await asyncio.to_thread(entered.wait, 2)
+            self.assertTrue(entered.is_set(), "write() must have been entered")
+            # Let the function's OWN 0.2s deadline fire while write is blocked.
+            await asyncio.sleep(0.4)
+            self.assertFalse(finished.is_set(), "write must still be in flight")
+            self.assertFalse(
+                task.done(),
+                "function returned to caller BEFORE the in-flight write finished",
+            )
+            release.set()  # let the blocked write() complete
+            # M3/M4 assertion: the download itself must FAIL with a timeout
+            # RuntimeError — never swallow the deadline and return normally.
+            with self.assertRaises(RuntimeError) as cm:
+                await asyncio.wait_for(task, 3)
+            self.assertIn("超时", str(cm.exception))
+        finally:
+            release.set()  # idempotent: also covers an early-assert failure
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            await client.close()
+        self.assertTrue(
+            finished.is_set(),
+            "write() must have returned before the function returned",
+        )
+
+    async def test_oracle3_string_dest_close_cancel_joined_and_propagated(self):
+        """oracle should #3: in STRING ``dest`` path mode, a failure close()
+        that blocks in a thread MUST be joined before os.remove, and a cancel()
+        landing during that close must be re-raised as CancelledError (not
+        swallowed and replaced by the decryption error)."""
+        import base64
+        from wechatbridge import ilink as il
+        key = bytes(range(16))
+        entered = threading.Event()
+        close_done = threading.Event()
+        remove_after_close = []
+
+        real_remove = il.os.remove
+
+        def spy_remove(path):
+            remove_after_close.append(close_done.is_set())
+            return real_remove(path)
+
+        class _SlowCloseFO:
+            """A real temp file object whose close() sleeps before closing."""
+            def __init__(self, path):
+                self._real = open(path, "wb")
+
+            def write(self, data):
+                return self._real.write(data)
+
+            def flush(self):
+                return self._real.flush()
+
+            def fileno(self):
+                return self._real.fileno()
+
+            def close(self):
+                entered.set()
+                time.sleep(0.6)
+                self._real.close()
+                close_done.set()
+
+        class _Resp:
+            headers = {}
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_bytes(self):
+                yield b"\x00" * 32  # 16B plaintext then PKCS#7 failure
+
+        class _Stream:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return _Resp()
+
+            async def __aexit__(self, *a):
+                return False
+
+        client = il.ILinkClient()
+        media = {
+            "aes_key": base64.b64encode(key).decode(),
+            "encrypt_query_param": "q-close-cancel",
+        }
+        client.http_client.stream = _Stream
+        dest = os.path.join(self.base, "oracle3-dest.bin")
+        orig_open = il._open_exclusive_0600
+
+        def patched_open(path):
+            return _SlowCloseFO(path)
+
+        task = None
+        try:
+            with mock.patch.object(il, "_open_exclusive_0600", side_effect=patched_open), \
+                 mock.patch.object(il.os, "remove", side_effect=spy_remove):
+                task = asyncio.create_task(
+                    client.download_and_decrypt_media_to_path(
+                        media, dest, max_bytes=10 ** 7, timeout=5,
+                    )
+                )
+                await asyncio.to_thread(entered.wait, 2)
+                self.assertTrue(entered.is_set(), "close() must have been entered")
+                # Cancel AFTER close() entered its blocking sleep.
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        finally:
+            await client.close()
+        self.assertTrue(close_done.is_set(),
+                        "close() must fully return before the caller sees the end")
+        self.assertTrue(remove_after_close and all(remove_after_close),
+                        "os.remove must happen only after close() returned")
+        self.assertFalse(os.path.exists(dest + ".part"))
+
+
+class TestWCB1220R4VideoSave(unittest.IsolatedAsyncioTestCase):
+    """Round-4 M1/M9: same-handle sniff + zero .part residue + no-CWD fallback."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.base = self._td.name
+        self._pin_dsh_roots()
+
+    def _pin_dsh_roots(self):
+        """Pin BOTH dsh roots inside a throwaway temp dir (see R2 class).
+
+        The TTL regression calls the REAL clean_session_data(retention_days=0);
+        its dsh state / explicit-DSH_HOME sweeps must never reach the host.
+        """
+        from wechatbridge.config import config as _cfg
+        self._dsh_td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dsh_td.cleanup)
+        self.dsh_state = os.path.join(self._dsh_td.name, "dsh_state")
+        self.dsh_home = os.path.join(self._dsh_td.name, "dsh_home")
+        os.makedirs(self.dsh_state)
+        os.makedirs(self.dsh_home)
+        for attr, val in (("dsh_state_dir", self.dsh_state),
+                          ("dsh_home", self.dsh_home)):
+            p = mock.patch.object(_cfg, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _sess(self):
+        sess = os.path.join(self.base, "sess")
+        os.makedirs(sess, exist_ok=True)
+        return sess
+
+    @staticmethod
+    def _client(data, *, raise_exc=None):
+        class _Client:
+            async def download_and_decrypt_media_to_path(
+                self, media, dest, *, max_bytes, timeout
+            ):
+                if raise_exc is not None:
+                    raise raise_exc
+                dest.write(data)
+                dest.flush()
+                return hashlib.sha256(data).hexdigest(), len(data)
+        return _Client()
+
+    async def test_m1_ogg_rejected_leaves_no_plaintext_part(self):
+        """M1: OggS rejection (and empty / sniff failure / rename error) must
+        leave ZERO plaintext .part behind; the sniff is done on the SAME handle
+        that was written (no name-based re-open)."""
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        ogg = b"OggS" + b"\x00" * 40
+        with self.assertRaises(ValueError) as cm:
+            await im.download_and_save_video(
+                self._client(ogg), sess, {"aes_key": "x"}
+            )
+        self.assertIn("ogg", str(cm.exception))
+        videos = os.path.join(sess, "videos")
+        self.assertEqual(os.listdir(videos), [], "no plaintext .part may remain")
+
+    async def test_m1_empty_and_rename_error_leave_no_part(self):
+        """M1: empty plaintext and a failed os.replace both reclaim the .part."""
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        # Empty plaintext -> ValueError, zero residue.
+        with self.assertRaises(ValueError):
+            await im.download_and_save_video(
+                self._client(b""), sess, {"aes_key": "x"}
+            )
+        videos = os.path.join(sess, "videos")
+        self.assertEqual(os.listdir(videos), [])
+        # os.replace raises -> still zero residue.
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        with mock.patch.object(im.os, "replace", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                await im.download_and_save_video(
+                    self._client(mp4), sess, {"aes_key": "x"}
+                )
+        self.assertEqual(os.listdir(videos), [])
+
+    async def test_m9_no_dir_fd_uses_full_paths_not_cwd(self):
+        """M9: simulate a Windows/no-dir_fd platform — all create/sniff/replace
+        must use verified full paths under session_dir/videos, never bare
+        relative names resolved against the process CWD.  A download failure
+        must leave no .part in the session dir or the CWD."""
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        cwd_before = set(os.listdir(os.getcwd()))
+        # M9: simulate NATIVE Windows — os.name == "nt".  NO directory may be
+        # opened with os.open (CRT open of a normal dir fails on Windows);
+        # directories are validated via _is_symlink_or_reparse and touched only
+        # by full joined paths.  Record every os.open path argument.
+        opened_paths = []
+        real_os_open = im.os.open
+
+        def spy_open(path, *a, **kw):
+            opened_paths.append((path, kw.get("dir_fd")))
+            return real_os_open(path, *a, **kw)
+
+        with mock.patch.object(im, "_HAS_O_DIRECTORY", False), \
+             mock.patch.object(im, "_HAS_O_NOFOLLOW", False), \
+             mock.patch.object(im.os, "name", "nt"), \
+             mock.patch.object(im.os, "open", side_effect=spy_open):
+            save_path, nbytes, ext, _sha, _item = (
+                await im.download_and_save_video(
+                    self._client(mp4), sess, {"aes_key": "x"}
+                )
+            )
+            # Every os.open target must be a .part FILE (full path), never a
+            # directory; Windows must never pass dir_fd.
+            self.assertTrue(opened_paths, "the .part file must be opened")
+            for opened, dfd in opened_paths:
+                self.assertTrue(str(opened).endswith(".part"),
+                                f"must not os.open a directory: {opened}")
+                self.assertIsNone(dfd, "Windows must not use dir_fd")
+            self.assertEqual(nbytes, len(mp4))
+            self.assertEqual(ext, "mp4")
+            videos = os.path.join(sess, "videos")
+            self.assertEqual(
+                os.path.normpath(os.path.dirname(save_path)),
+                os.path.normpath(videos),
+            )
+            self.assertEqual(os.listdir(videos), [os.path.basename(save_path)])
+            with open(save_path, "rb") as f:
+                self.assertEqual(f.read(), mp4)
+            # Failure path leaves no .part anywhere.
+            with self.assertRaises(ValueError):
+                await im.download_and_save_video(
+                    self._client(b"OggS" + b"\x00" * 32), sess, {"aes_key": "x"}
+                )
+            self.assertEqual(
+                os.listdir(videos), [os.path.basename(save_path)],
+                "no .part residue after failure",
+            )
+        self.assertEqual(set(os.listdir(os.getcwd())), cwd_before,
+                         "no bare relative file may land in the process CWD")
+
+    async def test_ttl_retention_zero_keeps_active_part_removes_stale(self):
+        """TTL race (real-entry): the active .part held by a REAL in-flight
+        download_and_save_video — whose mtime is aged past the 600s grace —
+        must NEVER be deleted by clean_session_data(retention_days=0), while
+        an unregistered stale leftover .part is still reclaimed and the
+        download completes normally.  Exercises the real registration key
+        (full path) from the production entry, not a manual register().
+
+        R7: the pause is an ASYNC barrier (``resume_event``), never a blocking
+        wait inside the event loop — the loop stays free, so the sweep really
+        runs WHILE the .part is aged and the download is still in flight (the
+        old sync ``gate.wait()`` starved the loop and let the write refresh
+        the mtime before the sweep ran, making the case flaky).
+        """
+        from wechatbridge import cleanup as cm
+        from wechatbridge import config as cfg_mod
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        # Clean over the base that CONTAINS this session (user dir "sess").
+        base = self._td.name
+        videos = os.path.join(sess, "videos")
+        os.makedirs(videos, exist_ok=True)
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        ready_event = asyncio.Event()   # .part created, download paused
+        resume_event = asyncio.Event()  # test lets the write finish
+        active_seen = []
+        stale = os.path.join(videos, "vid_222222222222.part")
+        with open(stale, "wb") as f:
+            f.write(b"y")
+        old = time.time() - 1000  # > the 600s grace window
+        os.utime(stale, (old, old))
+
+        class _PausingClient:
+            async def download_and_decrypt_media_to_path(
+                self, media, dest, *, max_bytes, timeout
+            ):
+                # Pause WITHOUT blocking the event loop: the sweep below runs
+                # while this coroutine is suspended here.
+                ready_event.set()
+                await resume_event.wait()
+                # Resume writing: a fresh write refreshes the mtime so the
+                # committed final file has a NOW mtime (no other cleanup can
+                # explain its survival).
+                dest.write(mp4)
+                dest.flush()
+                return hashlib.sha256(mp4).hexdigest(), len(mp4)
+
+        task = asyncio.create_task(
+            im.download_and_save_video(_PausingClient(), sess, {"aes_key": "x"})
+        )
+        try:
+            await asyncio.wait_for(ready_event.wait(), 5)
+            self.assertTrue(ready_event.is_set(), "download must have started")
+            self.assertFalse(resume_event.is_set())
+            # Resolve the ACTIVE .part from the isolated videos/ dir (the only
+            # other .part there) — never via Linux /proc/self/fd.
+            parts = [n for n in os.listdir(videos) if n.endswith(".part")]
+            self.assertEqual(len(parts), 2, f"active + stale .part: {parts}")
+            active_name = [n for n in parts
+                           if n != os.path.basename(stale)][0]
+            active = os.path.join(videos, active_name)
+            # The production entry must have registered the FULL path key.
+            self.assertIn(
+                os.path.normpath(active),
+                {os.path.normpath(p) for p in cfg_mod.ACTIVE_PART_PATHS},
+                "active .part must be registered under its full path",
+            )
+            # Age the ACTIVE .part past the grace window too (mtime-stall).
+            os.utime(active, (old, old), follow_symlinks=False)
+            active_seen.append(active)
+            # Sweep WHILE the download is genuinely paused (resume_event unset
+            # → the aged mtime is still in effect, nothing refreshed it).
+            with mock.patch.object(cfg_mod.config, "session_base_dir", base):
+                removed = cm.clean_session_data(retention_days=0)
+            self.assertFalse(resume_event.is_set())
+            self.assertEqual(removed, 1,
+                             "exactly the unregistered stale .part may be removed")
+            self.assertTrue(os.path.exists(active),
+                            "the registered active .part must survive the sweep")
+            self.assertFalse(os.path.exists(stale),
+                             "unregistered stale .part must still be reclaimed")
+            resume_event.set()
+            save_path, nbytes, ext, _sha, _item = await task
+        finally:
+            resume_event.set()
+            if not task.done():
+                task.cancel()
+        self.assertTrue(active_seen, "the active .part mtime must have been aged")
+        self.assertTrue(os.path.exists(save_path),
+                        "download must complete normally")
+        self.assertEqual(nbytes, len(mp4))
+        self.assertFalse(any(n.endswith(".part") for n in os.listdir(videos)),
+                         "no .part residue after completion")
+        self.assertEqual(os.listdir(videos), [os.path.basename(save_path)])
+
+    async def test_oracle1_success_close_cancel_joined_before_unlink(self):
+        """oracle #1: on the SUCCESS path, close() blocking ≥0.6s in a worker
+        thread must be JOINED before any unlink / return: cancel() landing
+        inside that close() must NOT let the task exit early — the .part
+        cleanup happens only after close() truly returned, and the task ends
+        as CancelledError."""
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 8
+        close_entered = threading.Event()
+        close_done = threading.Event()
+        unlink_records = []
+        # Capture the REAL unlink BEFORE any patching: im.os IS os, so a
+        # reference captured after patching would be the spy itself.
+        real_unlink_ref = [os.unlink]
+
+        def spy_unlink(path, *a, **kw):
+            unlink_records.append(close_done.is_set())
+            return real_unlink_ref[0](path, *a, **kw)
+
+        real_fdopen = os.fdopen
+
+        class _SlowCloseFO:
+            """A real file object whose close() sleeps before closing."""
+            def __init__(self, fd):
+                self._real = real_fdopen(fd, "r+b")
+
+            def write(self, data):
+                return self._real.write(data)
+
+            def flush(self):
+                return self._real.flush()
+
+            def seek(self, *a):
+                return self._real.seek(*a)
+
+            def read(self, *a):
+                return self._real.read(*a)
+
+            def fileno(self):
+                return self._real.fileno()
+
+            def close(self):
+                close_entered.set()
+                time.sleep(0.6)
+                self._real.close()
+                close_done.set()
+
+        class _FakeClient:
+            async def download_and_decrypt_media_to_path(
+                self, media, dest, *, max_bytes, timeout
+            ):
+                dest.write(mp4)
+                return hashlib.sha256(mp4).hexdigest(), len(mp4)
+
+        task = None
+        try:
+            # im.os IS os: patch the module attribute BEFORE _FakeClient runs
+            # so every unlink (including cleanup's) goes through the spy.
+            with mock.patch.object(im.os, "fdopen", side_effect=lambda fd, *a, **kw: _SlowCloseFO(fd)), \
+                 mock.patch.object(im.os, "unlink", side_effect=spy_unlink):
+                task = asyncio.create_task(
+                    im.download_and_save_video(_FakeClient(), sess, {"aes_key": "x"})
+                )
+                await asyncio.to_thread(close_entered.wait, 2)
+                self.assertTrue(close_entered.is_set(), "close() must have been entered")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        finally:
+            # Let any lingering close thread finish BEFORE asserting.
+            close_done.wait(3)
+            if task is not None and not task.done():
+                task.cancel()
+        self.assertTrue(close_done.is_set(),
+                        "close() must fully return before the task exits")
+        self.assertTrue(task.cancelled(), "task must end as CancelledError")
+        self.assertTrue(unlink_records and all(unlink_records),
+                        "unlink may happen only after close() returned")
+        videos = os.path.join(sess, "videos")
+        self.assertEqual(os.listdir(videos), [],
+                         ".part cleaned and no final name (not committed)")
+
+    async def test_r7_success_path_close_error_aborts_commit(self):
+        """R7 (reviewer must #3): a ``close()`` that reports a write error
+        (ENOSPC) on the SUCCESS path must NEVER be swallowed — the function
+        raises it, ``os.replace`` is not executed and the ``.part`` is
+        reclaimed, so a write error surfaced only at close time can never be
+        committed and reported to the model as a valid video."""
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        videos = os.path.join(sess, "videos")
+        mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 8
+        real_fdopen = os.fdopen
+        real_replace = os.replace
+        replace_calls = []
+
+        class _FailingCloseFO:
+            def __init__(self, fd):
+                self._real = real_fdopen(fd, "r+b")
+
+            def write(self, data):
+                return self._real.write(data)
+
+            def flush(self):
+                return self._real.flush()
+
+            def seek(self, *a):
+                return self._real.seek(*a)
+
+            def read(self, *a):
+                return self._real.read(*a)
+
+            def fileno(self):
+                return self._real.fileno()
+
+            def close(self):
+                # Flush to disk, then report the write error ONLY at close
+                # time (the ENOSPC shape the reviewer described).
+                self._real.flush()
+                self._real.close()
+                raise OSError("ENOSPC")
+
+        def spy_replace(src, dst, **kw):
+            replace_calls.append((src, dst))
+            return real_replace(src, dst, **kw)
+
+        with mock.patch.object(im.os, "fdopen",
+                               side_effect=lambda fd, *a, **kw: _FailingCloseFO(fd)), \
+             mock.patch.object(im.os, "replace", side_effect=spy_replace):
+            with self.assertRaises(OSError) as cm:
+                await im.download_and_save_video(
+                    self._client(mp4), sess, {"aes_key": "x"}
+                )
+        self.assertIn("ENOSPC", str(cm.exception))
+        self.assertEqual(replace_calls, [],
+                         "os.replace must NEVER run when close() failed")
+        self.assertEqual(os.listdir(videos), [],
+                         "the .part must be reclaimed after a close error")
+
+    async def test_oracle2_part_swapped_to_symlink_during_close_rejected(self):
+        """oracle #2: while close() runs, swap the .part entry for a symlink
+        pointing at an out-of-session canary.  The commit must be rejected,
+        videos/ must keep ZERO residue, and the canary must be untouched —
+        the foreign symlink is never unlinked by name, never followed."""
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        videos = os.path.join(sess, "videos")
+        os.makedirs(videos, exist_ok=True)
+        canary = os.path.join(self.base, "canary.bin")
+        with open(canary, "wb") as f:
+            f.write(b"SECRET")
+        mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 8
+        real_fdopen = os.fdopen
+
+        class _SwapDuringCloseFO:
+            def __init__(self, fd):
+                self._real = real_fdopen(fd, "r+b")
+
+            def write(self, data):
+                return self._real.write(data)
+
+            def flush(self):
+                return self._real.flush()
+
+            def seek(self, *a):
+                return self._real.seek(*a)
+
+            def read(self, *a):
+                return self._real.read(*a)
+
+            def fileno(self):
+                return self._real.fileno()
+
+            def close(self):
+                # Swap the .part entry for a symlink to the canary BEFORE
+                # closing (simulating an attacker during the close window).
+                # The temp name comes from the isolated videos/ dir (its only
+                # entry) — never from Linux /proc/self/fd.
+                parts = [n for n in os.listdir(videos) if n.endswith(".part")]
+                part_path = os.path.join(videos, parts[0])
+                os.unlink(part_path)
+                os.symlink(canary, part_path)
+                self._real.close()
+
+        class _FakeClient:
+            async def download_and_decrypt_media_to_path(
+                self, media, dest, *, max_bytes, timeout
+            ):
+                dest.write(mp4)
+                return hashlib.sha256(mp4).hexdigest(), len(mp4)
+
+        with mock.patch.object(os, "fdopen",
+                               side_effect=lambda fd, *a, **kw: _SwapDuringCloseFO(fd)):
+            with self.assertRaises(ValueError) as cm:
+                await im.download_and_save_video(_FakeClient(), sess, {"aes_key": "x"})
+        self.assertIn("替换", str(cm.exception))
+        # The foreign symlink entry is NEVER unlinked by name and never
+        # followed: exactly the swapped .part symlink remains in videos/, no
+        # final name, and the canary target outside is intact.
+        listing = os.listdir(videos)
+        self.assertEqual(len(listing), 1, f"videos/ residue: {listing}")
+        self.assertTrue(listing[0].endswith(".part"))
+        self.assertTrue(os.path.islink(os.path.join(videos, listing[0])))
+        with open(canary, "rb") as f:
+            self.assertEqual(f.read(), b"SECRET")
+
+    async def test_m1_post_commit_dir_swap_rolls_back_final_name(self):
+        """M1 rollback: after os.replace, if the delivered path's identity
+        check fails (videos/ swapped for another directory), the function
+        raises ValueError('视频提交后身份校验失败') AND the committed final
+        name is rolled back from the ORIGINAL directory (videos_gone, still
+        held by videos_fd) — while a FOREIGN entry swapped into that final
+        name is left untouched (identity-guarded rollback, never a delete by
+        name).
+
+        R8 should #3: "the original directory is empty" is a POSIX (dir_fd)
+        claim ONLY.  On the no-dir_fd path-fallback every stat/delete resolves
+        through ``videos_dir``, which now names the NEW directory, so the entry
+        in the moved-away directory is unreachable and is deliberately KEPT;
+        that branch instead asserts the refusal plus the survival of a
+        same-named file planted in the new directory.
+        """
+        from wechatbridge import inbound_media as im
+        use_fd = (os.name != "nt" and im._HAS_O_DIRECTORY and im._HAS_O_NOFOLLOW
+                  and os.open in getattr(os, "supports_dir_fd", ()))
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        real_replace = os.replace
+
+        async def run_scenario(sess, *, plant_foreign, plant_new_entry=False,
+                               no_dir_fd=False):
+            videos = os.path.join(sess, "videos")
+            os.makedirs(videos, exist_ok=True)
+            gone = os.path.join(sess, "videos_gone")
+            state = {"swapped": False}
+
+            def replace_then_swap(src, dst, **kw):
+                real_replace(src, dst, **kw)
+                name = os.path.basename(str(dst))
+                if state["swapped"] or not name.endswith(
+                    (".mp4", ".webm", ".mkv", ".mov")
+                ):
+                    return
+                state["swapped"] = True
+                if plant_foreign:
+                    # Swap OUR committed entry for a different inode under the
+                    # same final name, inside the dir about to be moved away.
+                    final = os.path.join(videos, name)
+                    os.unlink(final)
+                    with open(final, "wb") as f:
+                        f.write(b"FOREIGN")
+                # Swap videos/ for a DIFFERENT directory: the committed final
+                # name now lives in the moved-away dir; the delivered path
+                # no longer exists and identity must fail.
+                os.rename(videos, gone)
+                os.mkdir(videos, mode=0o700)
+                if plant_new_entry:
+                    # Another writer drops a same-named file into the NEW
+                    # directory: the rollback must never delete it by name.
+                    with open(os.path.join(videos, name), "wb") as f:
+                        f.write(b"NEWFOREIGN")
+
+            patchers = [mock.patch.object(os, "replace",
+                                         side_effect=replace_then_swap)]
+            if no_dir_fd:
+                patchers += [
+                    mock.patch.object(im, "_HAS_O_DIRECTORY", False),
+                    mock.patch.object(im, "_HAS_O_NOFOLLOW", False),
+                    mock.patch.object(im.os, "name", "nt"),
+                ]
+            for p in patchers:
+                p.start()
+            try:
+                with self.assertRaises(ValueError) as cm:
+                    await im.download_and_save_video(
+                        self._client(mp4), sess, {"aes_key": "x"}
+                    )
+            finally:
+                for p in reversed(patchers):
+                    p.stop()
+            self.assertIn("提交后身份校验失败", str(cm.exception))
+            return videos, gone
+
+        # (a) Rollback really runs: our committed final name is removed from
+        # the ORIGINAL (moved-away) directory the held videos_fd still names.
+        videos, gone = await run_scenario(self._sess(), plant_foreign=False)
+        self.assertEqual(os.listdir(videos), [],
+                         "no unverified final name may remain in videos/")
+        self.assertTrue(os.path.isdir(gone), "the swapped-away dir must exist")
+        if use_fd:
+            self.assertEqual(os.listdir(gone), [],
+                             "the committed final name must be rolled back from "
+                             "the ORIGINAL videos_gone directory")
+        else:
+            # Path fallback: the original directory is unreachable by path, so
+            # its entry is retained instead of deleted through a wrong path.
+            self.assertEqual(len(os.listdir(gone)), 1,
+                             f"unreachable original entry is retained: "
+                             f"{os.listdir(gone)}")
+
+        # (a2) no-dir_fd (path fallback): the delivery is refused AND a
+        # same-named file planted in the NEW directory survives untouched.
+        sess_nt = os.path.join(self.base, "sess_nt")
+        os.makedirs(sess_nt)
+        videos_nt, gone_nt = await run_scenario(
+            sess_nt, plant_foreign=False, plant_new_entry=True, no_dir_fd=True
+        )
+        listing_nt = os.listdir(videos_nt)
+        self.assertEqual(len(listing_nt), 1,
+                         f"the new-dir entry must survive: {listing_nt}")
+        with open(os.path.join(videos_nt, listing_nt[0]), "rb") as f:
+            self.assertEqual(f.read(), b"NEWFOREIGN",
+                             "never delete an entry through a swapped parent")
+        self.assertEqual(len(os.listdir(gone_nt)), 1,
+                         "the unreachable original entry is retained, not "
+                         "deleted by name")
+
+        # (b) A foreign entry swapped into the final name is NEVER deleted by
+        # name: identity mismatch leaves it (and its bytes) alone.
+        sess2 = os.path.join(self.base, "sess2")
+        os.makedirs(sess2)
+        videos2, gone2 = await run_scenario(sess2, plant_foreign=True)
+        self.assertEqual(os.listdir(videos2), [],
+                         "no unverified final name may remain in videos/")
+        leftovers = os.listdir(gone2)
+        self.assertEqual(len(leftovers), 1,
+                         f"the foreign entry must survive: {leftovers}")
+        self.assertTrue(leftovers[0].endswith(".mp4"),
+                        f"unexpected leftover name: {leftovers}")
+        with open(os.path.join(gone2, leftovers[0]), "rb") as f:
+            self.assertEqual(f.read(), b"FOREIGN",
+                             "the foreign file's bytes must be untouched")
+
+    async def test_m1_inode_identity_swap_rejected(self):
+        """M1: if the .part directory entry is swapped to a different inode
+        during download, the commit must be rejected (never deliver a file
+        whose bytes differ from those sniffed/hashed).  The externally swapped
+        entry (state="swapped") is NOT unlinked by name — it survives."""
+        import types
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        client = self._client(mp4)
+        captured = {}
+
+        # Swap the .part directory entry to a DIFFERENT inode (a fresh regular
+        # file with the same name) during download, simulating an external
+        # replacement.  The pre-commit non-following stat must reject the
+        # commit (state="swapped") and the finally must NEVER unlink the
+        # foreign entry by name.
+        real_open = os.open
+        real_unlink = os.unlink
+
+        def swapped_open(path, flags, *a, **kw):
+            fd = real_open(path, flags, *a, **kw)
+            if str(path).endswith(".part") and (flags & getattr(os, "O_CREAT", 0)):
+                # This is the exclusive .part create: unlink the entry and
+                # recreate a FOREIGN file under the same name; our fd keeps the
+                # (now unlinked) original inode.
+                try:
+                    real_unlink(path, dir_fd=kw.get("dir_fd"))
+                except OSError:
+                    pass
+                captured["swapped"] = True
+                ffd = real_open(
+                    path,
+                    os.O_WRONLY | os.O_CREAT, 0o600,
+                    dir_fd=kw.get("dir_fd"),
+                )
+                os.write(ffd, b"FOREIGN")
+                os.close(ffd)
+            return fd
+
+        with mock.patch.object(im.os, "open", side_effect=swapped_open):
+            with self.assertRaises(ValueError) as cm:
+                await im.download_and_save_video(client, sess, {"aes_key": "x"})
+        self.assertIn("替换", str(cm.exception))
+        self.assertTrue(captured.get("swapped"))
+        videos = os.path.join(sess, "videos")
+        # state="swapped": the foreign entry must NEVER be unlinked by name —
+        # it survives with its foreign content; nothing else may remain.
+        listing = os.listdir(videos)
+        self.assertEqual(
+            len(listing), 1,
+            f"swapped entry survives, nothing else may remain: {listing}",
+        )
+        self.assertTrue(listing[0].endswith(".part"))
+        with open(os.path.join(videos, listing[0]), "rb") as f:
+            self.assertEqual(f.read(), b"FOREIGN")
+        self.assertFalse(
+            any(n.endswith(".mp4") for n in listing),
+            "no final name may exist for a swapped temp",
+        )
+
+    async def test_r8_fstat_failure_closes_raw_fd_and_keeps_foreign_entry(self):
+        """R8 must #1 / R9 should #3: the bare FD returned by the exclusive
+        ``os.open`` is owned by the function until ``os.fdopen`` takes it over.
+        When ``os.fstat`` raises right after the create, that descriptor must be
+        CLOSED (no FD leak) and — because the identity is then unknown
+        (``written_stat is None``) — the entry must NOT be unlinked by name, so
+        a foreign file swapped into the temp name survives untouched.
+
+        Platform-honest fixture (R9 should #3): on a platform that CAN delete an
+        open file (POSIX) the swap is REAL — the just-created entry is unlinked
+        with the error NOT swallowed and the replacement is created with
+        ``O_EXCL``, then the test asserts ``foreign_ino != our_ino``, so the
+        ``b"FOREIGN"`` content really proves that a DIFFERENT inode survived.
+        On Windows the unlink of the still-open temp file is refused, so no swap
+        is possible and the content check would be vacuous (the bytes would land
+        in OUR inode): that branch asserts the platform-invariant contract
+        directly — ZERO ``os.unlink`` calls for an unknown identity and the bare
+        FD closed."""
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        videos = os.path.join(sess, "videos")
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        real_open, real_unlink, real_fstat = os.open, os.unlink, os.fstat
+        real_close = os.close
+        can_swap = os.name != "nt"
+        state = {"part_fd": None, "our_ino": None, "foreign_ino": None}
+        closed, unlinks = [], []
+
+        def spy_open(path, flags, *a, **kw):
+            fd = real_open(path, flags, *a, **kw)
+            if str(path).endswith(".part") and (flags & getattr(os, "O_CREAT", 0)):
+                state["part_fd"] = fd
+                state["our_ino"] = real_fstat(fd).st_ino
+                if can_swap:
+                    # REAL swap: the just-created entry MUST go away — an unlink
+                    # error here means the fixture is broken, so it is NOT
+                    # swallowed — and the replacement is created O_EXCL, so it
+                    # is provably a DIFFERENT inode.
+                    real_unlink(path, dir_fd=kw.get("dir_fd"))
+                    ffd = real_open(
+                        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                        dir_fd=kw.get("dir_fd"),
+                    )
+                    os.write(ffd, b"FOREIGN")
+                    state["foreign_ino"] = real_fstat(ffd).st_ino
+                    real_close(ffd)
+                # Windows: an open file cannot be deleted, so no swap is
+                # possible there — the platform-invariant assertions below
+                # (zero unlink, bare FD closed) carry the test instead.
+            return fd
+
+        def spy_fstat(fd, *a, **kw):
+            if state["part_fd"] is not None and fd == state["part_fd"]:
+                raise OSError("simulated fstat failure")
+            return real_fstat(fd, *a, **kw)
+
+        def spy_close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        def spy_unlink(path, *a, **kw):
+            unlinks.append((str(path), kw.get("dir_fd")))
+            return real_unlink(path, *a, **kw)
+
+        with mock.patch.object(im.os, "open", side_effect=spy_open), \
+             mock.patch.object(im.os, "fstat", side_effect=spy_fstat), \
+             mock.patch.object(im.os, "close", side_effect=spy_close), \
+             mock.patch.object(im.os, "unlink", side_effect=spy_unlink):
+            with self.assertRaises(OSError) as cm:
+                await im.download_and_save_video(
+                    self._client(mp4), sess, {"aes_key": "x"}
+                )
+        self.assertIn("simulated fstat failure", str(cm.exception))
+        self.assertIsNotNone(state["part_fd"], "the .part must be os.open'ed")
+        # Order matters for the regression signal: an UNKNOWN identity must not
+        # delete by name (checked first — it is the destructive defect).
+        self.assertEqual(
+            unlinks, [],
+            f"an UNKNOWN identity must never unlink by name: {unlinks}",
+        )
+        self.assertIn(state["part_fd"], closed,
+                      "the bare FD from os.open must be closed (no FD leak)")
+        if can_swap:
+            self.assertIsNotNone(state["foreign_ino"])
+            self.assertNotEqual(
+                state["foreign_ino"], state["our_ino"],
+                "the fixture must really swap in a NEW inode (O_EXCL create)",
+            )
+            listing = os.listdir(videos)
+            self.assertEqual(len(listing), 1, f"videos/ residue: {listing}")
+            self.assertTrue(listing[0].endswith(".part"))
+            with open(os.path.join(videos, listing[0]), "rb") as f:
+                self.assertEqual(f.read(), b"FOREIGN",
+                                 "an UNKNOWN identity must never unlink by name")
+
+    async def test_r8_hold_fd_pins_inode_and_swap_between_check_and_unlink(self):
+        """R8 must #2 / R9 should #2: on POSIX the WRITTEN inode stays open
+        (``hold_fd``, taken at exclusive-create time) until the post-commit
+        verification AND the rollback are finished, so the saved
+        ``(st_dev, st_ino)`` can never be a recycled inode number.  The
+        rollback unlinks the final name only while the entry still carries that
+        inode: an entry replaced BETWEEN the identity check and the delete
+        survives untouched.  ``hold_fd`` never leaks (success and failure
+        paths).
+
+        The dir_fd assertions are gated on ``use_fd``: on the no-dir_fd path
+        fallback every stat/delete resolves through ``videos_dir``, which now
+        names the NEW directory, so the rollback deliberately never touches the
+        moved-away entry.  That branch instead asserts the refusal, the survival
+        of a same-named file planted in the NEW directory, and the retention of
+        the unreachable original entry — the same split as
+        ``test_m1_post_commit_dir_swap_rolls_back_final_name``."""
+        from wechatbridge import inbound_media as im
+        use_fd = (os.name != "nt" and im._HAS_O_DIRECTORY and im._HAS_O_NOFOLLOW
+                  and os.open in getattr(os, "supports_dir_fd", ()))
+        real_dup, real_close = os.dup, os.close
+        real_replace, real_unlink, real_stat = os.replace, os.unlink, os.stat
+        dups, closes = [], []
+
+        def spy_dup(fd):
+            new = real_dup(fd)
+            dups.append((fd, new))
+            return new
+
+        def spy_close(fd):
+            closes.append(fd)
+            return real_close(fd)
+
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+
+        async def run_scenario(sess, *, no_dir_fd):
+            """Commit, then move videos/ away — and, on the dir_fd path, replace
+            the committed entry right after our identity check passed."""
+            videos = os.path.join(sess, "videos")
+            gone = os.path.join(sess, "videos_gone")
+            state = {"swapped": False, "name": None, "planted": False}
+
+            def replace_then_swap(src, dst, **kw):
+                real_replace(src, dst, **kw)
+                name = os.path.basename(str(dst))
+                if state["swapped"] or not name.endswith(
+                    (".mp4", ".webm", ".mkv", ".mov")
+                ):
+                    return
+                state["swapped"] = True
+                state["name"] = name
+                # The committed entry becomes unreachable through the delivered
+                # path (its directory is moved away); the held videos_fd still
+                # names the original directory.
+                os.rename(videos, gone)
+                os.mkdir(videos, mode=0o700)
+                if no_dir_fd:
+                    # Path fallback: another writer drops a same-named file into
+                    # the NEW directory — the rollback must never delete it.
+                    with open(os.path.join(videos, name), "wb") as f:
+                        f.write(b"NEWFOREIGN")
+
+            def stat_then_swap_in_foreign(path, *a, **kw):
+                st = real_stat(path, *a, **kw)
+                if (use_fd and not no_dir_fd and not state["planted"]
+                        and state["name"] is not None
+                        and kw.get("follow_symlinks") is False
+                        and os.path.basename(str(path)) == state["name"]):
+                    # Our identity check just PASSED (it matched written_stat):
+                    # replace the entry with a FOREIGN file before the delete.
+                    state["planted"] = True
+                    target = os.path.join(gone, state["name"])
+                    real_unlink(target)
+                    with open(target, "wb") as f:
+                        f.write(b"FOREIGN2")
+                return st
+
+            patchers = [
+                mock.patch.object(im.os, "dup", side_effect=spy_dup),
+                mock.patch.object(im.os, "close", side_effect=spy_close),
+                mock.patch.object(os, "replace", side_effect=replace_then_swap),
+                mock.patch.object(os, "stat",
+                                  side_effect=stat_then_swap_in_foreign),
+            ]
+            if no_dir_fd:
+                patchers += [
+                    mock.patch.object(im, "_HAS_O_DIRECTORY", False),
+                    mock.patch.object(im, "_HAS_O_NOFOLLOW", False),
+                    mock.patch.object(im.os, "name", "nt"),
+                ]
+            for p in patchers:
+                p.start()
+            try:
+                with self.assertRaises(ValueError) as cm:
+                    await im.download_and_save_video(
+                        self._client(mp4), sess, {"aes_key": "x"}
+                    )
+            finally:
+                for p in reversed(patchers):
+                    p.stop()
+            self.assertIn("提交后身份校验失败", str(cm.exception))
+            return state, videos, gone
+
+        # (1) FAILURE path (dir_fd): the post-commit verification fails
+        # (videos/ was swapped away) AND the final entry is replaced BETWEEN
+        # our identity check and the delete — the foreign replacement must
+        # survive, and hold_fd must not leak.  This is the destructive-defect
+        # signal, so it is checked first.
+        if use_fd:
+            sess2 = os.path.join(self.base, "sess2")
+            os.makedirs(sess2)
+            state, _videos2, gone2 = await run_scenario(sess2, no_dir_fd=False)
+            self.assertTrue(state["planted"],
+                            "the rollback identity check must have run")
+            leftovers = os.listdir(gone2)
+            self.assertEqual(len(leftovers), 1,
+                             f"the swapped-in entry must survive: {leftovers}")
+            with open(os.path.join(gone2, leftovers[0]), "rb") as f:
+                self.assertEqual(f.read(), b"FOREIGN2",
+                                 "a replacement between check and delete must "
+                                 "not be unlinked")
+            self.assertEqual(len(dups), 1,
+                             "hold_fd must be held on the failure path too")
+            self.assertIn(dups[0][1], closes,
+                          "hold_fd must be closed on the failure path")
+            dups.clear()
+            closes.clear()
+
+        # (1b) FAILURE path (no dir_fd / path fallback): every stat/delete
+        # resolves through videos_dir, which now names the NEW directory, so the
+        # rollback identity check never runs on the moved-away entry.  That IS
+        # the correct production behaviour (never delete through a swapped
+        # parent), so the assertions are: delivery refused, the same-named file
+        # planted in the NEW directory survives untouched, and the unreachable
+        # original entry is retained instead of deleted by name.
+        sess3 = os.path.join(self.base, "sess3")
+        os.makedirs(sess3)
+        state3, videos3, gone3 = await run_scenario(sess3, no_dir_fd=True)
+        self.assertTrue(state3["swapped"], "the swap scenario must have run")
+        listing3 = os.listdir(videos3)
+        self.assertEqual(len(listing3), 1,
+                         f"the new-dir entry must survive: {listing3}")
+        with open(os.path.join(videos3, listing3[0]), "rb") as f:
+            self.assertEqual(f.read(), b"NEWFOREIGN",
+                             "never delete an entry through a swapped parent")
+        self.assertEqual(len(os.listdir(gone3)), 1,
+                         "the unreachable original entry is retained, not "
+                         "deleted by name")
+        self.assertEqual(dups, [],
+                         "Windows (no dir_fd) must not hold a second handle")
+
+        # (2) SUCCESS path: hold_fd is taken (POSIX) and always closed.
+        sess = self._sess()
+        dups.clear()
+        closes.clear()
+        with mock.patch.object(im.os, "dup", side_effect=spy_dup), \
+             mock.patch.object(im.os, "close", side_effect=spy_close):
+            save_path, nbytes, ext, _sha, _item = (
+                await im.download_and_save_video(
+                    self._client(mp4), sess, {"aes_key": "x"}
+                )
+            )
+        self.assertEqual(nbytes, len(mp4))
+        self.assertEqual(ext, "mp4")
+        self.assertTrue(os.path.exists(save_path))
+        if use_fd:
+            self.assertEqual(len(dups), 1,
+                             "POSIX must hold the written inode open")
+            self.assertIn(dups[0][1], closes,
+                          "hold_fd must be closed on the success path")
+
+    async def test_r9_early_fail_holds_inode_until_after_unlink_and_dup_fail_skips_unlink(self):
+        """R9 must #1: the WRITTEN inode is pinned (``hold_fd``) from the
+        exclusive CREATE, not from the successful sniff, so EVERY early failure
+        path reclaims the ``.part`` by identity while that inode is provably
+        still ours.
+
+        Filesystem independent by construction: the assertions are about the FD
+        lifecycle at the moment of the delete, so they hold identically on ext4,
+        tmpfs and btrfs (no inode-number reuse has to be provoked).
+
+        (a) download failure and Ogg sniff failure: at the instant ``os.unlink``
+            runs, ``hold_fd`` is still OPEN and still names the created inode
+            (same ``(st_dev, st_ino)``); after the call it is closed (EBADF).
+        (b) ``os.dup`` raising ``OSError("EMFILE")``: there is no anchor, so
+            NOTHING is unlinked by name (fail safe — the entry is left to the
+            TTL sweeper) and the bare FD is still closed.
+        """
+        from wechatbridge import inbound_media as im
+        sess = self._sess()
+        videos = os.path.join(sess, "videos")
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        ogg = b"OggS" + b"\x00" * 40
+        real_open, real_unlink, real_close = os.open, os.unlink, os.close
+        real_dup, real_fstat = os.dup, os.fstat
+
+        async def run_once(client, *, expect, fail_dup=False):
+            ev = {"raw_fd": None, "written_stat": None, "hold_fd": None,
+                  "dups": 0, "unlinks": [], "closed": [], "anchor": [],
+                  "videos": videos}
+
+            def spy_open(path, flags, *a, **kw):
+                fd = real_open(path, flags, *a, **kw)
+                if str(path).endswith(".part") and (
+                    flags & getattr(os, "O_CREAT", 0)
+                ):
+                    ev["raw_fd"] = fd
+                    st = real_fstat(fd)
+                    ev["written_stat"] = (st.st_dev, st.st_ino)
+                return fd
+
+            def spy_dup(fd):
+                ev["dups"] += 1
+                if fail_dup:
+                    raise OSError("EMFILE")
+                new = real_dup(fd)
+                ev["hold_fd"] = new
+                return new
+
+            def spy_unlink(path, *a, **kw):
+                ev["unlinks"].append((str(path), kw.get("dir_fd")))
+                if ev["hold_fd"] is not None:
+                    # The inode must still be PINNED at the delete: only then is
+                    # the recorded (st_dev, st_ino) a live identity instead of a
+                    # possibly recycled inode number.  real_fstat raises if the
+                    # descriptor was already closed.
+                    st = real_fstat(ev["hold_fd"])
+                    ev["anchor"].append((st.st_dev, st.st_ino))
+                return real_unlink(path, *a, **kw)
+
+            def spy_close(fd):
+                ev["closed"].append(fd)
+                return real_close(fd)
+
+            with mock.patch.object(im.os, "open", side_effect=spy_open), \
+                 mock.patch.object(im.os, "dup", side_effect=spy_dup), \
+                 mock.patch.object(im.os, "unlink", side_effect=spy_unlink), \
+                 mock.patch.object(im.os, "close", side_effect=spy_close):
+                with self.assertRaises(expect) as cm:
+                    await im.download_and_save_video(
+                        client, sess, {"aes_key": "x"}
+                    )
+            ev["err"] = cm.exception
+            return ev
+
+        if os.name == "nt":
+            # Windows never dups (a second handle would block our own
+            # os.replace/os.unlink), so there is no POSIX anchor to assert.
+            # R10: the branch must not accept ANY OSError (a create-time
+            # PermissionError/ENOSPC would never reach the download callback
+            # and would still report dups == 0), and it must not report success
+            # when the rollback is broken — so the injected exception object is
+            # identified and the .part is proven RECLAIMED.
+            injected_err = OSError("sim download failure")
+            ev = await run_once(
+                self._client(b"", raise_exc=injected_err),
+                expect=OSError,
+            )
+            self.assertIs(ev["err"], injected_err,
+                          "the download callback must really have been reached")
+            self.assertEqual(ev["dups"], 0,
+                             "Windows must not hold a second handle")
+            self.assertEqual(len(ev["unlinks"]), 1,
+                             f"the .part must be reclaimed exactly once: "
+                             f"{ev['unlinks']}")
+            self.assertEqual(os.listdir(ev["videos"]), [],
+                             "nt rollback must remove stale .part")
+            return
+
+        # (a1) download failure — early, BEFORE any sniff.
+        ev = await run_once(
+            self._client(b"", raise_exc=OSError("sim download failure")),
+            expect=OSError,
+        )
+        self.assertEqual(ev["dups"], 1, "the created inode must be pinned once")
+        self.assertIsNotNone(ev["hold_fd"])
+        self.assertEqual(len(ev["unlinks"]), 1,
+                         f"the .part must be reclaimed once: {ev['unlinks']}")
+        self.assertEqual(
+            ev["anchor"], [ev["written_stat"]],
+            "hold_fd must still pin the CREATED inode at the unlink",
+        )
+        self.assertIn(ev["hold_fd"], ev["closed"])
+        with self.assertRaises(OSError) as cm:
+            real_fstat(ev["hold_fd"])
+        self.assertEqual(cm.exception.errno, errno.EBADF,
+                         "hold_fd must be closed when the call returns")
+        self.assertEqual(os.listdir(videos), [], "no .part residue")
+
+        # (a2) Ogg sniff failure — also BEFORE the old (post-sniff) dup point.
+        ev = await run_once(self._client(ogg), expect=ValueError)
+        self.assertEqual(ev["dups"], 1, "the created inode must be pinned once")
+        self.assertIsNotNone(ev["hold_fd"])
+        self.assertEqual(len(ev["unlinks"]), 1,
+                         f"the .part must be reclaimed once: {ev['unlinks']}")
+        self.assertEqual(
+            ev["anchor"], [ev["written_stat"]],
+            "hold_fd must still pin the CREATED inode at the unlink",
+        )
+        self.assertIn(ev["hold_fd"], ev["closed"])
+        with self.assertRaises(OSError) as cm:
+            real_fstat(ev["hold_fd"])
+        self.assertEqual(cm.exception.errno, errno.EBADF,
+                         "hold_fd must be closed when the call returns")
+        self.assertEqual(os.listdir(videos), [], "no .part residue")
+
+        # (b) os.dup fails: NO anchor => never delete by name (fail safe), and
+        # the bare FD from os.open is still closed.
+        ev = await run_once(self._client(mp4), expect=OSError, fail_dup=True)
+        self.assertEqual(ev["dups"], 1)
+        self.assertIsNone(ev["hold_fd"])
+        self.assertEqual(ev["unlinks"], [],
+                         "no anchor => nothing may be deleted by name")
+        self.assertIn(ev["raw_fd"], ev["closed"],
+                      "the bare FD must still be closed when the dup fails")
+        self.assertEqual(len(os.listdir(videos)), 1,
+                         "the un-anchored .part is left to the TTL sweeper")
+
+    async def test_r10_nt_zero_st_ino_refuses_deliver_and_refuses_unlink(self):
+        """R10 must #1 (Windows trust boundary): on a volume without file
+        reference numbers Windows reports ``st_ino == 0`` ([MS-FSCC] 2.4.20),
+        so ``(st_dev, st_ino)`` matches EVERY file there and is worthless as an
+        identity.  A zero identity must therefore be treated as UNKNOWN on the
+        nt path — the existing fail-safe contract — which is asserted here end
+        to end:
+
+        (a) an external file swapped into the temp name right at the pre-commit
+            identity check is NEVER delivered: the call raises, no final name
+            is created and the foreign bytes are never returned to the model;
+        (b) a failed download rolls back with ZERO ``os.unlink`` calls, so an
+            external file planted under the temp name survives untouched (the
+            entry is left to the TTL sweeper, never deleted by name).  The
+            swap is injected AFTER the real write handle's close worker
+            returned and BEFORE the rollback decision, so the fixture never
+            tries to unlink a still-open ``.part`` (native Windows raises
+            PermissionError there).
+        """
+        from wechatbridge import inbound_media as im
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        foreign = b"FOREIGN-PAYLOAD"
+        # Capture the REAL functions BEFORE patching: im.os IS os, so a
+        # reference taken afterwards would be the spy itself.
+        real_open, real_stat, real_fstat = os.open, os.stat, os.fstat
+        real_unlink = os.unlink
+
+        def zero_id(st):
+            """What a no-file-ID volume reports: identity zeroed, everything
+            else (mode/size/times) intact so os.path.isdir and friends work."""
+            return os.stat_result((
+                st.st_mode, 0, 0, st.st_nlink, st.st_uid, st.st_gid,
+                st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+            ))
+
+        def make_planters(ev):
+            """Spies that record the created .part and can swap in a foreign
+            file under the SAME name (POSIX allows unlinking an open file)."""
+            def spy_open(path, flags, *a, **kw):
+                fd = real_open(path, flags, *a, **kw)
+                if str(path).endswith(".part") and (
+                    flags & getattr(os, "O_CREAT", 0)
+                ):
+                    ev["part"] = str(path)
+                return fd
+
+            def plant():
+                ev["planted"] = True
+                real_unlink(ev["part"])
+                ffd = real_open(
+                    ev["part"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+                os.write(ffd, foreign)
+                os.close(ffd)
+
+            def spy_fstat(fd, *a, **kw):
+                return zero_id(real_fstat(fd, *a, **kw))
+
+            return spy_open, plant, spy_fstat
+
+        # (a) PRE-COMMIT swap: the external file replaces the temp entry at the
+        # very identity check that decides the commit.
+        sess = self._sess()
+        videos = os.path.join(sess, "videos")
+        ev = {"part": None, "planted": False}
+        spy_open, plant, spy_fstat = make_planters(ev)
+
+        def spy_stat(path, *a, **kw):
+            if (not ev["planted"] and ev["part"] is not None
+                    and kw.get("follow_symlinks") is False
+                    and os.path.normpath(str(path))
+                    == os.path.normpath(ev["part"])):
+                # This is the pre-commit identity stat of the temp entry.
+                plant()
+            return zero_id(real_stat(path, *a, **kw))
+
+        with mock.patch.object(im.os, "name", "nt"), \
+             mock.patch.object(im, "_HAS_O_DIRECTORY", False), \
+             mock.patch.object(im, "_HAS_O_NOFOLLOW", False), \
+             mock.patch.object(im.os, "open", side_effect=spy_open), \
+             mock.patch.object(im.os, "stat", side_effect=spy_stat), \
+             mock.patch.object(im.os, "fstat", side_effect=spy_fstat):
+            with self.assertRaises(ValueError) as cm:
+                await im.download_and_save_video(
+                    self._client(mp4), sess, {"aes_key": "x"}
+                )
+        self.assertIn("替换", str(cm.exception),
+                      "a zero (unusable) identity must refuse the commit")
+        self.assertTrue(ev["planted"],
+                        "the fixture must really swap in an external file")
+        listing = os.listdir(videos)
+        self.assertFalse(
+            any(n.endswith((".mp4", ".mov", ".webm", ".mkv")) for n in listing),
+            f"an external file must never be delivered as the video: {listing}",
+        )
+        self.assertEqual(len(listing), 1,
+                         f"only the foreign temp entry may remain: {listing}")
+        with open(os.path.join(videos, listing[0]), "rb") as f:
+            self.assertEqual(f.read(), foreign,
+                             "the foreign bytes must never be delivered")
+
+        # (b) DOWNLOAD FAILURE: the external file planted under the temp name
+        # must NOT be unlinked by name (zero unlink calls) — an unusable
+        # identity is UNKNOWN, exactly like a missing one.
+        sess2 = os.path.join(self.base, "sess_r10_nt")
+        os.makedirs(sess2)
+        videos2 = os.path.join(sess2, "videos")
+        ev2 = {"part": None, "planted": False, "unlinks": []}
+        spy_open2, plant2, spy_fstat2 = make_planters(ev2)
+        injected_err = OSError("sim download failure")
+
+        def spy_stat2(path, *a, **kw):
+            # Zero identity on EVERY stat too: this is what a no-file-ID
+            # volume looks like, so a name-based delete would match.
+            return zero_id(real_stat(path, *a, **kw))
+
+        def spy_unlink(path, *a, **kw):
+            ev2["unlinks"].append((str(path), kw.get("dir_fd")))
+            return real_unlink(path, *a, **kw)
+
+        class _FailingClient:
+            async def download_and_decrypt_media_to_path(
+                self, media, dest, *, max_bytes, timeout
+            ):
+                raise injected_err
+
+        real_join = im._join_close_task
+
+        async def planting_join(task):
+            # R11 fixture fix: another writer replaces the temp entry with its
+            # own file.  The swap happens only AFTER the real write handle's
+            # close worker has truly returned — on native Windows unlinking a
+            # still-OPEN ``.part`` raises PermissionError, which would abort the
+            # fixture before the rollback under test — and BEFORE the rollback
+            # decision that follows the join in the finally.
+            joined = await real_join(task)
+            if not ev2["planted"]:
+                plant2()
+            return joined
+
+        with mock.patch.object(im.os, "name", "nt"), \
+             mock.patch.object(im, "_HAS_O_DIRECTORY", False), \
+             mock.patch.object(im, "_HAS_O_NOFOLLOW", False), \
+             mock.patch.object(im.os, "open", side_effect=spy_open2), \
+             mock.patch.object(im.os, "stat", side_effect=spy_stat2), \
+             mock.patch.object(im.os, "fstat", side_effect=spy_fstat2), \
+             mock.patch.object(im.os, "unlink", side_effect=spy_unlink), \
+             mock.patch.object(im, "_join_close_task", new=planting_join):
+            with self.assertRaises(OSError) as cm2:
+                await im.download_and_save_video(
+                    _FailingClient(), sess2, {"aes_key": "x"}
+                )
+        self.assertIs(cm2.exception, injected_err,
+                      "the download callback must really have been reached")
+        self.assertTrue(ev2["planted"],
+                        "the fixture must really plant an external file")
+        self.assertEqual(ev2["unlinks"], [],
+                         f"a zero identity must never unlink by name: "
+                         f"{ev2['unlinks']}")
+        listing2 = os.listdir(videos2)
+        self.assertEqual(len(listing2), 1,
+                         f"the foreign entry must survive the rollback: "
+                         f"{listing2}")
+        self.assertTrue(listing2[0].endswith(".part"),
+                        f"unexpected leftover name: {listing2}")
+        with open(os.path.join(videos2, listing2[0]), "rb") as f:
+            self.assertEqual(f.read(), foreign,
+                             "an external file must never be deleted by name")
+
+    async def test_r11_nt_post_commit_hash_mismatch_swapped_and_cancel_joined(
+        self,
+    ):
+        """R11 (Windows trust boundary): the post-commit CONTENT check.
+
+        (a) The size is compared FIRST and the hash read is bounded to
+            ``nbytes + 1`` — an externally grown file is never read to EOF.  A
+            delivered file whose CONTENT differs (same LENGTH, same inode: the
+            Windows identity check is not pinned by an open handle, so only
+            the content hash can refuse it) raises
+            ``ValueError('视频提交后身份校验失败')`` and is marked swapped, i.e.
+            the suspicious entry is NOT unlinked by name — the mismatching
+            bytes stay where they are instead of being destroyed.
+        (b) The hash runs in its own worker task joined with the close-style
+            shield loop: cancelling the download while that thread is still
+            reading must NOT finish the coroutine (the read handle has to be
+            closed first) — it exits with ``CancelledError`` only AFTER the
+            thread returned, and only then rolls the final name back.
+        """
+        from wechatbridge import inbound_media as im
+        mp4 = b"\x00\x00\x00\x00ftypisom" + b"\x00" * 32
+        foreign = bytes(b ^ 0x5A for b in mp4)
+        self.assertEqual(len(foreign), len(mp4))
+        self.assertNotEqual(foreign, mp4)
+
+        # (a0) the helper itself: the read STOPS at max_bytes and the number of
+        # bytes actually read is returned alongside the digest.
+        probe = os.path.join(self.base, "probe.bin")
+        with open(probe, "wb") as f:
+            f.write(b"A" * 10 + b"B" * 990)
+        self.assertEqual(
+            im._sha256_file_chunked(probe, max_bytes=10),
+            (hashlib.sha256(b"A" * 10).hexdigest(), 10),
+            "the read must stop at max_bytes and report what it read",
+        )
+        self.assertEqual(
+            im._sha256_file_chunked(probe),
+            (hashlib.sha256(b"A" * 10 + b"B" * 990).hexdigest(), 1000),
+            "an unbounded read still hashes to EOF",
+        )
+
+        # (a) CONTENT mismatch after the commit: refused, entry preserved.
+        sess = self._sess()
+        videos = os.path.join(sess, "videos")
+        real_replace = os.replace
+        real_hash = im._sha256_file_chunked
+        hash_calls = []
+
+        def replace_then_rewrite(src, dst, **kw):
+            real_replace(src, dst, **kw)
+            name = os.path.basename(str(dst))
+            if not name.endswith((".mp4", ".mov", ".webm", ".mkv")):
+                return
+            # Same LENGTH, different bytes, SAME inode: the post-commit
+            # identity check still matches (nothing pins that inode on
+            # Windows), so only the content hash can refuse this delivery.
+            with open(os.path.join(videos, name), "r+b") as f:
+                f.write(foreign)
+
+        def spy_hash(path, chunk=1 << 20, max_bytes=None):
+            hash_calls.append((str(path), max_bytes))
+            return real_hash(path, chunk=chunk, max_bytes=max_bytes)
+
+        with mock.patch.object(im.os, "name", "nt"), \
+             mock.patch.object(im, "_HAS_O_DIRECTORY", False), \
+             mock.patch.object(im, "_HAS_O_NOFOLLOW", False), \
+             mock.patch.object(os, "replace",
+                               side_effect=replace_then_rewrite), \
+             mock.patch.object(im, "_sha256_file_chunked", new=spy_hash):
+            with self.assertRaises(ValueError) as cm:
+                await im.download_and_save_video(
+                    self._client(mp4), sess, {"aes_key": "x"}
+                )
+        self.assertEqual(str(cm.exception), "视频提交后身份校验失败",
+                         "a content mismatch must refuse the delivery")
+        self.assertEqual(
+            len(hash_calls), 1,
+            f"the delivered content must be hashed exactly once: {hash_calls}",
+        )
+        self.assertEqual(
+            hash_calls[0][1], len(mp4) + 1,
+            "the post-commit read must be bounded to nbytes + 1",
+        )
+        listing = os.listdir(videos)
+        self.assertEqual(
+            len(listing), 1,
+            f"a suspicious entry must be preserved, not deleted: {listing}",
+        )
+        with open(os.path.join(videos, listing[0]), "rb") as f:
+            self.assertEqual(f.read(), foreign,
+                             "the mismatching bytes must not be unlinked")
+
+        # (b) cancellation during the hash read: joined, never detached.
+        sess2 = os.path.join(self.base, "sess_r11_cancel")
+        os.makedirs(sess2)
+        videos2 = os.path.join(sess2, "videos")
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        log = []
+
+        def blocking_hash(path, chunk=1 << 20, max_bytes=None):
+            log.append(("hash-enter", max_bytes))
+            entered.set()
+            release.wait(10)
+            log.append(("hash-exit", max_bytes))
+            return hashlib.sha256(mp4).hexdigest(), len(mp4)
+
+        real_unlink = os.unlink
+
+        def spy_unlink(path, *a, **kw):
+            log.append(("unlink", os.path.basename(str(path))))
+            return real_unlink(path, *a, **kw)
+
+        with mock.patch.object(im.os, "name", "nt"), \
+             mock.patch.object(im, "_HAS_O_DIRECTORY", False), \
+             mock.patch.object(im, "_HAS_O_NOFOLLOW", False), \
+             mock.patch.object(im, "_sha256_file_chunked",
+                               new=blocking_hash), \
+             mock.patch.object(os, "unlink", side_effect=spy_unlink):
+            task = asyncio.ensure_future(
+                im.download_and_save_video(
+                    self._client(mp4), sess2, {"aes_key": "x"}
+                )
+            )
+            for _ in range(500):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(entered.is_set(),
+                            "the post-commit hash must really be running")
+            task.cancel()
+            await asyncio.sleep(0.05)
+            self.assertFalse(
+                task.done(),
+                "a cancelled download must WAIT for the hash thread (open read "
+                "handle) instead of detaching and unlinking under it",
+            )
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        exit_entry = ("hash-exit", len(mp4) + 1)
+        self.assertIn(exit_entry, log,
+                      f"the hash thread must have returned: {log}")
+        unlinks = [e for e in log if e[0] == "unlink"]
+        self.assertEqual(
+            len(unlinks), 1,
+            f"the unverified final name must be rolled back exactly once: {log}",
+        )
+        self.assertLess(
+            log.index(exit_entry), log.index(unlinks[0]),
+            "the read handle must be closed BEFORE the rollback unlink",
+        )
+        self.assertEqual(os.listdir(videos2), [],
+                         "a cancelled delivery must leave no final name")
 
 
 if __name__ == "__main__":

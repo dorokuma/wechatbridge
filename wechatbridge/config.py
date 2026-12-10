@@ -6,6 +6,7 @@ Settings with environment variable overrides.
 import os
 import logging
 import math
+import threading
 from urllib.parse import urlsplit
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -393,6 +394,17 @@ class AppConfig:
     # Maximum inbound image/file size after download (bytes) — default 20 MB
     max_inbound_file_bytes: int = _env_int("WECHATBRIDGE_MAX_INBOUND_BYTES", 20 * 1024 * 1024)
 
+    # Maximum inbound video size (bytes) — default 100 MB, aligned with the
+    # official iLink SDK (WEIXIN_MEDIA_MAX_BYTES in @tencent-weixin/openclaw-weixin).
+    # Enforced on BOTH ciphertext and plaintext while streaming to disk.
+    max_inbound_video_bytes: int = _env_int("WECHATBRIDGE_MAX_INBOUND_VIDEO_BYTES", 100 * 1024 * 1024)
+
+    # Download timeout (seconds) for inbound video — larger than the 30s image/
+    # file default because videos can reach the 100 MB cap on slow links.
+    inbound_video_download_timeout: float = _env_float(
+        "WECHATBRIDGE_INBOUND_VIDEO_TIMEOUT", 120.0
+    )
+
     # WeChat text chunk size (characters) when splitting long replies
     message_chunk_chars: int = _env_int("WECHATBRIDGE_MESSAGE_CHUNK", 2000)
 
@@ -618,6 +630,20 @@ class AppConfig:
     del _env, _low, _high, _def_low, _def_high
 
 
+    # ---- active .part registry (delegates to module-level leaf state) ----
+    @staticmethod
+    def register_active_part(path: str) -> None:
+        _register_active_part(path)
+
+    @staticmethod
+    def unregister_active_part(path: str) -> None:
+        _unregister_active_part(path)
+
+    @staticmethod
+    def is_active_part(path: str) -> bool:
+        return _is_active_part(path)
+
+
 config = AppConfig()
 
 
@@ -729,4 +755,40 @@ def host_dsh_home() -> str:
 def is_dsh_home_explicit() -> bool:
     """True when WECHATBRIDGE_DSH_HOME (config.dsh_home) was explicitly configured."""
     return _normalized_dsh_home()[0]
+
+
+# ---- Process-local registry of in-flight video ``.part`` writes ----
+# The hourly TTL sweep (retention_days=0 makes its cutoff == now) must never
+# delete a temp that a live download still holds open.  Lives here (a leaf
+# module with no upward deps) so both inbound_media and cleanup can use it
+# without introducing an import cycle.
+ACTIVE_PART_PATHS: set[str] = set()
+ACTIVE_PART_LOCK = threading.Lock()
+
+
+def _register_active_part(path: str) -> None:
+    with ACTIVE_PART_LOCK:
+        ACTIVE_PART_PATHS.add(os.path.normpath(os.path.abspath(path)))
+
+
+def _unregister_active_part(path: str) -> None:
+    with ACTIVE_PART_LOCK:
+        ACTIVE_PART_PATHS.discard(os.path.normpath(os.path.abspath(path)))
+
+
+def _is_active_part(path: str) -> bool:
+    """True when *path* is a ``.part`` currently held open by a download."""
+    try:
+        key = os.path.normpath(os.path.abspath(path))
+        with ACTIVE_PART_LOCK:
+            return key in ACTIVE_PART_PATHS
+    except Exception:
+        return False
+
+
+# Public aliases (module-level; ``config`` is an AppConfig instance whose
+# staticmethods delegate here).
+register_active_part = _register_active_part
+unregister_active_part = _unregister_active_part
+is_active_part = _is_active_part
 
