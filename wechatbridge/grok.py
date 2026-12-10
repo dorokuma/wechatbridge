@@ -1326,7 +1326,7 @@ async def handle_grok_slash_command(text: str) -> str | None:
         if not config.enable_mcp:
             return format_info('该功能已禁用')
         return (
-            format_info('扩展工具说明', '可以直接用自然语言让助手调用已配置的扩展工具。\n\n示例：\n> 用 codegraph 的 search 搜一下 ctxmode\n> 帮我查一下这个项目里 xxx 怎么实现的')
+            format_info('扩展工具说明', '可以直接用自然语言让助手调用已配置的扩展工具。\n\n示例：\n> 用 codegraph 的 search 搜一下 router\n> 帮我查一下这个项目里 xxx 怎么实现的')
         )
 
     # /agent 已上移到 main.py 统一处理（必须经过危险确认门，不能再绕过）

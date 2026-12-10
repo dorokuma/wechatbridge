@@ -17,6 +17,11 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
   - 配置对齐官方上限：新增 `WECHATBRIDGE_MAX_INBOUND_VIDEO_BYTES`（默认 `104857600` = 100 MiB，对齐官方 `WEIXIN_MEDIA_MAX_BYTES`）与 `WECHATBRIDGE_INBOUND_VIDEO_TIMEOUT`（默认 `120.0` 秒）；`WECHATBRIDGE_MAX_INBOUND_BYTES`（20 MiB，图片/文档）保持不变。
   - 目录隔离与自动清理：`videos` 加入 `artifacts._SNAPSHOT_SKIP_DIR_NAMES`、`grok._GROK_SKIP_DIR_NAMES`（防 fallback 扫描误回传入站视频）与 `cleanup._SESSION_TEMP_REL_DIRS`（纳入 TTL 自动清理）；`security._sanitize_prompt_at_paths` 正常放行 `session_dir/videos/<uuid>.mp4`。
   - 不支持类型提示文案更新：去掉“暂不支持视频”，说明支持文字、图片、语音、文档文件和视频（仅限 agy + Gemini），仍不支持表情包/卡片消息；新增气泡标题登记至 `formatting._KNOWN_BRIDGE_BUBBLE_TITLES`。
+## [1.21.2] - 2026-12-08
+
+### Changed
+
+- **更新扩展工具帮助示例词条**：将 `wechatbridge/agy.py`、`wechatbridge/codex.py` 与 `wechatbridge/grok.py` 中 `/mcp` 扩展工具说明的自然语言检索示例词条统一更新为 `router`。
 
 ## [1.21.1] - 2026-12-08
 
