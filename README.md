@@ -34,7 +34,7 @@ flowchart LR
 
 - **Direct personal WeChat login**: Scan a terminal QR code with personal WeChat. Requires no public IP, webhook server, or WeChat Work account, and refreshes expired QR codes automatically.
 - **5 switchable CLI backends**: Switch between `agy`, `codex`, `grok`, `dsh`, and `pig` in chat with `/backend`. Each instance keeps its own workspace, settings, and chat history.
-- **Two-way media and file transfer**: Accepts text, WeChat voice transcripts, images and files up to `20 MB`, and videos up to `100 MB` (on `agy` with Gemini models). Sends generated files up to `100 MB` back to WeChat.
+- **Two-way media and file transfer**: Accepts text, WeChat voice transcripts, images and files up to `20 MB`, and videos up to `100 MB` (on `agy` with Gemini models). Sends up to 10 generated files per turn (each up to `100 MB`) back to WeChat.
 - **Quoted reply context and clean code splitting**: Restores quoted WeChat messages accurately across long replies, and closes and reopens Markdown code fences cleanly when splitting long outputs.
 - **Optional local persistent memory**: Saves chat history and images locally in SQLite so future tasks automatically find related past context and matching images, with optional vector search.
 - **Risky command confirmation and low RAM footprint**: Pauses for manual confirmation when a message contains destructive shell patterns (`rm -rf /`, `mkfs`, shell pipes), and ships `systemd` templates capped at `512 MB` RAM.
@@ -80,14 +80,14 @@ Send slash commands directly in WeChat:
 |---|---|
 | `/help` | List commands supported by the active backend. |
 | `/backend [agy\|codex\|grok\|dsh\|pig]` | View or switch the active CLI backend (switching starts a fresh conversation). |
-| `/model <name>` / `/models` | Switch models or list available models. On `pig`, append `:low`, `:medium`, or `:high` to set reasoning effort. |
+| `/model <name>` / `/models` | Switch or list models on `agy`, `codex`, and `grok` (all three also accept `:low`, `:medium`, or `:high` effort suffixes). `pig` is fixed to `gemini-web/gemini-4-neon` and uses `:low`, `:medium`, or `:high` to switch thinking effort; unsupported on `dsh`. |
 | `/new` or `/clear` | Start a new conversation. |
-| `/planning [on\|off]` | Toggle read-only planning mode. |
-| `/persona <text\|show\|clear\|reset>` | Set, inspect, or reset the assistant persona prompt. |
-| `/add-dir [path\|clear]` | Grant extra working folders to the agent (`agy`, `codex`, and `pig`). |
-| `/agents` | List available subagents (`agy` and `grok` query the CLI; unsupported on `dsh`). |
-| `/mcp` / `/agent <name> <task>` | Show MCP usage tips, or run a prompt formatted for a named subagent. |
-| `/status` / `/version` | Show active backend, model, workspace paths, bridge version, and PyPI update notices. |
+| `/planning [on\|off]` | Toggle read-only planning mode (unsupported on `dsh`). |
+| `/persona <text\|show\|clear\|reset>` | Set, inspect, or reset the assistant persona prompt (unsupported on `dsh`). |
+| `/add-dir [path\|clear]` | Grant extra working folders on `agy`, `codex`, and `pig`; `grok` only records paths without passing directory permissions to the CLI; unsupported on `dsh`. |
+| `/agents` | Query available subagents from the CLI on `agy` and `grok` (unsupported on `codex`, `pig`, and `dsh`). |
+| `/mcp` / `/agent <name> <task>` | `/mcp` shows MCP usage tips (`pig` disables external MCP and extensions by default; unsupported on `dsh`); `/agent` runs a prompt formatted for a named subagent. |
+| `/status` / `/version` | `/status` shows active backend, model, workspace name and extra-folder count (without exposing full server paths), pending reply queue, and version; `/version` also shows the instance name and PyPI update notices. |
 | `/stop` | Cancel the running CLI task or clear queued messages. |
 | `/recall on\|off\|status\|last` | Toggle automatic memory lookup or inspect the top 5 matches from the last reply (`WECHATBRIDGE_MEMORY=on`). |
 | `/memory stats\|forget <kw\|#id>\|wipe\|reindex [stop]` | View memory stats, delete specific entries, wipe all memory, or backfill vector embeddings. |
@@ -99,10 +99,10 @@ Set `WECHATBRIDGE_BACKEND` in `.env` for the startup default, or switch live in 
 | Backend | CLI | Login / Auth | Video Analysis & Notes |
 |---|---|---|---|
 | **agy** (default) | [Antigravity CLI](https://antigravity.google/docs/cli) | Host `agy` login | Primary backend. Supports videos sent to the bot (up to `100 MB`, `120 s` download timeout) when using Gemini models. |
-| **pig** | `pig` CLI | `WECHATBRIDGE_MAGPIE_API_KEY` | Connects to a Magpie gateway (`gemini-web/gemini-4-neon` with `:low`, `:medium`, `:high`). No video support. |
+| **pig** | `pig` CLI | `WECHATBRIDGE_MAGPIE_API_KEY` | Connects to a Magpie gateway (fixed to `gemini-web/gemini-4-neon` with `:low`, `:medium`, `:high` thinking levels; directly injects images and `<= 64 KB` text attachments, passing larger text or binary files by saved path for tools to read; disables external MCP and extensions by default). No video support. |
 | **codex** | [Codex CLI](https://developers.openai.com/codex/cli) | `codex login` or `CODEX_API_KEY` | Verified integration. No video support (returns a prompt to switch via `/backend agy`). |
 | **grok** | [Grok Build](https://docs.x.ai/build/overview) | `grok login` or `XAI_API_KEY` | Verified integration. No video support (returns a prompt to switch via `/backend agy`). |
-| **dsh** | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md) | `dsh login` | Contributed by [@KOP-XIAO](https://github.com/dorokuma/wechatbridge/pull/3) (requires `PyYAML`). Keeps recent context automatically or resumes native sessions via `WECHATBRIDGE_DSH_RESUME=true`. No video support. |
+| **dsh** | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md) | `dsh login` | Contributed by [@KOP-XIAO](https://github.com/dorokuma/wechatbridge/pull/3). Keeps recent context automatically or resumes native sessions via `WECHATBRIDGE_DSH_RESUME=true`. No video support. |
 
 If you send a video while using a non-Gemini model on `agy` or any other backend, the bridge replies immediately without downloading the video and shows how to switch to `/backend agy` or `/model gemini-...`.
 
@@ -133,9 +133,9 @@ WeChatBridge loads the first `.env` file found in this order (without overriding
 | `WECHATBRIDGE_ENV_FILE` | _empty_ | Explicit path to `.env` file (highest priority). |
 | `ILINK_BASE_URL` / `WECHATBRIDGE_CDN_BASE` | Official URLs | WeChat iLink API base URL and encrypted media CDN base URL. |
 | `AGY_BIN_PATH` / `CODEX_BIN_PATH` / `GROK_BIN_PATH` / `DSH_BIN_PATH` / `PIG_BIN_PATH` | CLI name | Executable name or full path for each backend CLI. |
-| `AGY_TIMEOUT` / `DSH_TIMEOUT` / `PIG_TIMEOUT` | `600` / `600` / `570` | Per-task CLI timeout in seconds. |
+| `AGY_TIMEOUT` / `DSH_TIMEOUT` / `PIG_TIMEOUT` | `600` / `600` / `570` | Per-task CLI timeout in seconds (`AGY_TIMEOUT` controls `agy`, `codex`, and `grok`). |
 | `WECHATBRIDGE_MAGPIE_BASE_URL` / `WECHATBRIDGE_MAGPIE_API_KEY` | _built-in_ / _empty_ | Magpie gateway URL and API key for `pig` (falls back to `MAGPIE_API_KEY`). |
-| `XAI_API_KEY` | _empty_ | Optional API key passed to `grok` when `~/.grok/auth.json` is not present. |
+| `XAI_API_KEY` / `CODEX_API_KEY` | _empty_ / _empty_ | Optional API keys passed to `grok` or `codex` when local CLI login files are not present. |
 | `DSH_PROFILE` / `WECHATBRIDGE_DSH_RESUME` | `headless` / `false` | `dsh` profile name and optional native session resume toggle (requires `dsh-bridge-runner`). |
 | `WECHATBRIDGE_DSH_MEMORY_TURNS` / `WECHATBRIDGE_DSH_MEMORY_CHARS` | `10` / `6000` | Sliding-window turn pairs and character cap for `dsh` when `WECHATBRIDGE_DSH_RESUME=false`. |
 | `WECHATBRIDGE_DSH_HOME` / `WECHATBRIDGE_DSH_STATE_DIR` | _empty_ / `.../dsh_state` | Optional `DSH_HOME` override and private directory for `dsh` history files. |
@@ -145,7 +145,7 @@ WeChatBridge loads the first `.env` file found in this order (without overriding
 | `QRCODE_POLL_TIMEOUT` / `QRCODE_POLL_INTERVAL` | `180` / `1.5` | Seconds before refreshing an unscanned QR code, and scan check interval. |
 | `WECHATBRIDGE_MAX_INBOUND_BYTES` / `WECHATBRIDGE_MAX_INBOUND_VIDEO_BYTES` | `20971520` / `104857600` | Size limits for received images/files (`20 MB`) and videos (`100 MB`). |
 | `WECHATBRIDGE_INBOUND_VIDEO_TIMEOUT` / `CDN_UPLOAD_TIMEOUT` | `120` / `120` | Timeout in seconds for video downloads and file uploads to WeChat CDN. |
-| `WECHATBRIDGE_MAX_OUTBOUND_BYTES` / `WECHATBRIDGE_MESSAGE_CHUNK` | `104857600` / `2000` | Max size per returned file (`100 MB`) and max characters per text message chunk. |
+| `WECHATBRIDGE_MAX_OUTBOUND_BYTES` / `WECHATBRIDGE_MESSAGE_CHUNK` | `104857600` / `2000` | Max size per returned file (`100 MB`, up to 10 files per turn) and max characters per text message chunk. |
 | `WECHATBRIDGE_SESSION_RETENTION_DAYS` / `WECHATBRIDGE_HISTORY_RETENTION_DAYS` | `7` / `30` | Cleanup age in days for temporary media/caches and idle chat history. |
 | `AGY_SCRATCH_DIR` / `AGY_SCRATCH_RETENTION_DAYS` | _empty_ / `7` | Optional legacy global `agy` scratch folder override and its cleanup age in days. |
 | `WECHATBRIDGE_ADD_DIR_ROOTS` | _empty_ | Comma-separated parent paths allowed for `/add-dir` outside the session workspace. |
@@ -198,16 +198,16 @@ sudo systemctl enable --now wechatbridge        # or wechatbridge@bot2 (reads ~/
 
 Both unit templates include `MemoryHigh=450M` and `MemoryMax=512M` for `1 GB` Linux VPS hosts. On `2 GB+` hosts, raise the limit with a drop-in file at `/etc/systemd/system/wechatbridge.service.d/memory.conf` (or `wechatbridge@bot2.service.d/memory.conf`).
 
-**macOS & Windows**: On macOS, download [`deploy/wechatbridge.plist`](https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/wechatbridge.plist) to `~/Library/LaunchAgents/com.wechatbridge.plist`, update `WorkingDirectory` and `ProgramArguments` to your `pipx` path, and run `launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist`. On Windows, follow [`deploy/wechatbridge-windows.md`](https://github.com/dorokuma/wechatbridge/blob/main/deploy/wechatbridge-windows.md).
+**macOS & Windows**: On macOS, download [`deploy/wechatbridge.plist`](https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/wechatbridge.plist) to `~/Library/LaunchAgents/com.wechatbridge.plist`, update `ProgramArguments` and `PATH` under `EnvironmentVariables` to your `pipx` path, and run `launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist`. On Windows, follow [`deploy/wechatbridge-windows.md`](https://github.com/dorokuma/wechatbridge/blob/main/deploy/wechatbridge-windows.md).
 
 </details>
 
 ## Security and Limitations
 
-- **Single-user trust boundary**: Backend CLIs run non-interactively with tool auto-approval enabled (`--dangerously-skip-permissions` on `agy`, `--always-approve` on `grok`). Bind the bot only to your own WeChat account.
+- **Single-user trust boundary**: Backend CLIs run non-interactively with tool auto-approval enabled (e.g., `--dangerously-skip-permissions` on `agy`, `--always-approve` on `grok`). Bind the bot only to your own WeChat account.
 - **High-risk command confirmation**: Prompts matching destructive shell patterns (`rm -rf /`, `mkfs`, `format c:`, shell pipes) require replying `y` (`WECHATBRIDGE_CONFIRM_TOKEN`) before running. Tool calls started later by the agent itself are not re-checked.
-- **Media and secret checks**: Received files enforce size limits (`20 MB` images/files, `100 MB` videos) and official WeChat CDN decryption; returned files must stay inside permitted workspace paths and pass a credential scan blocking OAuth tokens and API keys.
-- **Known limits**: Requires an installed backend CLI; voice messages rely on WeChat's speech-to-text and replies return as text or files; one WeChat account per OS process; `/model`, `/planning`, `/persona`, and `/add-dir` are not yet supported on `dsh`.
+- **Media and secret checks**: Received files enforce size limits (`20 MB` images/files, `100 MB` videos) and official WeChat CDN decryption; up to 10 generated files per turn (each `<= 100 MB`) are returned only from permitted workspace paths after passing a credential scan blocking OAuth tokens and API keys.
+- **Known limits**: Requires an installed backend CLI; voice messages rely on WeChat's speech-to-text and replies return as text or files; one WeChat account per OS process; `dsh` does not support `/model`, `/models`, `/planning`, `/persona`, `/add-dir`, `/agents`, or `/mcp`, and `/add-dir` does not take effect on `grok` (paths are recorded only without passing directory access to the CLI).
 
 ## Acknowledgements and License
 
