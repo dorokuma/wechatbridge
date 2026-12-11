@@ -2801,7 +2801,7 @@ class TestUpdateScriptPackageMatch(unittest.TestCase):
         ))
         _write("sudo", (
             "#!/usr/bin/env bash\n"
-            'while [ $# -gt 0 ]; do case "$1" in -u) shift 2 ;; -H) shift ;; *) break ;; esac; done\n'
+            'while [ $# -gt 0 ]; do case "$1" in -u) shift 2 ;; -H|-n) shift ;; *) break ;; esac; done\n'
             'exec "$@"\n'
         ))
         return log_file, git_log, systemctl_log
@@ -2930,6 +2930,156 @@ class TestUpdateScriptPackageMatch(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertIn("pull --ff-only", self._read_log(git_log))
                 self.assertIn("upgrade wechatbridge-cli", self._read_log(log_file))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_update_script_non_root_user_systemd_zero_sudo(self):
+        """Non-root update.sh auto-detects systemd --user (or --user) with zero sudo calls, and gracefully exits 0 without sudo."""
+        import subprocess, tempfile, shutil
+        td = tempfile.mkdtemp()
+        try:
+            log_file, git_log, systemctl_log = self._update_sh_mocks(td)
+            sudo_log = os.path.join(td, "sudo.log")
+            home_dir = os.path.join(td, "home_alice")
+            user_unit_dir = os.path.join(home_dir, ".config", "systemd", "user")
+            os.makedirs(user_unit_dir, exist_ok=True)
+
+            for name, body in (
+                ("id", '#!/usr/bin/env bash\nif [ "${1:-}" = "-u" ]; then echo 1000; exit 0; fi\nexec /usr/bin/id "$@"\n'),
+                ("whoami", "#!/usr/bin/env bash\necho alice\n"),
+                ("sudo", '#!/usr/bin/env bash\necho "$*" >> "$SUDO_LOG"\nexit 1\n'),
+                ("systemctl", (
+                    "#!/usr/bin/env bash\n"
+                    'echo "$*" >> "$SYSTEMCTL_LOG"\n'
+                    'if [ "${1:-}" = "--user" ] && [ "${2:-}" = "list-units" ]; then\n'
+                    '  [ "${MOCK_USER_UNITS:-}" != "" ] && printf "%s\\n" "$MOCK_USER_UNITS"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n"
+                )),
+            ):
+                p = os.path.join(td, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(body)
+                os.chmod(p, 0o755)
+
+            env = os.environ.copy()
+            env.pop("WECHATBRIDGE_USER", None)
+            env.pop("WECHATBRIDGE_SERVICE", None)
+            env.pop("XDG_CONFIG_HOME", None)
+            env.update({
+                "PATH": f"{td}:{env.get('PATH', '')}",
+                "HOME": home_dir,
+                "PIPX_LOG": log_file,
+                "GIT_LOG": git_log,
+                "SYSTEMCTL_LOG": systemctl_log,
+                "SUDO_LOG": sudo_log,
+                "MOCK_PIPX_SHORT": "wechatbridge-cli 1.22.0",
+                "MOCK_PIPX_FULL": "",
+                "MOCK_PIPX_JSON": '{"venvs": {"wechatbridge-cli": {"metadata": {"main_package": {"package_or_url": "wechatbridge-cli"}}}}}',
+                "MOCK_PIPX_JSON_OK": "1",
+                "MOCK_USER_UNITS": "wechatbridge.service loaded active running",
+            })
+
+            # 1) Auto-detected user unit (and explicit --user): zero sudo calls, --user restart, user journalctl hint;
+            #    snapshot, bare @.service template, and not-found units must NOT be restarted.
+            env["MOCK_USER_UNITS"] = "\n".join([
+                "wechatbridge.service loaded active running",
+                "wechatbridge-memory-snapshot.service loaded inactive dead",
+                "wechatbridge@.service loaded inactive dead",
+                "● wechatbridge-gone.service not-found inactive dead",
+            ])
+            for extra_args in ([], ["--user"]):
+                for lf in (log_file, systemctl_log, sudo_log):
+                    if os.path.exists(lf):
+                        os.remove(lf)
+                proc = subprocess.run(
+                    ["bash", self.script_path, *extra_args],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    start_new_session=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self._read_log(sudo_log), "", f"unexpected sudo call for args={extra_args}")
+                slog = self._read_log(systemctl_log)
+                self.assertIn("--user restart wechatbridge.service", slog)
+                self.assertNotIn("restart wechatbridge-memory-snapshot.service", slog)
+                self.assertNotIn("restart wechatbridge@.service", slog)
+                self.assertNotIn("restart wechatbridge-gone.service", slog)
+                self.assertIn("journalctl --user -u wechatbridge -f", proc.stdout)
+
+            # 2) Unit file on disk (~/.config/systemd/user/wechatbridge.service) even when list-units is empty: zero sudo calls;
+            #    bare @.service + snapshot unit on disk must not be restarted.
+            env["MOCK_USER_UNITS"] = ""
+            disk_unit = os.path.join(user_unit_dir, "wechatbridge.service")
+            bare_tpl = os.path.join(user_unit_dir, "wechatbridge@.service")
+            snap_unit = os.path.join(user_unit_dir, "wechatbridge-memory-snapshot.service")
+            for p_u in (disk_unit, bare_tpl, snap_unit):
+                with open(p_u, "w", encoding="utf-8") as f:
+                    f.write("[Service]\nExecStart=%h/.local/bin/wechatbridge\n")
+            for lf in (log_file, systemctl_log, sudo_log):
+                if os.path.exists(lf):
+                    os.remove(lf)
+            proc_disk = subprocess.run(
+                ["bash", self.script_path],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                start_new_session=True,
+            )
+            self.assertEqual(proc_disk.returncode, 0, proc_disk.stderr)
+            self.assertEqual(self._read_log(sudo_log), "")
+            slog_disk = self._read_log(systemctl_log)
+            self.assertIn("--user restart wechatbridge.service", slog_disk)
+            self.assertNotIn("wechatbridge@.service", slog_disk)
+            self.assertNotIn("wechatbridge-memory-snapshot.service", slog_disk)
+            os.remove(disk_unit)
+
+            # 3) Only bare template + snapshot on disk & no passwordless sudo in non-interactive shell:
+            #    must NOT hijack auto mode into user restart and must exit 0 cleanly without sudo systemctl restart.
+            for lf in (log_file, systemctl_log, sudo_log):
+                if os.path.exists(lf):
+                    os.remove(lf)
+            proc2 = subprocess.run(
+                ["bash", self.script_path],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                start_new_session=True,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertNotIn("systemctl", self._read_log(sudo_log))
+            self.assertNotIn("restart wechatbridge", self._read_log(systemctl_log))
+            self.assertIn("systemctl --user restart wechatbridge", proc2.stdout)
+            os.remove(bare_tpl)
+            os.remove(snap_unit)
+
+            # 4) Explicit --system without passwordless sudo in detached non-interactive mode: prints sudo/system hints (never --user).
+            proc_sys = subprocess.run(
+                ["bash", self.script_path, "--system"],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                start_new_session=True,
+            )
+            self.assertEqual(proc_sys.returncode, 0, proc_sys.stderr)
+            self.assertIn("sudo systemctl restart wechatbridge", proc_sys.stdout)
+            self.assertIn("sudo journalctl -u wechatbridge -f", proc_sys.stdout)
+            self.assertNotIn("--user", proc_sys.stdout)
+
+            # 5) Malicious WECHATBRIDGE_USER / WECHATBRIDGE_SERVICE rejected with exit 2 and zero command injection.
+            pwn_path = os.path.join(td, "pwn")
+            bad_env = env.copy()
+            bad_env["WECHATBRIDGE_USER"] = f"a; touch {pwn_path}"
+            proc_bad_user = subprocess.run(
+                ["bash", self.script_path],
+                env=bad_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                start_new_session=True,
+            )
+            self.assertEqual(proc_bad_user.returncode, 2)
+            self.assertFalse(os.path.exists(pwn_path), "command injection must not execute")
+
+            bad_svc_env = env.copy()
+            bad_svc_env["WECHATBRIDGE_SERVICE"] = "--evil-flag"
+            proc_bad_svc = subprocess.run(
+                ["bash", self.script_path, "--user"],
+                env=bad_svc_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                start_new_session=True,
+            )
+            self.assertEqual(proc_bad_svc.returncode, 2)
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
@@ -8917,6 +9067,71 @@ class TestV116SingleUserAndRefAndFallback(unittest.IsolatedAsyncioTestCase):
             uc.latest_version = old_latest
             uc._notified_update = old_flag
 
+    async def test_maybe_notify_admin_user_vs_system_systemd_copy(self):
+        from wechatbridge import update_check as uc
+        from wechatbridge.ilink import SendResult
+
+        cg_user = os.path.join(self._td, "cgroup_user")
+        cg_sys = os.path.join(self._td, "cgroup_sys")
+        cg_scope = os.path.join(self._td, "cgroup_scope")
+        cg_tmux_scope = os.path.join(self._td, "cgroup_tmux_scope")
+        with open(cg_user, "w", encoding="utf-8") as f:
+            f.write("0::/user.slice/user-1000.slice/user@1000.service/app.slice/wechatbridge.service\n")
+        with open(cg_sys, "w", encoding="utf-8") as f:
+            f.write("0::/system.slice/wechatbridge.service\n")
+        with open(cg_scope, "w", encoding="utf-8") as f:
+            f.write("0::/user.slice/user-1000.slice/session-2.scope\n")
+        with open(cg_tmux_scope, "w", encoding="utf-8") as f:
+            f.write("0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-1.scope\n")
+
+        xdg_dir = os.path.join(self._td, "xdg")
+        unit_dir = os.path.join(xdg_dir, "systemd", "user")
+        wants_dir = os.path.join(unit_dir, "default.target.wants")
+        os.makedirs(wants_dir, exist_ok=True)
+        unit_file = os.path.join(unit_dir, "wechatbridge.service")
+        bare_tpl = os.path.join(unit_dir, "wechatbridge@.service")
+        snap_unit = os.path.join(unit_dir, "wechatbridge-memory-snapshot.service")
+
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": xdg_dir}, clear=False), \
+             mock.patch("wechatbridge.update_check.os.geteuid", return_value=1000):
+            self.assertTrue(uc._is_user_systemd_service(cg_user))
+            self.assertFalse(uc._is_user_systemd_service(cg_scope))
+            # Foreground tmux/terminal .scope under user@1000.service without installed unit -> False
+            self.assertFalse(uc._is_user_systemd_service(cg_tmux_scope))
+            # Bare template and snapshot unit on disk must not count as installed main service
+            for p_aux in (bare_tpl, snap_unit):
+                with open(p_aux, "w", encoding="utf-8") as f:
+                    f.write("[Service]\nExecStart=%h/.local/bin/wechatbridge\n")
+            self.assertFalse(uc._is_user_systemd_service(cg_tmux_scope))
+            with open(unit_file, "w", encoding="utf-8") as f:
+                f.write("[Service]\nExecStart=%h/.local/bin/wechatbridge\n")
+            self.assertTrue(uc._is_user_systemd_service(cg_scope))
+            self.assertTrue(uc._is_user_systemd_service(cg_tmux_scope))
+            # System slice always stays system-wide even if user unit exists on disk
+            self.assertFalse(uc._is_user_systemd_service(cg_sys))
+
+        old_latest, old_flag = uc.latest_version, uc._notified_update
+        try:
+            for is_user, expected_cmd in (
+                (True, "pipx upgrade wechatbridge-cli && systemctl --user restart wechatbridge"),
+                (False, "pipx upgrade wechatbridge-cli && sudo systemctl restart wechatbridge"),
+            ):
+                uc.latest_version = "999.0.0"
+                uc._notified_update = False
+                sent = []
+
+                async def _send(text, _s=sent):
+                    _s.append(text)
+                    return SendResult.OK
+
+                with mock.patch.object(uc, "_is_user_systemd_service", return_value=is_user):
+                    await uc.maybe_notify_admin(_send)
+                self.assertEqual(len(sent), 1)
+                self.assertIn(expected_cmd, sent[0])
+        finally:
+            uc.latest_version = old_latest
+            uc._notified_update = old_flag
+
     def test_extract_ref_text_paths_and_sanitise(self):
         from wechatbridge.main import _extract_msg_parts
 
@@ -11455,6 +11670,29 @@ class TestV118DeployBackupScripts(unittest.TestCase):
                 bad_proc, bad_calls = self._run_pull_with_stubs(bad)
                 self.assertNotEqual(bad_proc.returncode, 0)
                 self.assertEqual(bad_calls, "")
+
+    def test_default_snapshot_script_and_backup_root_are_non_root_friendly(self):
+        fake_home = os.path.join(self.td.name, "userhome")
+        os.makedirs(fake_home, exist_ok=True)
+        bin_dir = os.path.join(self.td.name, "stubbin2")
+        os.makedirs(bin_dir, exist_ok=True)
+        log = os.path.join(self.td.name, "stub2.log")
+        for name in ("ssh", "rsync"):
+            p = os.path.join(bin_dir, name)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$0 $*\" >> {log!r}\nexit 0\n")
+            os.chmod(p, 0o700)
+        env = os.environ.copy()
+        for k in ("WECHATBRIDGE_DATA_ROOT", "WECHATBRIDGE_SNAPSHOT_SCRIPT", "WECHATBRIDGE_BACKUP_ROOT"):
+            env.pop(k, None)
+        env["HOME"] = fake_home
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        proc = subprocess.run(["bash", self.script, "tokyo:default"], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = read_text(log)
+        self.assertIn("python3 deploy/memory-snapshot.py --instance default", calls)
+        self.assertNotIn("/opt/wechatbridge", calls)
+        self.assertTrue(os.path.islink(os.path.join(fake_home, "wechatbridge-backups", "tokyo-default", "latest")))
 
 
 def read_text(path):

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily WeChatBridge persistent-memory snapshot (user)
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+Persistent=true
+Unit=wechatbridge-memory-snapshot.service
+
+[Install]
+WantedBy=timers.target

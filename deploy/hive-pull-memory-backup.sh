@@ -20,8 +20,8 @@ if [[ -n "${WECHATBRIDGE_DATA_ROOT:-}" ]]; then
 else
   REMOTE_DATA_ROOT_SET=0
 fi
-SNAPSHOT_SCRIPT="${WECHATBRIDGE_SNAPSHOT_SCRIPT:-/opt/wechatbridge/deploy/memory-snapshot.py}"
-BACKUP_ROOT="${WECHATBRIDGE_BACKUP_ROOT:-/backup/wechatbridge}"
+SNAPSHOT_SCRIPT="${WECHATBRIDGE_SNAPSHOT_SCRIPT:-deploy/memory-snapshot.py}"
+BACKUP_ROOT="${WECHATBRIDGE_BACKUP_ROOT:-${HOME:-/tmp}/wechatbridge-backups}"
 KEEP_N="${WECHATBRIDGE_KEEP_N:-14}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 VERIFY_RESTORE=0

@@ -178,12 +178,26 @@ wechatbridge
 
 ## 部署与运维
 
-日常升级可执行 `pipx upgrade wechatbridge-cli && sudo systemctl restart wechatbridge`，或直接运行一键升级脚本 `curl -fsSL https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/update.sh | sudo bash`。升级不会改动 `~/.local/share/wechatbridge/<实例名>/` 下的登录态与历史数据。
+日常升级无需 `root` 或 `sudo`，直接执行 `pipx upgrade wechatbridge-cli && systemctl --user restart wechatbridge`，或运行一键升级脚本 `curl -fsSL https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/update.sh | bash`（系统级服务可传 `bash -s -- --system`）。升级不会改动 `~/.local/share/wechatbridge/<实例名>/` 下的登录态与历史数据。
 
 <details>
 <summary><b>Linux (systemd)、macOS (launchd) 与 Windows 后台自启指南</b></summary>
 
-**Linux（`systemd` 单实例与多微信号多开）**：
+**Linux（推荐：`systemd --user` 用户级自启，免 `root` / 免 `sudo`）**：
+
+```bash
+mkdir -p ~/.config/systemd/user
+curl -fsSL -o ~/.config/systemd/user/wechatbridge.service \
+  https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/user/wechatbridge.service
+curl -fsSL -o ~/.config/systemd/user/wechatbridge@.service \
+  https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/user/wechatbridge@.service
+
+systemctl --user daemon-reload
+systemctl --user enable --now wechatbridge        # 多开示例：wechatbridge@bot2（读取 ~/.config/wechatbridge/bot2.env）
+loginctl enable-linger "$USER"                    # 可选：退出 SSH 后继续保持后台常驻
+```
+
+**Linux（可选：`/etc/systemd/system/` 系统级多用户隔离部署）**：
 
 ```bash
 sudo curl -fsSL -o /etc/systemd/system/wechatbridge.service \
@@ -193,10 +207,10 @@ sudo curl -fsSL -o /etc/systemd/system/wechatbridge@.service \
 
 sudo -u wechatbridge pipx install wechatbridge-cli
 sudo systemctl daemon-reload
-sudo systemctl enable --now wechatbridge        # 多开示例：wechatbridge@bot2（读取 ~/.config/wechatbridge/bot2.env）
+sudo systemctl enable --now wechatbridge          # 多开示例：wechatbridge@bot2
 ```
 
-服务模板默认带有 `MemoryHigh=450M` 和 `MemoryMax=512M` 内存保护，适配 1 GB 内存云主机；若主机内存在 2 GB 以上，可在 `/etc/systemd/system/wechatbridge.service.d/memory.conf`（或 `wechatbridge@bot2.service.d/memory.conf`）中按需调高限额。
+服务模板默认带有 `MemoryHigh=450M` 和 `MemoryMax=512M` 内存保护，适配 1 GB 内存云主机；若主机内存在 2 GB 以上，可在 `~/.config/systemd/user/wechatbridge.service.d/memory.conf`（系统级为 `/etc/systemd/system/wechatbridge.service.d/memory.conf`）中按需调高限额。
 
 **macOS 与 Windows**：macOS 可将 [`deploy/wechatbridge.plist`](deploy/wechatbridge.plist) 下载到 `~/Library/LaunchAgents/com.wechatbridge.plist`，按实际 `pipx` 路径修改 `ProgramArguments` 与 `EnvironmentVariables` 下的 `PATH` 后执行 `launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist`。Windows 请参考 [`deploy/wechatbridge-windows.md`](deploy/wechatbridge-windows.md)。
 

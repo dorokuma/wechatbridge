@@ -5,6 +5,20 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.22.1] - 2026-12-10
+
+### Added
+
+- **免 `root` / 免 `sudo` 用户级 `systemd --user` 部署与自适应升级**：
+  - 新增 `deploy/user/wechatbridge.service`、`deploy/user/wechatbridge@.service`、`deploy/user/wechatbridge-memory-snapshot.service` 与 `deploy/user/wechatbridge-memory-snapshot.timer` 用户级单元模板（去除系统级专用 `User=` 与 `network-online.target`，使用 `WantedBy=default.target` / `timers.target`，保留 `450M`/`512M` 内存限额）；原有 `deploy/*.service` 保留用于系统级多用户隔离部署。
+  - `deploy/update.sh` 支持普通用户直接 `bash deploy/update.sh` 免 `sudo` 升级并新增 `--user` / `--system` 参数：新增 `TARGET_USER` / `WECHATBRIDGE_SERVICE` 白名单校验并以 `pwd` / `getent` 替代 `eval` 主目录解析；非 root 执行时自动补齐 `XDG_RUNTIME_DIR`、统一过滤裸模板 `*@.service`、快照/备份单元与 `not-found` 失效单元，命中用户级服务或指定 `--user` 时全程零 `sudo` 重启并输出 `journalctl --user` 指引；兼容 `curl ... | bash -s -- --system` 管道交互终端判定，无免密 `sudo` 且不可交互时按实际用户级/系统级模式输出对应手动重启指引并以退出码 `0` 正常结束。
+  - `wechatbridge/update_check.py` 新增 `_is_user_systemd_service()` 检测（精确识别 `/user.slice/` 下的非 `user@` 叶子 `.service` 避免误命中前台 `.scope` 会话，或回退扫描非 root 用户安装的有效用户级主服务单元），用户级服务下推送 `pipx upgrade wechatbridge-cli && systemctl --user restart wechatbridge` 升级通知。
+
+### Changed
+
+- **记忆拉取备份脚本默认路径去 `root` 化**：`deploy/hive-pull-memory-backup.sh` 默认 `SNAPSHOT_SCRIPT` 与 `BACKUP_ROOT` 调整为普通用户友好的 `deploy/memory-snapshot.py`（相对远端 `$HOME`）与 `${HOME:-/tmp}/wechatbridge-backups`（保留 `WECHATBRIDGE_SNAPSHOT_SCRIPT` 与 `WECHATBRIDGE_BACKUP_ROOT` 环境变量覆盖）。
+- **双语 README 与贡献指南更新**：`README.md`、`README.zh-CN.md` 与 `CONTRIBUTING.md` 优先给出免 `root` / 免 `sudo` 的 `systemd --user` 自启与升级指南，同时保留 `/etc/systemd/system/` 多用户隔离方案。
+
 ## [1.22.0] - 2026-12-09
 
 ### Added

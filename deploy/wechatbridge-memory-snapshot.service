@@ -1,3 +1,5 @@
+# System-wide snapshot unit for dedicated service accounts (/etc/systemd/system/).
+# For single-user rootless setups, prefer deploy/user/wechatbridge-memory-snapshot.service with `systemctl --user`.
 [Unit]
 Description=WeChatBridge persistent-memory online snapshot (all instances)
 After=network-online.target
