@@ -178,12 +178,26 @@ WeChatBridge loads the first `.env` file found in this order (without overriding
 
 ## Deployment
 
-Upgrade an existing installation with `pipx upgrade wechatbridge-cli && sudo systemctl restart wechatbridge` (or run `curl -fsSL https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/update.sh | sudo bash`). User data under `~/.local/share/wechatbridge/<instance>/` stays intact across upgrades.
+Upgrade an existing installation without `root` or `sudo` using `pipx upgrade wechatbridge-cli && systemctl --user restart wechatbridge`, or run `curl -fsSL https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/update.sh | bash` (use `bash -s -- --system` for system-wide units). User data under `~/.local/share/wechatbridge/<instance>/` stays intact across upgrades.
 
 <details>
 <summary><b>Linux (systemd), macOS (launchd), and Windows Background Service Setup</b></summary>
 
-**Linux (`systemd` single or multi-instance)**:
+**Linux (`systemd --user`, recommended, no `root` or `sudo` needed)**:
+
+```bash
+mkdir -p ~/.config/systemd/user
+curl -fsSL -o ~/.config/systemd/user/wechatbridge.service \
+  https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/user/wechatbridge.service
+curl -fsSL -o ~/.config/systemd/user/wechatbridge@.service \
+  https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/user/wechatbridge@.service
+
+systemctl --user daemon-reload
+systemctl --user enable --now wechatbridge        # or wechatbridge@bot2 (reads ~/.config/wechatbridge/bot2.env)
+loginctl enable-linger "$USER"                    # optional: keep running after SSH logout
+```
+
+**Linux (optional `/etc/systemd/system/` multi-user isolated service)**:
 
 ```bash
 sudo curl -fsSL -o /etc/systemd/system/wechatbridge.service \
@@ -193,10 +207,10 @@ sudo curl -fsSL -o /etc/systemd/system/wechatbridge@.service \
 
 sudo -u wechatbridge pipx install wechatbridge-cli
 sudo systemctl daemon-reload
-sudo systemctl enable --now wechatbridge        # or wechatbridge@bot2 (reads ~/.config/wechatbridge/bot2.env)
+sudo systemctl enable --now wechatbridge          # or wechatbridge@bot2
 ```
 
-Both unit templates include `MemoryHigh=450M` and `MemoryMax=512M` for `1 GB` Linux VPS hosts. On `2 GB+` hosts, raise the limit with a drop-in file at `/etc/systemd/system/wechatbridge.service.d/memory.conf` (or `wechatbridge@bot2.service.d/memory.conf`).
+All unit templates include `MemoryHigh=450M` and `MemoryMax=512M` for `1 GB` Linux VPS hosts. On `2 GB+` hosts, raise the limit with a drop-in file at `~/.config/systemd/user/wechatbridge.service.d/memory.conf` (or `/etc/systemd/system/wechatbridge.service.d/memory.conf` for system units).
 
 **macOS & Windows**: On macOS, download [`deploy/wechatbridge.plist`](https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/wechatbridge.plist) to `~/Library/LaunchAgents/com.wechatbridge.plist`, update `ProgramArguments` and `PATH` under `EnvironmentVariables` to your `pipx` path, and run `launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist`. On Windows, follow [`deploy/wechatbridge-windows.md`](https://github.com/dorokuma/wechatbridge/blob/main/deploy/wechatbridge-windows.md).
 

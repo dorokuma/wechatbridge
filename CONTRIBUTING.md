@@ -114,16 +114,18 @@ If the trusted publisher or GitHub environment ever needs to be recreated:
 
 ### Recommended upgrade path for users (document in CHANGELOG if breaking)
 
-```bash
-pipx upgrade wechatbridge-cli && sudo systemctl restart wechatbridge
-```
-
-Or via the deploy script:
+User-level `systemd --user` setup (recommended, no `root` or `sudo` needed):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/update.sh | sudo bash
+pipx upgrade wechatbridge-cli && systemctl --user restart wechatbridge
 ```
 
-If the service runs as a dedicated system user (e.g. `wechatbridge`), set `WECHATBRIDGE_USER` so the script upgrades that user's pipx installation.
+Or via the deploy script (auto-detects `systemd --user` vs. system units; supports `--user` and `--system`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/update.sh | bash
+```
+
+For optional system-wide `/etc/systemd/system/` setups running under a dedicated service user (e.g. `wechatbridge`), pass `--system` or set `WECHATBRIDGE_USER=wechatbridge` so the script upgrades that user's pipx installation.
 
 If the release contains breaking changes, write a clear **Migration** subsection in the CHANGELOG entry.

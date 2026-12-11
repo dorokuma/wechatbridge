@@ -1,0 +1,11 @@
+[Unit]
+Description=WeChatBridge persistent-memory online snapshot (all user instances)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# User-level snapshot unit (~/.config/systemd/user/wechatbridge-memory-snapshot.service).
+# Runs automatically as the current user without User= or root privileges.
+ExecStart=/usr/bin/python3 %h/deploy/memory-snapshot.py --all
+Nice=10
+IOSchedulingClass=idle

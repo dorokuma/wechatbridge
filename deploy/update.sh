@@ -1,9 +1,53 @@
 #!/usr/bin/env bash
 # WeChatBridge upgrade script
-# Usage: sudo bash deploy/update.sh
-#        WECHATBRIDGE_USER=wechatbridge      # target system user (default: current user)
-#        WECHATBRIDGE_SERVICE=wechatbridge    # service name to restart (default: auto-detect)
+# Usage: bash deploy/update.sh [--user | --system]
+#        WECHATBRIDGE_USER=<user>            # target system user (optional, for --system)
+#        WECHATBRIDGE_SERVICE=wechatbridge   # service name to restart (default: auto-detect)
 set -euo pipefail
+
+SERVICE_SCOPE="auto"
+
+usage() {
+    cat <<'EOF'
+Usage: bash deploy/update.sh [--user | --system]
+  --user      Restart user-level systemd units via `systemctl --user` (no sudo)
+  --system    Restart system-level systemd units via `systemctl` / `sudo systemctl`
+  -h, --help  Show this help message
+
+Environment variables:
+  WECHATBRIDGE_SERVICE  Specific service unit to restart (default: auto-detect)
+  WECHATBRIDGE_USER     Target system user for pipx upgrade in --system mode
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --user)
+            if [ "$SERVICE_SCOPE" = "system" ]; then
+                echo "ERROR: cannot combine --user and --system." >&2
+                exit 2
+            fi
+            SERVICE_SCOPE="user"
+            shift
+            ;;
+        --system)
+            if [ "$SERVICE_SCOPE" = "user" ]; then
+                echo "ERROR: cannot combine --user and --system." >&2
+                exit 2
+            fi
+            SERVICE_SCOPE="system"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown option '$1'. Run with --help for usage." >&2
+            exit 2
+            ;;
+    esac
+done
 
 # --- Helper: run a command as the target user ---
 run_as_target() {
@@ -27,18 +71,32 @@ if ! command -v pipx &>/dev/null; then
     exit 1
 fi
 
+CURRENT_UID="$(id -u)"
+if [ "$CURRENT_UID" -ne 0 ] && [ "$SERVICE_SCOPE" != "system" ]; then
+    if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$CURRENT_UID" ]; then
+        export XDG_RUNTIME_DIR="/run/user/$CURRENT_UID"
+    fi
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    fi
+fi
+
 # --- Determine target user ---
-# Default: current user. When run as root (e.g. via sudo) and a dedicated
-# 'wechatbridge' system user exists, default to that user instead — upgrading
-# root's pipx copy would not affect the service.
+# Default: current user. When run as root (e.g. via sudo) in auto/--system mode
+# and a dedicated 'wechatbridge' system user exists, default to that user instead.
 if [ -n "${WECHATBRIDGE_USER:-}" ]; then
     TARGET_USER="$WECHATBRIDGE_USER"
-elif [ "$(id -u)" -eq 0 ] && id wechatbridge &>/dev/null; then
+elif [ "$SERVICE_SCOPE" != "user" ] && [ "$CURRENT_UID" -eq 0 ] && id wechatbridge &>/dev/null; then
     TARGET_USER="wechatbridge"
 else
     TARGET_USER="$(whoami)"
 fi
 CURRENT_USER="$(whoami)"
+
+if [ "$SERVICE_SCOPE" = "user" ] && [ "$CURRENT_USER" != "$TARGET_USER" ]; then
+    echo "ERROR: --user cannot be combined with WECHATBRIDGE_USER='$TARGET_USER' (current user: '$CURRENT_USER')." >&2
+    exit 2
+fi
 
 echo "Target user: $TARGET_USER"
 if [ "$CURRENT_USER" != "$TARGET_USER" ]; then
@@ -47,7 +105,7 @@ fi
 
 # --- Helper: report the recorded install source of wechatbridge-cli ---
 # wechatbridge-cli may have been installed from a local path
-# (e.g. `pipx install /root/wechatbridge`); pipx then records that path as
+# (e.g. `pipx install /home/alice/wechatbridge`); pipx then records that path as
 # package_or_url and `pipx upgrade` is a no-op for it — local-path installs
 # must be refreshed by `git pull` in the source dir followed by
 # `pipx upgrade` (NOT `reinstall`, which would wipe runpip deps like PyYAML).
@@ -142,38 +200,117 @@ fi
 
 # --- Print new version ---
 echo "---"
-if [ "$CURRENT_USER" != "$TARGET_USER" ]; then
-    sudo -u "$TARGET_USER" -H wechatbridge --version 2>/dev/null || echo "(could not determine version)"
-else
-    wechatbridge --version 2>/dev/null || echo "(could not determine version)"
-fi
+run_as_target wechatbridge --version 2>/dev/null || echo "(could not determine version)"
 echo "---"
 
-# --- Restart systemd services ---
-if command -v systemctl &>/dev/null; then
-    SUDO_CMD=""
-    if [ "$(id -u)" -ne 0 ]; then
-        SUDO_CMD="sudo"
-        echo "Not running as root, will use sudo for systemctl."
-    fi
+# --- Helpers for systemd unit discovery ---
+extract_unit_names() {
+    awk '{
+        u = ($1 == "●" || $1 == "*") ? $2 : $1
+        if (u ~ /^wechatbridge.*\.service$/ && u !~ /@\.service$/) print u
+    }' | sort -u
+}
 
-    # If a specific service was requested, restart only that
+user_systemd_dir() {
+    if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        printf '%s/systemd/user\n' "$XDG_CONFIG_HOME"
+    elif [ -n "${HOME:-}" ]; then
+        printf '%s/.config/systemd/user\n' "$HOME"
+    fi
+}
+
+has_user_unit_files() {
+    local udir
+    udir="$(user_systemd_dir)"
+    [ -n "$udir" ] && compgen -G "$udir/wechatbridge*.service" >/dev/null 2>&1
+}
+
+has_system_unit_files() {
+    compgen -G "/etc/systemd/system/wechatbridge*.service" >/dev/null 2>&1 || \
+    compgen -G "/lib/systemd/system/wechatbridge*.service" >/dev/null 2>&1 || \
+    compgen -G "/usr/lib/systemd/system/wechatbridge*.service" >/dev/null 2>&1
+}
+
+restart_units_with() {
+    local mode_label="$1"
+    shift
+    local -a ctl_cmd=("$@")
     if [ -n "${WECHATBRIDGE_SERVICE:-}" ]; then
-        echo "Restarting service '$WECHATBRIDGE_SERVICE'..."
-        $SUDO_CMD systemctl restart "$WECHATBRIDGE_SERVICE" || echo "  (service not found, skipping)"
+        echo "Restarting ${mode_label}service '$WECHATBRIDGE_SERVICE'..."
+        "${ctl_cmd[@]}" restart "$WECHATBRIDGE_SERVICE" || echo "  (service not found, skipping)"
     else
-        # Restart every wechatbridge unit that exists (plain service, template
-        # instances wechatbridge@*.service, and legacy names like
-        # wechatbridge2.service) — enumerate loaded units instead of guessing.
-        echo "Looking for wechatbridge*.service units..."
-        mapfile -t UNITS < <($SUDO_CMD systemctl list-units --all 'wechatbridge*.service' --no-legend 2>/dev/null | awk '{print $1}' | sort -u || true)
-        if [ ${#UNITS[@]} -gt 0 ]; then
-            for svc in "${UNITS[@]}"; do
+        echo "Looking for ${mode_label}wechatbridge*.service units..."
+        local -a units=()
+        mapfile -t units < <("${ctl_cmd[@]}" list-units --all 'wechatbridge*.service' --no-legend 2>/dev/null | extract_unit_names || true)
+        if [ "$mode_label" = "user " ] && [ ${#units[@]} -eq 0 ]; then
+            local udir f base
+            udir="$(user_systemd_dir)"
+            if [ -n "$udir" ] && [ -d "$udir" ]; then
+                for f in "$udir"/wechatbridge*.service "$udir"/default.target.wants/wechatbridge@*.service; do
+                    [ -e "$f" ] || [ -L "$f" ] || continue
+                    base="$(basename "$f")"
+                    case "$base" in
+                        *@.service|*snapshot*.service) ;;
+                        *) units+=("$base") ;;
+                    esac
+                done
+                if [ ${#units[@]} -gt 1 ]; then
+                    mapfile -t units < <(printf '%s\n' "${units[@]}" | sort -u)
+                fi
+            fi
+        fi
+        if [ ${#units[@]} -gt 0 ]; then
+            local svc
+            for svc in "${units[@]}"; do
                 echo "Restarting $svc..."
-                $SUDO_CMD systemctl restart "$svc" || echo "  (failed to restart $svc)"
+                "${ctl_cmd[@]}" restart "$svc" || echo "  (failed to restart $svc)"
             done
         else
-            echo "  No wechatbridge*.service units found."
+            echo "  No ${mode_label}wechatbridge*.service units found."
+        fi
+    fi
+}
+
+# --- Restart systemd services ---
+LOG_HINT="journalctl --user -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
+
+if command -v systemctl &>/dev/null; then
+    USE_USER_SYSTEMD=0
+    if [ "$SERVICE_SCOPE" = "user" ]; then
+        USE_USER_SYSTEMD=1
+    elif [ "$SERVICE_SCOPE" = "auto" ] && [ "$CURRENT_UID" -ne 0 ] && [ "$CURRENT_USER" = "$TARGET_USER" ]; then
+        mapfile -t _PROBED_USER_UNITS < <(systemctl --user list-units --all 'wechatbridge*.service' --no-legend 2>/dev/null | extract_unit_names || true)
+        if [ ${#_PROBED_USER_UNITS[@]} -gt 0 ] || has_user_unit_files; then
+            USE_USER_SYSTEMD=1
+        fi
+    fi
+
+    if [ "$USE_USER_SYSTEMD" -eq 1 ]; then
+        restart_units_with "user " systemctl --user
+        LOG_HINT="journalctl --user -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
+    elif [ "$CURRENT_UID" -eq 0 ]; then
+        restart_units_with "" systemctl
+        LOG_HINT="journalctl -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
+    else
+        CAN_SUDO_SYSTEM=0
+        if command -v sudo &>/dev/null; then
+            if sudo -n true 2>/dev/null; then
+                CAN_SUDO_SYSTEM=1
+            elif [ -t 0 ] && { [ "$SERVICE_SCOPE" = "system" ] || has_system_unit_files; }; then
+                CAN_SUDO_SYSTEM=1
+            fi
+        fi
+
+        if [ "$CAN_SUDO_SYSTEM" -eq 1 ]; then
+            echo "Not running as root, will use sudo for system systemctl."
+            restart_units_with "" sudo systemctl
+            LOG_HINT="sudo journalctl -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
+        else
+            echo "No user systemd unit found and passwordless sudo is unavailable; skipping automatic service restart."
+            echo "If WeChatBridge is running, restart it manually:"
+            echo "  systemctl --user restart ${WECHATBRIDGE_SERVICE:-wechatbridge}"
+            echo "  (or restart your foreground wechatbridge process)"
+            LOG_HINT="journalctl --user -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
         fi
     fi
 else
@@ -185,6 +322,6 @@ fi
 echo ""
 echo "=== WeChatBridge upgrade complete ==="
 echo "To watch logs:"
-echo "  sudo journalctl -u wechatbridge -f"
+echo "  $LOG_HINT"
 echo ""
 echo "For multi-instance setups, replace 'wechatbridge' with the specific service name."

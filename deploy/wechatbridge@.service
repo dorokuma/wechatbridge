@@ -1,3 +1,5 @@
+# System-wide template for multi-user isolated deployments (/etc/systemd/system/).
+# For single-user rootless setups, prefer deploy/user/wechatbridge@.service with `systemctl --user`.
 [Unit]
 Description=WeChat Bridge Service (instance %i)
 After=network-online.target

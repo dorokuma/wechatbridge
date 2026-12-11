@@ -5,6 +5,8 @@ Periodically check PyPI for new versions and notify admin users via WeChat.
 
 import asyncio
 import logging
+import os
+from pathlib import Path
 import re
 
 _LEADING_DIGITS_RE = re.compile(r"\d+")
@@ -140,6 +142,36 @@ def format_update_hint() -> str:
 # Admin notification
 # ---------------------------------------------------------------------------
 
+def _is_user_systemd_service(cgroup_path: str = "/proc/self/cgroup") -> bool:
+    """Return True when running inside or configured for a user-level systemd unit."""
+    try:
+        content = Path(cgroup_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        content = ""
+
+    for raw_line in content.splitlines():
+        parts = raw_line.split(":", 2)
+        if len(parts) == 3 and parts[1] not in ("", "name=systemd"):
+            continue
+        cg = parts[2].strip() if len(parts) == 3 else raw_line.strip()
+        if "/user.slice/" in cg and ".service" in cg:
+            return True
+        if "/system.slice/" in cg and ".service" in cg:
+            return False
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else 0
+    if euid == 0:
+        return False
+
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base_cfg = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+    unit_dir = base_cfg / "systemd" / "user"
+    try:
+        return any(unit_dir.glob("wechatbridge*.service"))
+    except OSError:
+        return False
+
+
 async def maybe_notify_admin(send, from_user: str = "") -> None:
     """If an update is available, notify the (single) owner once per process.
 
@@ -163,11 +195,16 @@ async def maybe_notify_admin(send, from_user: str = "") -> None:
     # Mark as notified immediately to prevent concurrent duplicates
     _notified_update = True
 
+    restart_cmd = (
+        "systemctl --user restart wechatbridge"
+        if _is_user_systemd_service()
+        else "sudo systemctl restart wechatbridge"
+    )
     text = format_info(
         "wechatbridge 有新版本",
         f"当前 `{__version__}` → 最新 `{latest_version}`\n\n"
         f"更新方法：\n"
-        f"`pipx upgrade wechatbridge-cli && sudo systemctl restart wechatbridge`\n\n"
+        f"`pipx upgrade wechatbridge-cli && {restart_cmd}`\n\n"
         f"更新内容：{RELEASES_URL}",
     )
 
