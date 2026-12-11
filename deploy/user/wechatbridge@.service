@@ -1,7 +1,5 @@
 [Unit]
 Description=WeChat Bridge Service (user instance %i)
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple

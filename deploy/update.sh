@@ -81,7 +81,7 @@ if [ "$CURRENT_UID" -ne 0 ] && [ "$SERVICE_SCOPE" != "system" ]; then
     fi
 fi
 
-# --- Determine target user ---
+# --- Determine & validate target user and service name ---
 # Default: current user. When run as root (e.g. via sudo) in auto/--system mode
 # and a dedicated 'wechatbridge' system user exists, default to that user instead.
 if [ -n "${WECHATBRIDGE_USER:-}" ]; then
@@ -93,6 +93,16 @@ else
 fi
 CURRENT_USER="$(whoami)"
 
+if [[ ! "$TARGET_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*[$]?$ ]]; then
+    echo "ERROR: invalid target username '$TARGET_USER'." >&2
+    exit 2
+fi
+
+if [ -n "${WECHATBRIDGE_SERVICE:-}" ] && [[ ! "$WECHATBRIDGE_SERVICE" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]*$ ]]; then
+    echo "ERROR: invalid WECHATBRIDGE_SERVICE '$WECHATBRIDGE_SERVICE'." >&2
+    exit 2
+fi
+
 if [ "$SERVICE_SCOPE" = "user" ] && [ "$CURRENT_USER" != "$TARGET_USER" ]; then
     echo "ERROR: --user cannot be combined with WECHATBRIDGE_USER='$TARGET_USER' (current user: '$CURRENT_USER')." >&2
     exit 2
@@ -102,6 +112,17 @@ echo "Target user: $TARGET_USER"
 if [ "$CURRENT_USER" != "$TARGET_USER" ]; then
     echo "(pipx will run as '$TARGET_USER'; override with WECHATBRIDGE_USER=<user>)"
 fi
+
+# --- Helper: resolve target user's home directory via passwd database ---
+resolve_target_home() {
+    if [ "$CURRENT_USER" = "$TARGET_USER" ] && [ -n "${HOME:-}" ]; then
+        printf '%s\n' "$HOME"
+        return 0
+    fi
+    python3 -c 'import pwd, sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$TARGET_USER" 2>/dev/null \
+        || getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 \
+        || true
+}
 
 # --- Helper: report the recorded install source of wechatbridge-cli ---
 # wechatbridge-cli may have been installed from a local path
@@ -132,7 +153,7 @@ except Exception:
     fi
     # Fallback: read pipx_metadata.json directly as the target user.
     local target_home
-    target_home="$(eval echo "~${TARGET_USER}" 2>/dev/null || true)"
+    target_home="$(resolve_target_home)"
     for meta_file in \
         "${PIPX_HOME:+$PIPX_HOME/venvs/wechatbridge-cli/pipx_metadata.json}" \
         "${target_home:+$target_home/.local/share/pipx/venvs/wechatbridge-cli/pipx_metadata.json}" \
@@ -204,11 +225,34 @@ run_as_target wechatbridge --version 2>/dev/null || echo "(could not determine v
 echo "---"
 
 # --- Helpers for systemd unit discovery ---
+# Excludes bare @.service templates, oneshot snapshot/backup units, and not-found phantom units.
 extract_unit_names() {
     awk '{
         u = ($1 == "●" || $1 == "*") ? $2 : $1
-        if (u ~ /^wechatbridge.*\.service$/ && u !~ /@\.service$/) print u
+        load = ($1 == "●" || $1 == "*") ? $3 : $2
+        if (u ~ /^wechatbridge.*\.service$/ && u !~ /@\.service$/ && u !~ /(snapshot|memory-backup).*\.service$/ && load != "not-found") {
+            print u
+        }
     }' | sort -u
+}
+
+list_disk_service_units() {
+    local unit_dir="$1"
+    local wants_subdir="${2:-}"
+    [ -n "$unit_dir" ] && [ -d "$unit_dir" ] || return 0
+    local f base
+    local -a found=()
+    for f in "$unit_dir"/wechatbridge*.service ${wants_subdir:+"$unit_dir/$wants_subdir"/wechatbridge*.service}; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        base="$(basename "$f")"
+        case "$base" in
+            *@.service|*snapshot*.service|*memory-backup*.service) ;;
+            wechatbridge*.service) found+=("$base") ;;
+        esac
+    done
+    if [ ${#found[@]} -gt 0 ]; then
+        printf '%s\n' "${found[@]}" | sort -u
+    fi
 }
 
 user_systemd_dir() {
@@ -222,13 +266,27 @@ user_systemd_dir() {
 has_user_unit_files() {
     local udir
     udir="$(user_systemd_dir)"
-    [ -n "$udir" ] && compgen -G "$udir/wechatbridge*.service" >/dev/null 2>&1
+    [ -n "$udir" ] && [ -n "$(list_disk_service_units "$udir" "default.target.wants")" ]
+}
+
+list_system_disk_units() {
+    {
+        list_disk_service_units "/etc/systemd/system" "multi-user.target.wants"
+        list_disk_service_units "/lib/systemd/system" "multi-user.target.wants"
+        list_disk_service_units "/usr/lib/systemd/system" "multi-user.target.wants"
+    } | sort -u
 }
 
 has_system_unit_files() {
-    compgen -G "/etc/systemd/system/wechatbridge*.service" >/dev/null 2>&1 || \
-    compgen -G "/lib/systemd/system/wechatbridge*.service" >/dev/null 2>&1 || \
-    compgen -G "/usr/lib/systemd/system/wechatbridge*.service" >/dev/null 2>&1
+    [ -n "$(list_system_disk_units)" ]
+}
+
+# Supports `curl ... | bash -s -- --system` where stdin (fd 0) is a pipe while
+# stdout (fd 1) or the process's controlling /dev/tty is still interactive.
+# Note: /dev/tty is mode 0666 even without a controlling terminal, so opening it
+# in a subshell verifies an actual controlling TTY exists (ENXIO when detached).
+is_interactive_tty() {
+    [ -t 0 ] || [ -t 1 ] || { [ -r /dev/tty ] && ( : </dev/tty ) 2>/dev/null; }
 }
 
 restart_units_with() {
@@ -242,21 +300,15 @@ restart_units_with() {
         echo "Looking for ${mode_label}wechatbridge*.service units..."
         local -a units=()
         mapfile -t units < <("${ctl_cmd[@]}" list-units --all 'wechatbridge*.service' --no-legend 2>/dev/null | extract_unit_names || true)
-        if [ "$mode_label" = "user " ] && [ ${#units[@]} -eq 0 ]; then
-            local udir f base
-            udir="$(user_systemd_dir)"
-            if [ -n "$udir" ] && [ -d "$udir" ]; then
-                for f in "$udir"/wechatbridge*.service "$udir"/default.target.wants/wechatbridge@*.service; do
-                    [ -e "$f" ] || [ -L "$f" ] || continue
-                    base="$(basename "$f")"
-                    case "$base" in
-                        *@.service|*snapshot*.service) ;;
-                        *) units+=("$base") ;;
-                    esac
-                done
-                if [ ${#units[@]} -gt 1 ]; then
-                    mapfile -t units < <(printf '%s\n' "${units[@]}" | sort -u)
+        if [ ${#units[@]} -eq 0 ]; then
+            if [ "$mode_label" = "user " ]; then
+                local udir
+                udir="$(user_systemd_dir)"
+                if [ -n "$udir" ]; then
+                    mapfile -t units < <(list_disk_service_units "$udir" "default.target.wants")
                 fi
+            else
+                mapfile -t units < <(list_system_disk_units)
             fi
         fi
         if [ ${#units[@]} -gt 0 ]; then
@@ -272,7 +324,11 @@ restart_units_with() {
 }
 
 # --- Restart systemd services ---
-LOG_HINT="journalctl --user -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
+if [ "$SERVICE_SCOPE" = "system" ] || [ "$CURRENT_USER" != "$TARGET_USER" ]; then
+    LOG_HINT="sudo journalctl -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
+else
+    LOG_HINT="journalctl --user -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
+fi
 
 if command -v systemctl &>/dev/null; then
     USE_USER_SYSTEMD=0
@@ -296,7 +352,7 @@ if command -v systemctl &>/dev/null; then
         if command -v sudo &>/dev/null; then
             if sudo -n true 2>/dev/null; then
                 CAN_SUDO_SYSTEM=1
-            elif [ -t 0 ] && { [ "$SERVICE_SCOPE" = "system" ] || has_system_unit_files; }; then
+            elif is_interactive_tty && { [ "$SERVICE_SCOPE" = "system" ] || has_system_unit_files; }; then
                 CAN_SUDO_SYSTEM=1
             fi
         fi
@@ -304,6 +360,11 @@ if command -v systemctl &>/dev/null; then
         if [ "$CAN_SUDO_SYSTEM" -eq 1 ]; then
             echo "Not running as root, will use sudo for system systemctl."
             restart_units_with "" sudo systemctl
+            LOG_HINT="sudo journalctl -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
+        elif [ "$SERVICE_SCOPE" = "system" ] || [ "$CURRENT_USER" != "$TARGET_USER" ] || has_system_unit_files; then
+            echo "Passwordless sudo is unavailable in non-interactive mode; skipping automatic system service restart."
+            echo "Restart the system service manually:"
+            echo "  sudo systemctl restart ${WECHATBRIDGE_SERVICE:-wechatbridge}"
             LOG_HINT="sudo journalctl -u ${WECHATBRIDGE_SERVICE:-wechatbridge} -f"
         else
             echo "No user systemd unit found and passwordless sudo is unavailable; skipping automatic service restart."

@@ -10,9 +10,9 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 ### Added
 
 - **免 `root` / 免 `sudo` 用户级 `systemd --user` 部署与自适应升级**：
-  - 新增 `deploy/user/wechatbridge.service`、`deploy/user/wechatbridge@.service`、`deploy/user/wechatbridge-memory-snapshot.service` 与 `deploy/user/wechatbridge-memory-snapshot.timer` 用户级单元模板（去除系统级专用 `User=`，使用 `WantedBy=default.target` / `timers.target`，保留 `450M`/`512M` 内存限额）；原有 `deploy/*.service` 保留用于系统级多用户隔离部署。
-  - `deploy/update.sh` 支持普通用户直接 `bash deploy/update.sh` 免 `sudo` 升级并新增 `--user` / `--system` 参数：非 root 执行时自动补齐 `XDG_RUNTIME_DIR` 并优先探测 `systemctl --user` 或 `~/.config/systemd/user/wechatbridge*.service`，命中或指定 `--user` 时全程零 `sudo` 重启用户级服务并输出 `journalctl --user -u wechatbridge -f` 指引；未命中且无免密 `sudo` 时温和提示手动重启并以退出码 `0` 正常结束。
-  - `wechatbridge/update_check.py` 新增 `_is_user_systemd_service()` 检测（识别 `/user.slice/` + `.service` cgroup 或非 root 用户安装的 `~/.config/systemd/user/wechatbridge*.service`），用户级服务下推送 `pipx upgrade wechatbridge-cli && systemctl --user restart wechatbridge` 升级通知。
+  - 新增 `deploy/user/wechatbridge.service`、`deploy/user/wechatbridge@.service`、`deploy/user/wechatbridge-memory-snapshot.service` 与 `deploy/user/wechatbridge-memory-snapshot.timer` 用户级单元模板（去除系统级专用 `User=` 与 `network-online.target`，使用 `WantedBy=default.target` / `timers.target`，保留 `450M`/`512M` 内存限额）；原有 `deploy/*.service` 保留用于系统级多用户隔离部署。
+  - `deploy/update.sh` 支持普通用户直接 `bash deploy/update.sh` 免 `sudo` 升级并新增 `--user` / `--system` 参数：新增 `TARGET_USER` / `WECHATBRIDGE_SERVICE` 白名单校验并以 `pwd` / `getent` 替代 `eval` 主目录解析；非 root 执行时自动补齐 `XDG_RUNTIME_DIR`、统一过滤裸模板 `*@.service`、快照/备份单元与 `not-found` 失效单元，命中用户级服务或指定 `--user` 时全程零 `sudo` 重启并输出 `journalctl --user` 指引；兼容 `curl ... | bash -s -- --system` 管道交互终端判定，无免密 `sudo` 且不可交互时按实际用户级/系统级模式输出对应手动重启指引并以退出码 `0` 正常结束。
+  - `wechatbridge/update_check.py` 新增 `_is_user_systemd_service()` 检测（精确识别 `/user.slice/` 下的非 `user@` 叶子 `.service` 避免误命中前台 `.scope` 会话，或回退扫描非 root 用户安装的有效用户级主服务单元），用户级服务下推送 `pipx upgrade wechatbridge-cli && systemctl --user restart wechatbridge` 升级通知。
 
 ### Changed
 

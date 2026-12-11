@@ -142,6 +142,31 @@ def format_update_hint() -> str:
 # Admin notification
 # ---------------------------------------------------------------------------
 
+def _is_valid_user_service_unit_name(name: str) -> bool:
+    """Return True for runnable wechatbridge user service units (excluding bare @.service and snapshot/backup units)."""
+    lower = name.lower()
+    if not (lower.startswith("wechatbridge") and lower.endswith(".service")):
+        return False
+    if lower.endswith("@.service"):
+        return False
+    return "snapshot" not in lower and "memory-backup" not in lower
+
+
+def _classify_cgroup_service_mode(content: str) -> bool | None:
+    """Return True for user .service leaf, False for system .service leaf, None for .scope/other."""
+    for raw_line in content.splitlines():
+        parts = raw_line.split(":", 2)
+        if len(parts) == 3 and parts[1] not in ("", "name=systemd"):
+            continue
+        cg = parts[2].strip() if len(parts) == 3 else raw_line.strip()
+        leaf = cg.rsplit("/", 1)[-1].strip()
+        if "/user.slice/" in cg and leaf.endswith(".service") and not leaf.startswith("user@"):
+            return True
+        if "/system.slice/" in cg and leaf.endswith(".service"):
+            return False
+    return None
+
+
 def _is_user_systemd_service(cgroup_path: str = "/proc/self/cgroup") -> bool:
     """Return True when running inside or configured for a user-level systemd unit."""
     try:
@@ -149,15 +174,9 @@ def _is_user_systemd_service(cgroup_path: str = "/proc/self/cgroup") -> bool:
     except OSError:
         content = ""
 
-    for raw_line in content.splitlines():
-        parts = raw_line.split(":", 2)
-        if len(parts) == 3 and parts[1] not in ("", "name=systemd"):
-            continue
-        cg = parts[2].strip() if len(parts) == 3 else raw_line.strip()
-        if "/user.slice/" in cg and ".service" in cg:
-            return True
-        if "/system.slice/" in cg and ".service" in cg:
-            return False
+    cg_mode = _classify_cgroup_service_mode(content)
+    if cg_mode is not None:
+        return cg_mode
 
     euid = os.geteuid() if hasattr(os, "geteuid") else 0
     if euid == 0:
@@ -166,10 +185,13 @@ def _is_user_systemd_service(cgroup_path: str = "/proc/self/cgroup") -> bool:
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     base_cfg = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
     unit_dir = base_cfg / "systemd" / "user"
-    try:
-        return any(unit_dir.glob("wechatbridge*.service"))
-    except OSError:
-        return False
+    for scan_dir in (unit_dir, unit_dir / "default.target.wants"):
+        try:
+            if any(_is_valid_user_service_unit_name(p.name) for p in scan_dir.glob("wechatbridge*.service")):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 async def maybe_notify_admin(send, from_user: str = "") -> None:

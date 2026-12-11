@@ -1,6 +1,5 @@
 [Unit]
 Description=WeChatBridge persistent-memory online snapshot (all user instances)
-After=network-online.target
 
 [Service]
 Type=oneshot
