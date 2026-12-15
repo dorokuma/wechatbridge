@@ -710,7 +710,11 @@ class ILinkClient:
                 content=ciphertext,
                 headers=headers,
                 timeout=config.cdn_upload_timeout,
+                follow_redirects=False,
             )
+            if getattr(response, "is_redirect", False) or 300 <= getattr(response, "status_code", 200) < 400:
+                status = getattr(response, "status_code", "3xx")
+                raise RuntimeError(f"CDN 上传失败（HTTP {status} 重定向拒绝）") from None
             response.raise_for_status()
             encrypted_param = response.headers.get("x-encrypted-param")
             if not encrypted_param:
@@ -792,7 +796,7 @@ class ILinkClient:
 
         # Prefer upload_full_url (direct CDN), fall back to constructed CDN URL
         # from upload_param (reference: weixin.py _cdn_upload_url).
-        if upload_full_url:
+        if upload_full_url and _is_allowed_media_url(upload_full_url):
             upload_url = upload_full_url
         elif upload_param:
             upload_url = (
@@ -800,10 +804,15 @@ class ILinkClient:
                 f"?encrypted_query_param={quote(upload_param, safe='')}"
                 f"&filekey={quote(filekey, safe='')}"
             )
+        elif upload_full_url:
+            raise ValueError("拒绝非微信 CDN 上传地址")
         else:
             raise RuntimeError(
                 "getUploadUrl returned neither upload_param nor upload_full_url"
             )
+
+        if not _is_allowed_media_url(upload_url):
+            raise ValueError("拒绝非微信 CDN 上传地址")
 
         # Upload ciphertext
         encrypt_query_param = await self.upload_ciphertext(
@@ -1134,7 +1143,12 @@ class ILinkClient:
         logger.info("Downloading encrypted media from CDN: %s", url[:80])
         t0 = time.time()
         buf = bytearray()
-        async with self.http_client.stream("GET", url, timeout=30.0) as resp:
+        async with self.http_client.stream(
+            "GET", url, timeout=30.0, follow_redirects=False,
+        ) as resp:
+            if getattr(resp, "is_redirect", False) or 300 <= getattr(resp, "status_code", 200) < 400:
+                status = getattr(resp, "status_code", "3xx")
+                raise RuntimeError(f"媒体下载失败（HTTP {status} 重定向拒绝）") from None
             resp.raise_for_status()
             cl = resp.headers.get("content-length")
             if cl is not None:

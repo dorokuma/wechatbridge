@@ -358,12 +358,52 @@ def _resolve_facade(name: str, orig):
     return resolve_facade_attr("wechatbridge.main", name, orig, orig)
 
 
+# Sentinel: the awaited task itself was cancelled (its send died instead of
+# producing a real outcome). Returned by ``_wait_real_outcome``.
+_SEND_DIED = object()
+
+
+def _uncancel_current_task() -> None:
+    """Balance one absorbed cancellation on the CURRENT task.
+
+    ``Task.uncancel()`` exists on Python 3.11+; older interpreters simply
+    skip it (the pending-cancel count only matters for TaskGroup-style
+    propagation, so absorption stays correct without it).
+    """
+    task = asyncio.current_task()
+    if task is not None and hasattr(task, "uncancel"):
+        task.uncancel()
+
+
+async def _wait_real_outcome(task):
+    """Await *task*'s REAL outcome, immune to re-cancellation of THIS task.
+
+    A second /stop (or a relogin drain) cancel arriving while the real outcome
+    is still awaited must not abort the in-flight send: every re-cancellation
+    of the current task is absorbed (balanced with ``uncancel()``) and the
+    shielded *task* runs to its true result. Returns that result, or
+    ``_SEND_DIED`` when *task* itself was cancelled. Other exceptions
+    propagate unchanged.
+    """
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return _SEND_DIED
+            _uncancel_current_task()
+
+
 async def flush_pending_replies(client: ILinkClient, context_token: str = "") -> None:
     """Try to deliver everything in the outbox with *context_token* (or the
     newest tracked one).  Delivered entries leave the queue; the rest stay.
 
     Called right after an inbound message passes access control and before its
     body is handled, so the user sees the backlog ahead of the new reply.
+
+    Cancellation-safe: each delivered/skipped item is persisted immediately,
+    and an in-flight send is shielded (waited out, then the cancellation is
+    re-raised), so a /stop early cancel never re-sends sent items/chunks.
     """
     async with _outbox_lock:
         # F7: the empty-queue dirty retry MUST run before the early return.
@@ -402,28 +442,78 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
 
         deliver = _resolve_facade("_deliver_now", _ORIG_DELIVER_NOW)
         send_text = _resolve_facade("send_to_user", _ORIG_SEND_TO_USER)
+        # A /stop (or a relogin drain) may cancel THIS task while an item is
+        # in flight. Remember the first cancellation so the queue state can
+        # be persisted to the send's TRUE outcome before it propagates --
+        # otherwise the next flush re-sends everything that already went out.
+        cancelled_exc: BaseException | None = None
 
         for idx, item in enumerate(items):
             if item.get("kind") == _OUTBOX_MEDIA:
                 media_path = item.get("path", "")
                 if _media_unreadable(media_path):
                     logger.warning("待发队列媒体文件不存在或不可读，跳过: %s", media_path)
-                    await send_text(
+                    notify_task = asyncio.ensure_future(send_text(
                         client,
                         f"待发文件已失效，已跳过：{os.path.basename(media_path) or '未知文件'}",
                         context_token=token,
                         queue_on_failure=False,
+                    ))
+                    try:
+                        outcome = await asyncio.shield(notify_task)
+                    except asyncio.CancelledError as exc:
+                        # Cancel-safe wait: the skip notice itself may be
+                        # interrupted by /stop or a relogin drain. Remember
+                        # the FIRST cancel, absorb further cancels until the
+                        # notice's REAL outcome arrives, then persist (or
+                        # leave for retry) and re-raise.
+                        if cancelled_exc is None:
+                            cancelled_exc = exc
+                        outcome = await _wait_real_outcome(notify_task)
+                    # Drop the item only after the user really received the
+                    # skip notice. Failed/killed notices leave it for retry.
+                    if outcome is _SEND_DIED or not send_succeeded(outcome):
+                        if cancelled_exc is not None:
+                            raise cancelled_exc
+                        remaining.extend(items[idx:])
+                        break
+                    _outbox_save_state(
+                        OutboxState(items=items[idx + 1:], flush_header_sent=header_sent)
                     )
+                    if cancelled_exc is not None:
+                        raise cancelled_exc
                     continue
             payload = item
             attach_header = item.get("kind") == _OUTBOX_TEXT and not header_sent
             if attach_header:
                 payload = {"kind": _OUTBOX_TEXT, "text": flush_header + item["text"]}
-            result = await deliver(client, payload, token)
+            # Cancellation-safe delivery: shield the in-flight send so an
+            # early cancel cannot abort it halfway (multi-chunk texts
+            # included); wait for its REAL outcome -- even under multiple
+            # interleaved cancels -- persist the queue, then re-raise. The
+            # failure path below keeps its original semantics.
+            deliver_task = asyncio.ensure_future(deliver(client, payload, token))
+            try:
+                result = await asyncio.shield(deliver_task)
+            except asyncio.CancelledError as exc:
+                cancelled_exc = exc
+                try:
+                    result = await _wait_real_outcome(deliver_task)
+                    if result is _SEND_DIED:
+                        result = None  # the send itself died: keep this item
+                except Exception:
+                    result = None
             if send_succeeded(result):
                 if attach_header:
                     header_sent = True
                 logger.info("待发队列已冲刷第 %d/%d 条", idx + 1, len(items))
+                # Persist immediately: a cancel during the NEXT item must not
+                # re-send this one.
+                _outbox_save_state(
+                    OutboxState(items=items[idx + 1:], flush_header_sent=header_sent)
+                )
+                if cancelled_exc is not None:
+                    raise cancelled_exc
             else:
                 # Keep this and every later entry untouched: order must not
                 # change, and the token is dead for all of them anyway.
@@ -437,6 +527,8 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
         _outbox_save_state(final_state)
         if remaining:
             logger.warning("待发队列仍有 %d 条未送达", len(remaining))
+        if cancelled_exc is not None:
+            raise cancelled_exc
 
 
 async def _send_text_chunks(

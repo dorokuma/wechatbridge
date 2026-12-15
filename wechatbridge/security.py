@@ -785,6 +785,66 @@ _AT_TOKEN_RE = re.compile(r"@([^\s@。，！？；、：”’'\"）)\]\}>》」
 _AT_TRAILING_PUNCT = ".,!?;:)>]}'\""
 
 
+def _write_persona_atomic(path: str, content: bytes) -> None:
+    """Replace a persona with an exclusive private inode, never opening it.
+
+    Pin the parent with O_NOFOLLOW on capable POSIX platforms. Otherwise
+    lstat rejects linked parents/entries before a same-directory path replace;
+    this fallback cannot pin the parent against concurrent replacement.
+    """
+    parent, name = os.path.split(path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    supports_dir_fd = getattr(os, "supports_dir_fd", set())
+    can_pin = (
+        nofollow and directory
+        and {os.open, os.stat, os.unlink, os.rename} <= supports_dir_fd
+        and os.stat in getattr(os, "supports_follow_symlinks", set())
+    )
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    tmp = ".tmp_persona_" + os.urandom(16).hex()
+    dir_fd = None
+    if can_pin:
+        # A bare filename (no directory part) splits to parent="" -- pin the
+        # current directory instead of failing on the empty path.
+        dir_fd = os.open(parent or os.curdir, os.O_RDONLY | directory | nofollow)
+    else:
+        parent = os.path.abspath(parent or os.curdir)
+        parent_st = os.lstat(parent)
+        if (not stat.S_ISDIR(parent_st.st_mode)
+                or getattr(parent_st, "st_file_attributes", 0) & reparse):
+            raise OSError("Refusing linked or non-directory persona parent")
+        tmp = os.path.join(parent, tmp)
+    destination = name if dir_fd is not None else os.path.join(parent, name)
+    entry_kwargs = {"dir_fd": dir_fd} if dir_fd is not None else {}
+    replace_kwargs = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd} if dir_fd is not None else {}
+    created = False
+    try:
+        try:
+            st = (os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                  if dir_fd is not None else os.lstat(destination))
+        except FileNotFoundError:
+            st = None
+        if st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink > 1
+                               or getattr(st, "st_file_attributes", 0) & reparse):
+            raise OSError("Refusing linked or non-regular persona")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+                     | getattr(os, "O_BINARY", 0),
+                     0o600, **entry_kwargs)
+        created = True
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+        os.replace(tmp, destination, **replace_kwargs)
+        created = False
+    finally:
+        try:
+            if created:
+                os.unlink(tmp, **entry_kwargs)
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+
 def _sanitize_prompt_at_paths(
     prompt: str,
     session_dir: str,
@@ -815,11 +875,15 @@ def _sanitize_prompt_at_paths(
         trailing_punct = raw_token[len(clean_token):]
 
         candidate = unquote(clean_token).replace("\\", "/")
+        # Never pass NUL or a still-encoded token to a CLI that may decode it
+        # again (e.g. %252e%252e); validation must see the final path meaning.
+        if "\x00" in candidate or re.search(r"%[0-9a-fA-F]{2}", candidate):
+            return "[blocked-path]" + trailing_punct
         is_candidate = (
             candidate.startswith(("/", "./", "../", "~/", "."))
             or candidate == "~"
             or "://" in candidate
-            or candidate.startswith("file:")
+            or candidate.lower().startswith("file:")
             or "/" in candidate
         )
         if not is_candidate:
@@ -841,9 +905,13 @@ def _sanitize_prompt_at_paths(
             return m.group(0)
 
         p = candidate
-        if p.startswith("file://"):
+        if p.lower().startswith("file://"):
             p = p[len("file://"):]
-        elif p.startswith("file:"):
+            # file:///absolute has an empty authority; file://host/... must
+            # not be mistaken for a session-relative path.
+            if not p.startswith("/"):
+                return "[blocked-path]" + trailing_punct
+        elif p.lower().startswith("file:"):
             p = p[len("file:"):]
         elif "://" in p:
             return "[blocked-path]" + trailing_punct
@@ -881,7 +949,12 @@ def _sanitize_prompt_at_paths(
         cached = seen.get(full_match)
         if cached is not None:
             return cached
-        res = _eval_token(m)
+        try:
+            res = _eval_token(m)
+        except ValueError:
+            # Invalid decoded filesystem paths fail closed, not out of the
+            # message handler (notably unquote(%00) on stricter platforms).
+            res = "[blocked-path]"
         seen[full_match] = res
         return res
 
