@@ -160,6 +160,27 @@ def _is_transient_stream_error(stderr_text: str) -> str | None:
     return None
 
 
+# agy 1.5.31 inline-media budget cap: the two real stderr wordings. The cap
+# group deliberately requires a filled-in number, so Go template strings such
+# as "(cap %d)" never match.
+_INLINE_MEDIA_BUDGET_RE = re.compile(
+    r"request\s+inline\s+media\s+budget\s+exceeded"
+    r"|exceeds\s+remaining\s+inline\s+media\s+budget\s*\(\s*cap\s*\d+",
+    re.IGNORECASE,
+)
+
+
+def _is_inline_media_budget_exceeded(stderr_text: str) -> bool:
+    """True when CLEANED agy stderr reports the inline-media budget cap.
+
+    Narrow predicate for the auto fresh-session retry: checks ONLY the cleaned
+    stderr (never stdout) and covers exactly the two real agy 1.5.31 wordings.
+    """
+    if not stderr_text:
+        return False
+    return bool(_INLINE_MEDIA_BUDGET_RE.search(clean_output(stderr_text)))
+
+
 async def _run_agy_default_model_fallback(
     cmd: list,
     *,
@@ -230,6 +251,103 @@ async def _run_agy_default_model_fallback(
                          status=RunStatus.OK, backend="agy")
     return build_cli_error_result(
         err or out or "process exited abnormally", backend="agy"
+    )
+
+
+async def _run_agy_fresh_session_retry(
+    fresh_cmd: list,
+    *,
+    env: dict,
+    session_dir: str,
+    timeout,
+    first_stderr: str,
+    model: str,
+    extract_and_filter,
+) -> RunResult:
+    """Retry ONCE in a brand-new agy session after an inline-media-budget error.
+
+    ``fresh_cmd`` must already be built WITHOUT ``-c`` (by the caller, before
+    ``-c`` was appended) so the retry keeps --model/--effort/--mode/--add-dir
+    and the original prompt / attachment @paths while starting a fresh session.
+    The caller must have reaped the first-round process group and cleared
+    ``.initialized.agy`` already.
+
+    Uses its own snapshot/t0 (taken here, right before spawning) and its own
+    process group; never loops. On retry rc==0 with non-empty cleaned output:
+    marks initialized unconditionally, ``continued=False``, extracts artifacts
+    (explicit links + post-retry fallback scan) and prefixes the short
+    new-session notice. On retry failure/timeout the same notice is prefixed
+    to the error/timeout card. Retry EMPTY stays unmarked and does not retry.
+    """
+    notice = format_notice("已开启新会话", "旧对话媒体超限，旧上下文未继承。")
+    snapshot_before = await asyncio.to_thread(_snapshot_regular_files, [session_dir])
+    t0 = time.time()
+    r_process = None
+    try:
+        r_process = await asyncio.create_subprocess_exec(
+            *fresh_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=session_dir,
+            env=env,
+            preexec_fn=os.setsid if hasattr(os, "setsid") else None,
+        )
+        r_stdout_b, r_stderr_b = await asyncio.wait_for(
+            r_process.communicate(), timeout=float(timeout)
+        )
+    except asyncio.TimeoutError:
+        # 重试进程也必须回收，否则超时后成为孤儿进程
+        logger.warning(
+            "agy fresh-session retry timed out after %ss, terminating retry process",
+            timeout,
+        )
+        await terminate_process(r_process, graceful=True)
+        result = build_timeout_result(timeout, backend="agy")
+        return replace(result, text=notice + "\n\n" + result.text, model=model)
+    except (asyncio.CancelledError, Exception):
+        await terminate_process(r_process, graceful=False)
+        raise
+
+    r_stdout_text = r_stdout_b.decode("utf-8", errors="replace").strip()
+    r_stderr_text = r_stderr_b.decode("utf-8", errors="replace").strip()
+
+    if r_process.returncode != 0:
+        # Non-zero retry: even non-empty stdout is NOT a success reply, never
+        # mark initialized, never loop. Classify from the retry stderr, else
+        # fall back to the first-round stderr that triggered this retry.
+        logger.warning(
+            "agy fresh-session retry exited with code %s: %.200s",
+            r_process.returncode, r_stderr_text,
+        )
+        err = build_cli_error_result(
+            r_stderr_text or first_stderr, backend="agy", model=model
+        )
+        return replace(err, text=notice + "\n\n" + err.text)
+
+    r_cleaned = clean_output(r_stdout_text)
+    if not r_cleaned:
+        # EMPTY retry: stay unmarked, never loop.
+        return RunResult(
+            text=_strip_file_links(EMPTY_REPLY), artifacts=[],
+            status=RunStatus.EMPTY, backend="agy", model=model, continued=False,
+        )
+
+    # Retry succeeded in the fresh session: unconditional mark_initialized
+    # (the old flag was cleared), this reply is NOT a continuation, artifacts
+    # = explicit links + post-retry fallback scan, notice prefixed.
+    r_artifacts = await asyncio.to_thread(extract_and_filter, r_stdout_text)
+    r_extra = await asyncio.to_thread(
+        collect_session_fallback_artifacts,
+        session_dir, snapshot_before, t0, ARTIFACT_FALLBACK_EXTENSIONS,
+    )
+    if r_extra:
+        r_artifacts = merge_artifact_groups(r_artifacts, r_extra)
+    r_display = _strip_file_links(r_cleaned)
+    mark_initialized(session_dir, backend="agy")
+    return RunResult(
+        text=notice + "\n\n" + r_display, artifacts=r_artifacts,
+        status=RunStatus.OK, backend="agy", model=model, continued=False,
     )
 
 
@@ -379,6 +497,11 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
         prompt, session_dir, extra_roots=valid_add_dirs
     )
 
+    # 内联媒体预算超限自动新会话重试的 argv：在追加 -c 之前构造，确保重试
+    # 不含 -c（全新会话），同时保留 --model/--effort/--mode/--add-dir 与
+    # 原始 prompt/附件 @路径。
+    fresh_cmd = cmd + ["-p", safe_prompt]
+
     if first:
         logger.info("First message, running: agy -p ...")
     else:
@@ -474,6 +597,35 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                         )
                         return replace(fb, text=notice + "\n\n" + fb.text)
                     return fb
+            # Inline-media budget exceeded (real agy 1.5.31 wording): the old
+            # session's accumulated media is over the inline cap, so continuing
+            # with -c can never succeed. Retry ONCE in a brand-new session
+            # (fresh_cmd carries no -c), preserving --model/--effort/--mode/
+            # --add-dir and the original prompt / attachment @paths. Only for
+            # continuation turns (first=True has no old session to reset), and
+            # even when the first round emitted stdout.
+            if not first and _is_inline_media_budget_exceeded(stderr_text):
+                logger.warning(
+                    "agy inline media budget exceeded; "
+                    "retrying once in a fresh session"
+                )
+                # Reap the first-round process group before retrying (Linux
+                # preexec_fn=os.setsid -> pgid == first-round pid), then detach
+                # from the outer handlers' reaping via process=None.
+                await terminate_process(process, graceful=False, pgid=process.pid)
+                process = None
+                # Drop ONLY the agy initialized flag: old history, attachments,
+                # prefs.json, mode and other-backend .initialized.* stay.
+                clear_initialized(session_dir, backend="agy")
+                return await _run_agy_fresh_session_retry(
+                    fresh_cmd,
+                    env=env,
+                    session_dir=session_dir,
+                    timeout=timeout,
+                    first_stderr=stderr_text,
+                    model=model,
+                    extract_and_filter=_extract_and_filter,
+                )
             if not stdout_text and stderr_text:
                 err_kind = _is_transient_stream_error(stderr_text)
                 if err_kind:

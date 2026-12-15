@@ -3235,6 +3235,476 @@ class TestAgyStreamRetry(unittest.IsolatedAsyncioTestCase):
         mock_sleep.assert_not_awaited()
 
 
+class TestAgyInlineMediaBudgetAutoNewSession(unittest.IsolatedAsyncioTestCase):
+    """agy 1.5.31 内联媒体预算超限 -> 自动新会话重试一次（argv 不带 -c）。
+
+    回归：旧会话媒体累积超过 inline cap 后续聊（-c）必然失败。命中真实 agy
+    措辞后必须：回收首轮进程组、只清 .initialized.agy（保留旧历史/附件/
+    prefs.json/mode/其它后端标记），以不含 -c 的新会话 argv 重试一次，并
+    保留 --model/--mode/--add-dir 与原始 prompt/附件 @路径。
+    """
+
+    BUDGET_ERR_MAIN = (
+        "Error: request inline media budget exceeded: this conversation's "
+        "inline media is over the cap"
+    )
+    BUDGET_ERR_CAP = "Error: exceeds remaining inline media budget (cap 1048576)"
+    BUDGET_ERR_TEMPLATE = "Error: exceeds remaining inline media budget (cap %d)"
+
+    def setUp(self):
+        from wechatbridge.config import config
+
+        self.td = tempfile.mkdtemp(prefix="wb-agy-budget-")
+        self._patchers = [
+            mock.patch.object(config, "session_base_dir", self.td),
+            # Isolate host credential paths: ensure_gemini_dir reads
+            # ~/.gemini/... via expanduser — redirect HOME into the tmp dir.
+            mock.patch.dict(
+                os.environ,
+                {"HOME": self.td, "WECHATBRIDGE_HOST_HOME": self.td},
+                clear=False,
+            ),
+            mock.patch.object(
+                config, "agy_scratch_dir", os.path.join(self.td, "scratch")
+            ),
+        ]
+        for p in self._patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patchers:
+            p.stop()
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def _prepare_continuation(self):
+        """Create a NOT-first agy session: .initialized.agy + other-backend
+        marker + old history + attachment + prefs (model/mode/add_dirs)."""
+        from wechatbridge.workspace import ensure_session_dir
+        from wechatbridge.runner_common import save_prefs
+
+        sess = ensure_session_dir()
+        for name in (".initialized.agy", ".initialized.grok"):
+            with open(os.path.join(sess, name), "w") as f:
+                f.write("1")
+        hist_dir = os.path.join(sess, ".gemini", "antigravity-cli")
+        os.makedirs(hist_dir, exist_ok=True)
+        hist = os.path.join(hist_dir, "conversations.json")
+        with open(hist, "w", encoding="utf-8") as f:
+            json.dump({"old": "history"}, f)
+        att_dir = os.path.join(sess, "uploads")
+        os.makedirs(att_dir, exist_ok=True)
+        att = os.path.join(att_dir, "photo.png")
+        with open(att, "wb") as f:
+            f.write(b"fake png bytes for test")
+        save_prefs({
+            "backend": "agy",
+            "model": "gemini-4-neon-high",
+            "effort": "",
+            "mode": "plan",
+            "add_dirs": [att_dir],
+        })
+        return sess, hist, att, att_dir
+
+    def test_predicate_covers_both_real_wordings_only(self):
+        """Narrow predicate: both real agy 1.5.31 wordings match (and classify
+        PAYLOAD_TOO_LARGE); the Go template string `(cap %d)` never matches."""
+        from wechatbridge.agy import _is_inline_media_budget_exceeded
+        from wechatbridge.formatting import _classify_cli_error
+        from wechatbridge.result import ErrorCategory
+
+        self.assertTrue(_is_inline_media_budget_exceeded(self.BUDGET_ERR_MAIN))
+        self.assertTrue(_is_inline_media_budget_exceeded(self.BUDGET_ERR_CAP))
+        self.assertEqual(
+            _classify_cli_error(self.BUDGET_ERR_MAIN, backend="agy"),
+            ErrorCategory.PAYLOAD_TOO_LARGE,
+        )
+        self.assertEqual(
+            _classify_cli_error(self.BUDGET_ERR_CAP, backend="agy"),
+            ErrorCategory.PAYLOAD_TOO_LARGE,
+        )
+        # 空 stderr 不触发；Go 模板串 (cap %d) 绝不匹配、绝不归类为超限
+        self.assertFalse(_is_inline_media_budget_exceeded(""))
+        self.assertFalse(_is_inline_media_budget_exceeded(self.BUDGET_ERR_TEMPLATE))
+        self.assertNotEqual(
+            _classify_cli_error(self.BUDGET_ERR_TEMPLATE, backend="agy"),
+            ErrorCategory.PAYLOAD_TOO_LARGE,
+        )
+
+    async def test_main_regression_continuation_budget_error_retries_fresh(self):
+        """主回归：续聊命中主措辞且首轮 stdout 非空 -> 新会话重试一次成功：
+        argv 无 -c、保留参数/附件 @路径/旧历史/prefs/mode/其它后端标记、
+        mark_initialized、前置 <=90 字节通知、记忆入库且 epoch 未变。"""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.formatting import format_notice
+        from wechatbridge.runner_common import load_prefs
+        from wechatbridge.result import RunStatus
+
+        sess, hist, att, att_dir = self._prepare_continuation()
+        prompt = f"请分析 @{att} 的内容并总结要点"
+
+        procs = []
+        calls = []
+        # 重试期间新生成的产物：stdout 不含任何链接，只能靠 fallback 扫描提取
+        retry_pdf = os.path.join(sess, "retry_report.pdf")
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            if len(calls) == 1:
+                # 首轮：续聊（-c）、非零退出、主措辞，且 stdout 非空（仍须触发）
+                proc = _FakeAgyProc(
+                    "partial output before the error", self.BUDGET_ERR_MAIN, rc=1
+                )
+            else:
+                with open(retry_pdf, "wb") as f:
+                    f.write(b"%PDF-1.4 fake report for fallback scan")
+                proc = _FakeAgyProc("新会话回答完成", "", rc=0)
+            procs.append(proc)
+            return proc
+
+        mock_term = AsyncMock()
+        real_clear = agy_mod.clear_initialized
+        clear_calls = []
+
+        def _spy_clear(session_dir, backend=""):
+            clear_calls.append((session_dir, backend))
+            return real_clear(session_dir, backend=backend)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=mock_term), \
+             mock.patch.object(agy_mod, "clear_initialized", new=_spy_clear):
+            res = await agy_mod.run_agy(prompt)
+
+        # --- 恰好重试一次，且重试 argv 为全新会话（无 -c）------------------
+        self.assertEqual(len(calls), 2)
+        first_argv, retry_argv = calls[0], calls[1]
+        self.assertIn("-c", first_argv)  # 首轮确实是续聊
+        self.assertNotIn("-c", retry_argv)  # 重试必须是全新会话
+        self.assertEqual(retry_argv[-2:], ["-p", prompt])  # 原始 prompt/附件 @路径保留
+        self.assertIn("--model", retry_argv)
+        self.assertEqual(
+            retry_argv[retry_argv.index("--model") + 1], "gemini-4-neon-high"
+        )
+        self.assertIn("--mode", retry_argv)
+        self.assertEqual(retry_argv[retry_argv.index("--mode") + 1], "plan")
+        self.assertIn("--add-dir", retry_argv)
+        self.assertEqual(
+            retry_argv[retry_argv.index("--add-dir") + 1], os.path.realpath(att_dir)
+        )
+
+        # --- 进入重试前回收首轮进程组（graceful=False, pgid=首轮 pid）------
+        mock_term.assert_awaited_once_with(procs[0], graceful=False, pgid=procs[0].pid)
+
+        # --- 只清 .initialized.agy；旧历史/附件/prefs/mode/其它后端标记保留 --
+        self.assertEqual(clear_calls, [(sess, "agy")])
+        self.assertTrue(os.path.exists(os.path.join(sess, ".initialized.agy")))
+        self.assertTrue(os.path.exists(os.path.join(sess, ".initialized.grok")))
+        self.assertTrue(os.path.exists(hist))  # 旧会话历史未删
+        self.assertTrue(os.path.exists(att))  # 附件未删
+        prefs = load_prefs()
+        self.assertEqual(prefs.get("mode"), "plan")  # planning mode 未被清
+        self.assertEqual(prefs.get("model"), "gemini-4-neon-high")
+
+        # --- 结果形态：前置 <=90 字节新会话通知 + OK + continued=False ------
+        self.assertIs(res.status, RunStatus.OK)
+        self.assertFalse(res.continued)
+        notice = format_notice("已开启新会话", "旧对话媒体超限，旧上下文未继承。")
+        self.assertLessEqual(len(notice.encode("utf-8")), 90)
+        self.assertTrue(res.text.startswith(notice))
+        self.assertIn("新会话回答完成", res.text)
+
+        # --- 重试期间新生成的产物被 fallback 扫描提取（stdout 无链接）------
+        self.assertIn(
+            (os.path.basename(retry_pdf), os.path.realpath(retry_pdf)),
+            res.artifacts,
+        )
+
+        # --- 记忆入库且 epoch 未变：普通 OK 回合（continued=0）落库，
+        #     epoch floor 绝不推进（不同于 /new 的 epoch_boundary）。--------
+        from wechatbridge import memory as mm, memory_store as ms
+        from wechatbridge.postrun import (
+            TurnRecord, start_background_worker, shutdown_background,
+        )
+
+        mem_td = tempfile.mkdtemp(prefix="wb-agy-budget-mem-")
+        self.addCleanup(shutil.rmtree, mem_td, ignore_errors=True)
+        # LIFO 清理：先关 SQLite 连接，再删临时目录
+        self.addCleanup(ms.close_all_memory_connections)
+        mem_db = os.path.join(mem_td, "memory.db")
+        with mock.patch.object(ms, "memory_dir", lambda instance=None: mem_td), \
+             mock.patch.object(
+                 ms, "db_path_for_instance", lambda instance=None: mem_db
+             ), \
+             mock.patch.object(mm.config, "memory_enabled", True):
+            ms.init_db(mem_db)
+            ms.reset_epoch_floor()
+            epoch_before = ms.current_epoch()
+            start_background_worker(maxsize=8)
+            try:
+                mrec = TurnRecord(
+                    user_text=prompt, run_result=res, backend="agy", send_ok=True,
+                )
+                mm._post_run_hook(mrec)
+                for _ in range(200):
+                    if ms.get_connection().execute(
+                        "SELECT COUNT(*) FROM turns"
+                    ).fetchone()[0] >= 1:
+                        break
+                    await asyncio.sleep(0.01)
+            finally:
+                await shutdown_background(timeout=2)
+            rows = ms.get_connection().execute(
+                "SELECT user_text, reply_text, continued, epoch FROM turns"
+            ).fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][0], prompt)
+            self.assertIn("新会话回答完成", rows[0][1])
+            self.assertEqual(rows[0][2], 0)  # continued=0：新会话而非续聊
+            self.assertEqual(ms.current_epoch(), epoch_before)  # epoch 未推进
+
+    async def test_second_wording_classifies_and_triggers_retry(self):
+        """第二种真实措辞 (cap <数字>)：归类 PAYLOAD_TOO_LARGE 且续聊时触发
+        一次新会话重试。"""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.result import RunStatus
+
+        sess = self._prepare_continuation()[0]
+        calls = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            if len(calls) == 1:
+                return _FakeAgyProc("", self.BUDGET_ERR_CAP, rc=1)
+            return _FakeAgyProc("retry ok", "", rc=0)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()):
+            res = await agy_mod.run_agy("继续分析")
+
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("-c", calls[1])
+        self.assertIs(res.status, RunStatus.OK)
+        self.assertIn("retry ok", res.text)
+        self.assertIn("已开启新会话", res.text)
+        self.assertTrue(os.path.exists(os.path.join(sess, ".initialized.agy")))
+
+    async def test_template_cap_percent_d_does_not_retry(self):
+        """Go 模板串 (cap %d) 出现在续聊 stderr：普通错误、恰好一次调用、
+        会话标记不被清除。"""
+        from wechatbridge import agy as agy_mod
+
+        sess = self._prepare_continuation()[0]
+        calls = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            return _FakeAgyProc("", self.BUDGET_ERR_TEMPLATE, rc=1)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()):
+            res = await agy_mod.run_agy("继续分析")
+
+        self.assertEqual(len(calls), 1, "template string must never trigger retry")
+        self.assertFalse(res.ok)
+        self.assertTrue(os.path.exists(os.path.join(sess, ".initialized.agy")))
+
+    async def test_retry_failure_is_payload_too_large_no_loop_with_notice(self):
+        """重试仍失败（即便 stdout 非空也不算成功）：PAYLOAD_TOO_LARGE、
+        恰好一次不循环、不 mark_initialized、错误文本前加新会话通知。"""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.formatting import format_notice
+        from wechatbridge.result import ErrorCategory, RunStatus
+
+        sess = self._prepare_continuation()[0]
+        calls = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            if len(calls) == 1:
+                return _FakeAgyProc("partial", self.BUDGET_ERR_MAIN, rc=1)
+            # 重试也失败，且 stdout 非空——绝不能当成功
+            return _FakeAgyProc("retry stdout too", self.BUDGET_ERR_CAP, rc=1)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()):
+            res = await agy_mod.run_agy("继续分析")
+
+        self.assertEqual(len(calls), 2, "exactly one retry, never a loop")
+        self.assertIs(res.status, RunStatus.ERROR)
+        self.assertEqual(res.error_category, ErrorCategory.PAYLOAD_TOO_LARGE)
+        notice = format_notice("已开启新会话", "旧对话媒体超限，旧上下文未继承。")
+        self.assertTrue(res.text.startswith(notice))
+        self.assertIn("请求内容过大", res.text)
+        self.assertNotIn("retry stdout too", res.text)  # 非零退出不当成功回复
+        # 失败重试不 mark_initialized；其它后端标记仍保留
+        self.assertFalse(os.path.exists(os.path.join(sess, ".initialized.agy")))
+        self.assertTrue(os.path.exists(os.path.join(sess, ".initialized.grok")))
+
+    async def test_retry_empty_rc0_stays_empty_unmarked_no_loop(self):
+        """重试 rc=0 但 stdout 为空/纯 ANSI：RunStatus.EMPTY、恰好 2 次调用
+        （绝不循环）、不 mark_initialized（预算路径已清且未重新标记）。"""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.result import RunStatus
+
+        sess = self._prepare_continuation()[0]
+        calls = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            if len(calls) == 1:
+                return _FakeAgyProc("", self.BUDGET_ERR_MAIN, rc=1)
+            # 重试成功退出但输出纯 ANSI -> cleaned 为空 -> EMPTY
+            return _FakeAgyProc("\x1b[32m\x1b[0m", "", rc=0)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()):
+            res = await agy_mod.run_agy("继续分析")
+
+        self.assertEqual(len(calls), 2, "exactly one retry, never a loop")
+        self.assertIs(res.status, RunStatus.EMPTY)
+        # EMPTY 不 mark_initialized：.initialized.agy 已被清除且未重新标记
+        self.assertFalse(os.path.exists(os.path.join(sess, ".initialized.agy")))
+
+    async def test_first_message_never_retries(self):
+        """first=True（无 .initialized.agy）：预算超限也不重试——没有旧会话
+        可重置；恰好一次调用、无 -c、不 mark。"""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.result import ErrorCategory
+        from wechatbridge.workspace import ensure_session_dir
+
+        sess = ensure_session_dir()  # 全新会话 -> first=True
+        calls = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            return _FakeAgyProc("partial", self.BUDGET_ERR_MAIN, rc=1)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()):
+            res = await agy_mod.run_agy("第一条消息")
+
+        self.assertEqual(len(calls), 1, "first message must never retry")
+        self.assertNotIn("-c", calls[0])
+        self.assertEqual(res.error_category, ErrorCategory.PAYLOAD_TOO_LARGE)
+        self.assertFalse(os.path.exists(os.path.join(sess, ".initialized.agy")))
+
+    async def test_plain_413_and_stdout_mention_do_not_trigger(self):
+        """普通 HTTP 413（stderr 承载，真实形态）行为不变（单次调用、会话
+        不清、无新会话通知）；预算措辞只出现在 stdout（stderr 干净）时也不
+        触发新会话重试。"""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.formatting import format_notice
+        from wechatbridge.result import ErrorCategory
+
+        sess = self._prepare_continuation()[0]
+        calls = []
+        responses = [
+            # (a) 普通 413：错误文本在 stderr（真实形态），绝不触发预算重试
+            ("", "Error: status 413: request payload size exceeds the limit", 1),
+            # (b) 预算措辞只在 stdout（stderr 干净）：同样不触发
+            ("request inline media budget exceeded", "", 1),
+        ]
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            out, err, rc = responses[len(calls) - 1]
+            return _FakeAgyProc(out, err, rc=rc)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()):
+            res1 = await agy_mod.run_agy("继续分析")
+            self.assertEqual(len(calls), 1, "plain 413 must spawn exactly once")
+            res2 = await agy_mod.run_agy("继续分析")
+
+        # (a) 普通 413：行为不变——单次调用、PAYLOAD_TOO_LARGE、会话未清、无通知
+        self.assertEqual(len(calls), 2, "one spawn per run_agy call")
+        self.assertEqual(res1.error_category, ErrorCategory.PAYLOAD_TOO_LARGE)
+        self.assertTrue(os.path.exists(os.path.join(sess, ".initialized.agy")))
+        notice = format_notice("已开启新会话", "旧对话媒体超限，旧上下文未继承。")
+        self.assertFalse(res1.text.startswith(notice))
+        # (b) stdout 提及预算措辞（stderr 干净）：不触发重试、无新会话通知
+        self.assertFalse(res2.ok)
+        self.assertFalse(res2.text.startswith(notice))
+
+    async def test_timeout_reaps_first_and_retry_process_groups(self):
+        """重试超时：首轮进程组先以 graceful=False+pgid 回收；重试进程以
+        graceful=True 回收；返回 TIMEOUT 卡片并前置新会话通知。"""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.formatting import format_notice
+        from wechatbridge.result import RunStatus
+
+        self._prepare_continuation()
+        procs = []
+
+        class _TimeoutProc(_FakeAgyProc):
+            async def communicate(self):
+                raise asyncio.TimeoutError()
+
+        async def spawn(*args, **_k):
+            if len(procs) == 0:
+                proc = _FakeAgyProc("partial", self.BUDGET_ERR_MAIN, rc=1)
+            else:
+                proc = _TimeoutProc("", "", rc=0)
+            procs.append(proc)
+            return proc
+
+        mock_term = AsyncMock()
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=mock_term):
+            res = await agy_mod.run_agy("继续分析")
+
+        self.assertEqual(len(procs), 2)
+        self.assertIs(res.status, RunStatus.TIMEOUT)
+        notice = format_notice("已开启新会话", "旧对话媒体超限，旧上下文未继承。")
+        self.assertTrue(res.text.startswith(notice))
+        self.assertIn("处理超时", res.text)
+        self.assertEqual(len(mock_term.await_args_list), 2)
+        first_call = mock_term.await_args_list[0]
+        self.assertIs(first_call.args[0], procs[0])
+        self.assertEqual(first_call.kwargs, {"graceful": False, "pgid": procs[0].pid})
+        retry_call = mock_term.await_args_list[1]
+        self.assertIs(retry_call.args[0], procs[1])
+        self.assertTrue(retry_call.kwargs.get("graceful"))
+
+    async def test_cancel_reaps_retry_group_and_reraises(self):
+        """重试被取消：重试进程以 graceful=False 回收，CancelledError 重抛；
+        首轮进程组已在重试前以 pgid 回收；外层对 process=None 的回收是空操作。"""
+        from wechatbridge import agy as agy_mod
+
+        self._prepare_continuation()
+        procs = []
+
+        class _CancelProc(_FakeAgyProc):
+            async def communicate(self):
+                raise asyncio.CancelledError()
+
+        async def spawn(*args, **_k):
+            if len(procs) == 0:
+                proc = _FakeAgyProc("partial", self.BUDGET_ERR_MAIN, rc=1)
+            else:
+                proc = _CancelProc("", "", rc=0)
+            procs.append(proc)
+            return proc
+
+        mock_term = AsyncMock()
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=mock_term):
+            with self.assertRaises(asyncio.CancelledError):
+                await agy_mod.run_agy("继续分析")
+
+        self.assertEqual(len(procs), 2)
+        # 三次回收：首轮（graceful=False+pgid）、重试（graceful=False）、
+        # 外层 handler 对 process=None 的空操作（证明重试前置 None 生效）。
+        self.assertEqual(len(mock_term.await_args_list), 3)
+        first_call = mock_term.await_args_list[0]
+        self.assertIs(first_call.args[0], procs[0])
+        self.assertEqual(first_call.kwargs, {"graceful": False, "pgid": procs[0].pid})
+        retry_call = mock_term.await_args_list[1]
+        self.assertIs(retry_call.args[0], procs[1])
+        self.assertFalse(retry_call.kwargs.get("graceful"))
+        outer_call = mock_term.await_args_list[2]
+        self.assertIsNone(outer_call.args[0])
+
+
 class TestCanonicalAgyModel(unittest.TestCase):
     """canonical_agy_model never fabricates a model id agy doesn't ship."""
 

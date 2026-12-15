@@ -42,7 +42,12 @@ _PAYLOAD_SIZE_RE = re.compile(
     r"request\s+payload\s+size\s+exceeds\s+the\s+limit"
     r"|payload\s+too\s+large"
     r"|request\s+entity\s+too\s+large"
-    r"|content[-\s]?length\s+(?:exceeds|exceeded|is\s+too\s+large)",
+    r"|content[-\s]?length\s+(?:exceeds|exceeded|is\s+too\s+large)"
+    # agy 1.5.31 inline-media budget: the two real stderr wordings. The cap
+    # group deliberately requires a filled-in number, so Go template strings
+    # like "(cap %d)" never match.
+    r"|request\s+inline\s+media\s+budget\s+exceeded"
+    r"|exceeds\s+remaining\s+inline\s+media\s+budget\s*\(\s*cap\s*\d+",
     re.IGNORECASE,
 )
 
