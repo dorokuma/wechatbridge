@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.22.2] - 2026-12-15
+
+### Added
+
+- **agy 内联媒体预算超限自动新会话重试一次**：续聊命中 agy 1.5.31 两种真实报错措辞（`request inline media budget exceeded` 与 `exceeds remaining inline media budget (cap <数字>)`；Go 模板串 `(cap %d)` 不匹配）且进程非零退出时触发——即使首轮 stdout 非空也触发，仅检查清洗后的 stderr；`first=True` 不重试。触发后先以 `terminate_process(graceful=False, pgid=首轮pid)` 回收首轮进程组并置 `process=None`，再仅清除 `.initialized.agy`（旧会话历史、附件、`prefs.json`、planning mode 与其它后端 `.initialized.<backend>` 标记全部保留，不调用 `_cmd_clear`、不动 `rec.epoch_boundary`），随后以在追加 `-c` 之前构造的 `fresh_cmd`（不含 `-c`，保留 `--model/--effort/--mode/--add-dir` 与原始 prompt/附件 @路径）新开会话重试一次：重试成功（rc==0 且 cleaned 非空）无条件 `mark_initialized`、`continued=False`，从显式链接 + 重试后 fallback 扫描提取产物，并前置不超过 90 字节的「已开启新会话」通知（旧对话媒体超限，旧上下文未继承）；重试失败（即便 stdout 非空也不当成功、不循环）按 `r_stderr_text or first_stderr` 归类（本措辞归 `PAYLOAD_TOO_LARGE`）并在错误文本前加同一新会话通知；重试超时以 `graceful=True` 回收重试进程并返回超时卡片（同样前置通知），取消以 `graceful=False` 回收后重抛；重试 EMPTY 保持不标记、不循环。`formatting._PAYLOAD_SIZE_RE` 同步覆盖两种措辞，普通 HTTP 413/payload too large 行为不变。
+
 ## [1.22.1] - 2026-12-10
 
 ### Added
