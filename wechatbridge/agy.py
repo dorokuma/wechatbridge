@@ -15,6 +15,7 @@ import time
 from urllib.parse import unquote
 
 from .config import config
+from .security import _write_persona_atomic
 from .runner_common import (
     MAX_ADD_DIRS,
     _sanitize_prompt_at_paths,
@@ -181,6 +182,33 @@ def _is_inline_media_budget_exceeded(stderr_text: str) -> bool:
     return bool(_INLINE_MEDIA_BUDGET_RE.search(clean_output(stderr_text)))
 
 
+def _strip_model_effort_args(cmd: list) -> list:
+    """Return *cmd* with ``--model`` / ``--effort`` flags (and values) removed.
+
+    Used whenever a retry must run on the agy DEFAULT model: the Claude quota
+    fallback, and the fresh-session retry that follows a quota fallback which
+    hit the inline-media budget. Everything from ``-p`` on is the user prompt:
+    never filtered, even when the prompt itself is literally ``--model`` /
+    ``--effort``.
+    """
+    out: list = []
+    skip_next = False
+    for idx, arg in enumerate(cmd):
+        if skip_next:
+            skip_next = False
+            continue
+        # Everything from ``-p`` on is the user prompt: never filter it, even
+        # when the prompt itself is literally "--model" / "--effort".
+        if arg == "-p":
+            out.extend(cmd[idx:])
+            break
+        if arg in ("--model", "--effort"):
+            skip_next = True
+            continue
+        out.append(arg)
+    return out
+
+
 async def _run_agy_default_model_fallback(
     cmd: list,
     *,
@@ -195,21 +223,7 @@ async def _run_agy_default_model_fallback(
     Returns a :class:`RunResult` when the fallback produces a reply (including
     a structured error), else ``None``. Used only for Claude quota fallback.
     """
-    fb_cmd = []
-    skip_next = False
-    for idx, arg in enumerate(cmd):
-        if skip_next:
-            skip_next = False
-            continue
-        # Everything from ``-p`` on is the user prompt: never filter it, even
-        # when the prompt itself is literally "--model" / "--effort".
-        if arg == "-p":
-            fb_cmd.extend(cmd[idx:])
-            break
-        if arg in ("--model", "--effort"):
-            skip_next = True
-            continue
-        fb_cmd.append(arg)
+    fb_cmd = _strip_model_effort_args(cmd)
     logger.info("Claude quota exhausted; retrying once with default agy model")
     proc = await asyncio.create_subprocess_exec(
         *fb_cmd,
@@ -249,6 +263,10 @@ async def _run_agy_default_model_fallback(
             mark_initialized(session_dir, backend="agy")
         return RunResult(text=display, artifacts=artifacts,
                          status=RunStatus.OK, backend="agy")
+    # Runtime-audit fix: reap the WHOLE process group of the failed fallback
+    # before returning the error -- communicate() only reaps the root, and a
+    # surviving background child would keep holding the session files.
+    await terminate_process(proc, graceful=False, pgid=proc.pid)
     return build_cli_error_result(
         err or out or "process exited abnormally", backend="agy"
     )
@@ -263,6 +281,7 @@ async def _run_agy_fresh_session_retry(
     first_stderr: str,
     model: str,
     extract_and_filter,
+    extra_notice: str = "",
 ) -> RunResult:
     """Retry ONCE in a brand-new agy session after an inline-media-budget error.
 
@@ -278,6 +297,9 @@ async def _run_agy_fresh_session_retry(
     (explicit links + post-retry fallback scan) and prefixes the short
     new-session notice. On retry failure/timeout the same notice is prefixed
     to the error/timeout card. Retry EMPTY stays unmarked and does not retry.
+    ``extra_notice`` (e.g. the default-model switch notice of a quota-fallback
+    retry) is prefixed BEFORE the new-session notice, but ONLY on success --
+    a failed retry keeps the user's preferences untouched.
     """
     notice = format_notice("已开启新会话", "旧对话媒体超限，旧上下文未继承。")
     snapshot_before = await asyncio.to_thread(_snapshot_regular_files, [session_dir])
@@ -345,8 +367,9 @@ async def _run_agy_fresh_session_retry(
         r_artifacts = merge_artifact_groups(r_artifacts, r_extra)
     r_display = _strip_file_links(r_cleaned)
     mark_initialized(session_dir, backend="agy")
+    prefixes = [p for p in (extra_notice, notice) if p]
     return RunResult(
-        text=notice + "\n\n" + r_display, artifacts=r_artifacts,
+        text="\n\n".join(prefixes) + "\n\n" + r_display, artifacts=r_artifacts,
         status=RunStatus.OK, backend="agy", model=model, continued=False,
     )
 
@@ -409,7 +432,8 @@ def ensure_gemini_dir() -> str:
     agents_dst = os.path.join(gemini_dir, "GEMINI.md")
     if not os.path.exists(agents_dst) and os.path.exists(agents_src):
         try:
-            shutil.copy(agents_src, agents_dst)
+            with open(agents_src, "rb") as f:
+                _write_persona_atomic(agents_dst, f.read())
         except OSError as e:
             logger.warning("Failed to copy default GEMINI.md: %s", e)
 
@@ -596,6 +620,47 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                             f"原模型 `{model}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
                         )
                         return replace(fb, text=notice + "\n\n" + fb.text)
+                    # Runtime-audit fix: the fallback failed AND its stderr
+                    # hit the inline-media budget on a continuation turn --
+                    # the old session is over the cap no matter which model
+                    # answers. Retry ONCE in a brand-new session (fresh_cmd
+                    # carries no -c); never loop. Reap the first-round group
+                    # as well as the fallback group before detaching it from
+                    # the outer handlers (communicate only reaps the root).
+                    # C-gate fix: the exhausted Claude model is exactly the
+                    # one over the cap, so the retry must NOT reuse the
+                    # Claude --model/--effort argv -- strip them (prompt kept,
+                    # no -c) and run on the agy default model instead.
+                    if not first and _is_inline_media_budget_exceeded(
+                        getattr(fb, "raw_error", "") or ""
+                    ):
+                        logger.warning(
+                            "agy inline media budget exceeded in quota "
+                            "fallback; retrying once in a fresh session "
+                            "with the default model"
+                        )
+                        await terminate_process(process, graceful=False, pgid=process.pid)
+                        process = None
+                        clear_initialized(session_dir, backend="agy")
+                        res = await _run_agy_fresh_session_retry(
+                            _strip_model_effort_args(fresh_cmd),
+                            env=env,
+                            session_dir=session_dir,
+                            timeout=timeout,
+                            first_stderr=getattr(fb, "raw_error", "") or stderr_text,
+                            model="",
+                            extract_and_filter=_extract_and_filter,
+                            extra_notice=format_notice(
+                                "已自动切换至默认模型",
+                                f"原模型 `{model}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
+                            ),
+                        )
+                        # Same commit rule as the plain fallback: only a real
+                        # reply persists the default-model switch; a failed or
+                        # empty fresh retry keeps the user's preferences.
+                        if res.ok:
+                            update_active_prefs(model="", effort="")
+                        return res
                     return fb
             # Inline-media budget exceeded (real agy 1.5.31 wording): the old
             # session's accumulated media is over the inline cap, so continuing
@@ -674,6 +739,37 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                         raise
                     r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                     r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
+                    # Runtime-audit fix: the retry round itself hit the
+                    # inline-media budget -- the old session is still over the
+                    # cap, so even non-empty stdout is NOT a success reply.
+                    # Retry ONCE in a brand-new session (fresh_cmd carries no
+                    # -c); never loop. Reap both the retry and first-round
+                    # process groups before detaching from the outer handlers.
+                    # C-gate fix: only a FAILED retry round (rc != 0) may be
+                    # short-circuited -- a rc==0 retry with a real answer must
+                    # never be discarded just because its stderr happens to
+                    # contain the budget wording.
+                    if (not first and retry_process.returncode != 0
+                            and _is_inline_media_budget_exceeded(r_stderr_text)):
+                        logger.warning(
+                            "agy inline media budget exceeded in retry round; "
+                            "retrying once in a fresh session"
+                        )
+                        await terminate_process(
+                            retry_process, graceful=False, pgid=retry_process.pid
+                        )
+                        await terminate_process(process, graceful=False, pgid=process.pid)
+                        process = None
+                        clear_initialized(session_dir, backend="agy")
+                        return await _run_agy_fresh_session_retry(
+                            fresh_cmd,
+                            env=env,
+                            session_dir=session_dir,
+                            timeout=timeout,
+                            first_stderr=r_stderr_text or stderr_text,
+                            model=model,
+                            extract_and_filter=_extract_and_filter,
+                        )
                     # Any useful stdout after retry counts as recovered (agy may exit non-zero)
                     if r_stdout_text:
                         r_artifacts = await asyncio.to_thread(
@@ -929,8 +1025,7 @@ def handle_persona(args: str) -> str:
     if subcmd == "set" and rest:
         os.makedirs(gemini_dir, exist_ok=True)
         try:
-            with open(gemini_path, "w", encoding="utf-8") as f:
-                f.write(rest)
+            _write_persona_atomic(gemini_path, rest.encode("utf-8"))
             return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
@@ -939,8 +1034,7 @@ def handle_persona(args: str) -> str:
         # No subcommand → treat whole args as content
         os.makedirs(gemini_dir, exist_ok=True)
         try:
-            with open(gemini_path, "w", encoding="utf-8") as f:
-                f.write(args.strip())
+            _write_persona_atomic(gemini_path, args.strip().encode("utf-8"))
             return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
@@ -979,7 +1073,8 @@ def handle_persona(args: str) -> str:
             return format_error('全局默认人格文档不存在')
         os.makedirs(gemini_dir, exist_ok=True)
         try:
-            shutil.copy(agents_src, gemini_path)
+            with open(agents_src, "rb") as f:
+                _write_persona_atomic(gemini_path, f.read())
             return format_ok('人格已重置为全局默认')
         except OSError as e:
             logger.error("Failed to reset persona: %s", e)

@@ -1400,7 +1400,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     else:
                         card = format_error(
                             "视频处理失败",
-                            f"视频下载失败（网络错误），请重新发。\n\n详情：{type(e).__name__}: {e}",
+                            "视频下载失败（网络错误），请重新发。",
                         )
                     if await _video_fail(card):
                         return

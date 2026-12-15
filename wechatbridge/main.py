@@ -489,6 +489,14 @@ async def process_message(client: ILinkClient, msg: dict) -> None:
     )
     try:
         await _process_message_impl(client, msg)
+    except asyncio.CancelledError:
+        # /stop or relogin drain cancelled this turn mid-flight: mark the
+        # record BEFORE the post-run hook fires so memory ingest (and any
+        # other persisting hook) skips a half-finished turn, then propagate.
+        _cancelled_rec = current_turn.get()
+        if _cancelled_rec is not None:
+            _cancelled_rec.cancelled = True
+        raise
     finally:
         if _progress_task is not None:
             _progress_task.cancel()
@@ -607,6 +615,8 @@ async def _main_loop_inner() -> None:
         client = ILinkClient()
         # 本轮 client 的在途消息任务（强引用持有，relogin 前排空，避免拿死连接发消息）
         msg_tasks: set = set()
+        # 串行 worker 在登录成功后创建；登录失败路径下为 None（finally 需判空）。
+        worker = None
         try:
             state_loaded = client.state.load()
 
@@ -693,8 +703,11 @@ async def _main_loop_inner() -> None:
             logger.info("收到退出信号")
             raise
         finally:
-            # 先排空/取消在途消息任务（含轻提示发送任务），再关连接，避免任务拿死 client 静默失败
-            drain_set = set(msg_tasks) | set(_active_msg_tasks)
+            # 先排空/取消在途消息任务（含轻提示发送任务）；_serial_worker 永不自行
+            # 结束，绝不能与消息任务一起 wait 到超时（空闲重登录会空等
+            # _DRAIN_TIMEOUT_S），必须排除在外、之后单独 cancel 并 await 收口，
+            # 再关连接，避免任务拿死 client 静默失败。
+            drain_set = (set(msg_tasks) | set(_active_msg_tasks)) - {worker}
             if drain_set:
                 logger.info(
                     "等待 %d 个在途消息任务完成（最长 %.0fs）...",
@@ -707,6 +720,18 @@ async def _main_loop_inner() -> None:
                         t.cancel()
                     await asyncio.gather(*still_pending, return_exceptions=True)
             _active_msg_tasks.clear()
+            if worker is not None:
+                worker.cancel()
+                try:
+                    await worker
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    # A worker that died on its own error must not skip the
+                    # connection close below (leaked socket / half-open
+                    # session). Drain order stays: drain first, cancel last.
+                    logger.exception(
+                        "串行 worker 异常退出，继续关闭连接: %s", e)
             await client.close()
 
         # Decide whether to re-login or exit

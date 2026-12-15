@@ -36,6 +36,10 @@ class TurnRecord:
     pre_assembly_user_text: str = ""
     epoch_boundary: bool = False
     consumed_pending_confirm: bool = False
+    # Runtime-audit fix: set by main.process_message when the turn was
+    # cancelled mid-flight (/stop or relogin drain). Post-run hooks that
+    # persist state (memory ingest) MUST skip such turns.
+    cancelled: bool = False
 
 
 current_turn: ContextVar[TurnRecord | None] = ContextVar(

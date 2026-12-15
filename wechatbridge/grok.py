@@ -16,6 +16,7 @@ import time
 import urllib.parse
 
 from .config import config
+from .security import _write_persona_atomic
 from .runner_common import (
     get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, parse_model_effort,
@@ -312,8 +313,7 @@ def handle_grok_persona(args: str) -> str:
     # set or implicit content
     if subcmd == "set" and rest:
         try:
-            with open(persona_path, "w", encoding="utf-8") as f:
-                f.write(rest)
+            _write_persona_atomic(persona_path, rest.encode("utf-8"))
             return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
@@ -321,8 +321,7 @@ def handle_grok_persona(args: str) -> str:
     elif subcmd and subcmd not in ("show", "clear", "reset", "set"):
         # No subcommand → treat whole args as content
         try:
-            with open(persona_path, "w", encoding="utf-8") as f:
-                f.write(args.strip())
+            _write_persona_atomic(persona_path, args.strip().encode("utf-8"))
             return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)

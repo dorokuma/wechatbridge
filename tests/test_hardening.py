@@ -9734,7 +9734,10 @@ class TestV116SingleUserAndRefAndFallback(unittest.IsolatedAsyncioTestCase):
             return _Proc("", quota, 1) if len(calls) == 1 else _Proc("partial output", "backend exploded", 1)
 
         rc.save_prefs({"backend": "agy", "model": "claude-opus-5-5-medium", "effort": "medium"})
+        # The failed fallback now reaps its own process group; the fake proc's
+        # pid=1 is not a real group, so mock the reap instead of signalling it.
         with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=AsyncMock()), \
              mock.patch.object(agy_mod, "mark_initialized") as marked:
             display, arts = await agy_mod.run_agy("hi")
             self.assertEqual(arts, [])
@@ -18052,6 +18055,1098 @@ class TestWCB1220R4VideoSave(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(os.listdir(videos2), [],
                          "a cancelled delivery must leave no final name")
+
+
+# ---------------------------------------------------------------------------
+# Runtime-audit hardening batch (fix/audit-hardening, baseline 8d90986):
+# 1) outbox flush cancel-safety (no re-send of delivered items/chunks),
+# 2) cancelled-turn memory hygiene (no empty-reply dedup lock),
+# 3) relogin drain must not wait the never-ending _serial_worker,
+# 4) agy fresh-session retry coverage for the quota-fallback / stream-retry
+#    rounds.
+# ---------------------------------------------------------------------------
+
+
+class TestOutboxCancelSafetyFlush(unittest.IsolatedAsyncioTestCase):
+    """Item 1: /stop 取消冲刷中的 flush 不得重发已发送条目/分片。"""
+
+    def setUp(self):
+        from wechatbridge import main as mm
+        from wechatbridge import outbox
+        self.mm = mm
+        self.outbox = outbox
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.path = os.path.join(self._td.name, "outbox.json")
+        self._orig_token = mm._latest_context_token
+        self._orig_user = mm._last_inbound_user
+        mm.reset_context_token()
+        self.addCleanup(self._restore)
+        outbox._reset_outbox_state_for_tests()
+
+    def _restore(self):
+        self.mm._latest_context_token = self._orig_token
+        self.mm._last_inbound_user = self._orig_user
+        self.outbox._reset_outbox_state_for_tests()
+
+    def _client(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "tok"
+        client._reply_to_user = "u1"
+        client.send_message = AsyncMock(return_value=SendResult.OK)
+        client.send_media = AsyncMock(return_value=SendResult.OK)
+        return client
+
+    async def test_cancel_mid_flush_keeps_only_undelivered_items(self):
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"):
+            self.outbox._outbox_append({"kind": "text", "text": "one"})
+            self.outbox._outbox_append({"kind": "text", "text": "two"})
+            self.outbox._outbox_append({"kind": "text", "text": "three"})
+
+            deliver_calls = []
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _deliver(client, payload, token):
+                deliver_calls.append(payload["text"])
+                if len(deliver_calls) == 2:
+                    started.set()
+                    await release.wait()  # item two hangs until the cancel lands
+                    return True
+                return True
+
+            with mock.patch.object(self.mm, "_deliver_now", new=_deliver):
+                task = asyncio.create_task(
+                    self.mm.flush_pending_replies(self._client(), "ctx"))
+                await asyncio.wait_for(started.wait(), 2.0)
+                task.cancel()      # /stop hits while item two is in flight
+                release.set()      # the shielded send still finishes OK
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+            # Item one was sent BEFORE the cancel and item two completed
+            # (shielded); only the undelivered "three" may remain on disk.
+            state = self.outbox._outbox_load_state()
+            self.assertEqual([i["text"] for i in state.items], ["three"])
+            self.assertTrue(state.flush_header_sent,
+                            "header was consumed by item one")
+
+            # Re-flush after the cancel: ONLY the undelivered item goes out,
+            # without a duplicate 补发 header and without re-sending one/two.
+            deliver_calls.clear()
+
+            async def _deliver2(client, payload, token):
+                deliver_calls.append(payload["text"])
+                return True
+
+            with mock.patch.object(self.mm, "_deliver_now", new=_deliver2):
+                await self.mm.flush_pending_replies(self._client(), "ctx")
+            self.assertEqual(len(deliver_calls), 1)
+            self.assertIn("three", deliver_calls[0])
+            self.assertNotIn("补发", deliver_calls[0])
+            self.assertEqual(self.outbox._outbox_load(), [])
+
+    async def test_missing_media_notice_requires_success_before_drop(self):
+        item = {"kind": "media", "path": os.path.join(self._td.name, "gone.png")}
+        for outcome, cancel in ((SendResult.FAILED, True), (False, False),
+                                (None, False), (asyncio.CancelledError, True),
+                                (SendResult.OK, True)):
+            with self.subTest(outcome=outcome, cancel=cancel), \
+                 mock.patch.object(self.mm.config, "pending_reply_path", self.path):
+                self.assertFalse(os.path.exists(item["path"]))
+                self.assertTrue(self.outbox._outbox_save([item]))
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def notify(client, text, **kwargs):
+                    started.set()
+                    await release.wait()
+                    if outcome is asyncio.CancelledError:
+                        raise asyncio.CancelledError("notice died")
+                    return outcome
+
+                async def drain(task, release):
+                    release.set()
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+                with mock.patch.object(self.mm, "send_to_user", new=AsyncMock(
+                        side_effect=notify)) as send, \
+                     mock.patch.object(self.mm, "_deliver_now", new_callable=AsyncMock) as deliver:
+                    task = asyncio.create_task(self.mm.flush_pending_replies(
+                        client=self._client(), context_token="ctx"))
+                    self.addAsyncCleanup(drain, task, release)
+                    await asyncio.wait_for(started.wait(), 2.0)
+                    self.assertEqual(send.await_count, 1)
+                    if cancel:
+                        self.assertTrue(task.cancel("stop"))
+                    release.set()
+                    if cancel:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        await task
+                    self.assertEqual(send.await_count, 1)
+                    deliver.assert_not_awaited()
+                    self.assertFalse(send.call_args.kwargs["queue_on_failure"])
+                    with open(self.path, encoding="utf-8") as f:
+                        self.assertEqual(json.load(f), [] if outcome is SendResult.OK else [item])
+
+                if outcome is not SendResult.OK:
+                    with mock.patch.object(self.mm, "send_to_user", new=AsyncMock(
+                            return_value=SendResult.OK)) as send:
+                        await self.mm.flush_pending_replies(client=self._client(), context_token="ctx")
+                        self.assertEqual(send.await_count, 1)
+                        with open(self.path, encoding="utf-8") as f:
+                            self.assertEqual(json.load(f), [])
+
+    async def test_cancel_mid_chunked_text_does_not_resend_sent_chunks(self):
+        client = self._client()
+        sent = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _send(**kw):
+            sent.append(kw["text"])
+            if len(sent) == 2:
+                started.set()
+                await release.wait()
+            return SendResult.OK
+        client.send_message = AsyncMock(side_effect=_send)
+
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"), \
+             mock.patch.object(self.mm.config, "message_chunk_chars", 10):
+            self.outbox._outbox_append({"kind": "text", "text": "A" * 50})
+            task = asyncio.create_task(
+                self.mm.flush_pending_replies(client, "ctx"))
+            await asyncio.wait_for(started.wait(), 2.0)
+            task.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            # The queued item (flush header + 50 chars, chunk limit 10)
+            # splits into MULTIPLE chunks; the shielded send finished ALL
+            # of them, so the item left the queue and re-flushes send
+            # nothing again. All assertions stay INSIDE the patched path.
+            self.assertGreater(len(sent), 1,
+                               "multi-chunk send must run under cancel")
+            self.assertTrue(all(c.strip() for c in sent))
+            self.assertEqual(self.outbox._outbox_load(), [])
+            first_count = len(sent)
+            await self.mm.flush_pending_replies(client, "ctx")
+            await self.mm.flush_pending_replies(client, "ctx")
+            self.assertEqual(len(sent), first_count,
+                             "re-flushes must not re-send any chunk")
+
+    async def test_double_cancel_mid_flush_keeps_only_undelivered_items(self):
+        """C-gate: TWO interleaved cancels must still wait for the in-flight
+        item's real outcome, persist it, then re-raise the FIRST cancel."""
+        with mock.patch.object(self.mm.config, "pending_reply_path", self.path), \
+             mock.patch.object(self.mm, "_latest_context_token", "ctx"):
+            self.outbox._outbox_append({"kind": "text", "text": "A"})
+            self.outbox._outbox_append({"kind": "text", "text": "B"})
+            self.outbox._outbox_append({"kind": "text", "text": "C"})
+
+            deliver_calls = []
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _deliver(client, payload, token):
+                deliver_calls.append(payload["text"])
+                if len(deliver_calls) == 2:
+                    started.set()
+                    await release.wait()  # item B hangs until released
+                    return True
+                return True
+
+            with mock.patch.object(self.mm, "_deliver_now", new=_deliver):
+                task = asyncio.create_task(
+                    self.mm.flush_pending_replies(self._client(), "ctx"))
+                await asyncio.wait_for(started.wait(), 2.0)
+                task.cancel()          # cancel #1 lands while B is in flight
+                for _ in range(3):     # let the handler reach its real-outcome wait
+                    await asyncio.sleep(0)
+                task.cancel()          # cancel #2 interleaved
+                release.set()          # B's send completes OK afterwards
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+            # B really finished (shielded through BOTH cancels): only the
+            # undelivered C may remain on disk.
+            state = self.outbox._outbox_load_state()
+            self.assertEqual([i["text"] for i in state.items], ["C"])
+            self.assertTrue(state.flush_header_sent,
+                            "header was consumed by item A")
+
+            deliver_calls.clear()
+
+            async def _deliver2(client, payload, token):
+                deliver_calls.append(payload["text"])
+                return True
+
+            with mock.patch.object(self.mm, "_deliver_now", new=_deliver2):
+                await self.mm.flush_pending_replies(self._client(), "ctx")
+            self.assertEqual(len(deliver_calls), 1)
+            self.assertIn("C", deliver_calls[0])
+            self.assertNotIn("补发", deliver_calls[0])
+            self.assertEqual(self.outbox._outbox_load(), [])
+
+
+class TestCancelTurnMemoryHygiene(unittest.IsolatedAsyncioTestCase):
+    """Item 2: 取消轮次不得污染记忆；空回复行可被真实回复替换且幂等保持。"""
+
+    def setUp(self):
+        from wechatbridge import main as mm
+        self.mm = mm
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self._patchers = [
+            mock.patch.object(mm.config, "session_base_dir", self.td.name),
+            mock.patch.object(mm.config, "progress_notice", False),
+        ]
+        for p in self._patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _client(self):
+        client = MagicMock()
+        client.state = MagicMock()
+        client.state.baseurl = "https://x"
+        client.state.bot_token = "t"
+        client.send_message = AsyncMock(return_value=SendResult.OK)
+        return client
+
+    async def test_process_message_marks_cancelled_record_before_hooks(self):
+        import wechatbridge.postrun as postrun
+        seen = []
+        postrun.clear_post_run_hooks()
+        self.addCleanup(postrun.clear_post_run_hooks)
+        postrun.register_post_run_hook(lambda rec: seen.append(rec))
+
+        async def _cancelled(client, msg):
+            raise asyncio.CancelledError()
+
+        msg = {"from_user_id": "u", "context_token": "c",
+               "item_list": [{"type": 1, "text_item": {"text": "hi"}}]}
+        with mock.patch.object(self.mm, "_process_message_impl", new=_cancelled):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.mm.process_message(self._client(), msg)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(getattr(seen[0], "cancelled", False),
+                        "cancelled turn must be flagged for post-run hooks")
+
+    async def test_cancelled_turn_skipped_by_memory_hook(self):
+        import wechatbridge.memory as memory_mod
+        import wechatbridge.memory_store as ms
+        import wechatbridge.postrun as postrun
+        from wechatbridge.memory import _post_run_hook
+        from wechatbridge.postrun import TurnRecord
+        from wechatbridge.result import RunResult, RunStatus
+
+        base = os.path.join(self.td.name, "mem")
+        db_path = os.path.join(base, "memory.db")
+        self.addCleanup(ms.close_all_memory_connections)
+        with mock.patch.object(ms, "ensure_memory_dirs", return_value=base), \
+             mock.patch.object(memory_mod.config, "memory_enabled", True):
+            ms.init_db(db_path)
+            postrun.start_background_worker(maxsize=8)
+            rec = TurnRecord(
+                user_text="hi",
+                run_result=RunResult(text="x", status=RunStatus.OK),
+                cancelled=True,
+                source_msg_ids=["msg-1"],
+            )
+            _post_run_hook(rec)
+            dropped = await postrun.shutdown_background(timeout=2)
+            self.assertEqual(dropped, 0)
+            conn = ms.get_connection(db_path)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0,
+                "a cancelled turn must never enter persistent memory")
+
+    async def test_dedup_empty_reply_row_can_be_filled_idempotence_kept(self):
+        import wechatbridge.memory as memory_mod
+        import wechatbridge.memory_store as ms
+        from wechatbridge.media import MediaItem
+        from wechatbridge.memory import _ingest_turn_sync
+        from PIL import Image
+
+        base = os.path.join(self.td.name, "mem")
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, exist_ok=True)
+        fp = os.path.join(sess, "picture.png")
+        with Image.new("RGB", (8, 8), "blue") as image:
+            image.save(fp)
+        item = MediaItem(kind="image", local_path=fp, mime="image/png")
+        db_path = os.path.join(base, "memory.db")
+        self.addCleanup(ms.close_all_memory_connections)
+        self.addCleanup(memory_mod.vector.invalidate_cache)
+        embedder = MagicMock(model_id="dedup-model", dim=2, supports_image=True)
+        embedder.embed_text.return_value = [[1.0, 0.0]]
+        embedder.embed_image.return_value = [1.0, 0.0]
+
+        def _payload(*, reply_text, dedup_key, status="ok", media=()):
+            return {
+                "epoch": None, "ts": time.time(), "user_text": "同一句话",
+                "reply_text": reply_text, "media": media, "instance": "default",
+                "dedup_key": dedup_key, "backend": "agy", "model": "m",
+                "status": status, "continued": False, "send_ok": True,
+                "artifacts": "[]", "session_dir": sess,
+            }
+
+        with mock.patch.object(ms, "ensure_memory_dirs", return_value=base), \
+             mock.patch.object(memory_mod.config, "memory_enabled", True), \
+             mock.patch.object(memory_mod.config, "embed_provider", "gemini"), \
+             mock.patch.object(memory_mod.config, "embed_daily_token_limit", 0), \
+             mock.patch.object(memory_mod.vector, "_shutdown", False), \
+             mock.patch.object(memory_mod.embed, "get_embedder", return_value=embedder), \
+             mock.patch.object(ms, "evict_media_lru", wraps=ms.evict_media_lru) as evict:
+            # 1) An empty reply has no media, but its original vector is stored.
+            _ingest_turn_sync(_payload(reply_text="", dedup_key="dk-1", status="error"))
+            embedder.embed_text.assert_called_once_with(["同一句话\n"])
+            embedder.embed_image.assert_not_called()
+            self.assertEqual(evict.call_count, 1)
+            conn = ms.get_connection(db_path)
+            rows = conn.execute(
+                "SELECT id, reply_text FROM turns WHERE dedup_key='dk-1'").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][1], "")
+            turn_id = rows[0][0]
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM turn_media").fetchone()[0], 0)
+            old_blob = conn.execute("SELECT vec FROM embeddings").fetchone()[0]
+            self.assertEqual(old_blob, memory_mod.embed.pack_f32([1.0, 0.0], 2))
+
+            # 2) Fill the same row AND archive/link media and refresh its vector.
+            embedder.embed_text.return_value = [[0.0, 1.0]]
+            _ingest_turn_sync(_payload(reply_text="真实回复", dedup_key="dk-1", media=(item,)))
+            self.assertEqual(embedder.embed_text.call_count, 2)
+            embedder.embed_text.assert_called_with(["同一句话\n真实回复"])
+            self.assertEqual(embedder.embed_image.call_count, 1)
+            self.assertEqual(evict.call_count, 2)
+            rows = conn.execute(
+                "SELECT id, reply_text, status FROM turns WHERE dedup_key='dk-1'").fetchall()
+            self.assertEqual(rows, [(turn_id, "真实回复", "ok")])
+            media_rows = conn.execute(
+                "SELECT tm.turn_id, tm.ord, m.rel_path FROM turn_media tm "
+                "JOIN media m ON m.sha256=tm.sha256").fetchall()
+            self.assertEqual(len(media_rows), 1)
+            self.assertEqual(media_rows[0][:2], (turn_id, 0))
+            archived = os.path.join(base, "media", media_rows[0][2])
+            self.assertTrue(os.path.isfile(archived))
+            with open(fp, "rb") as source, open(archived, "rb") as archive:
+                self.assertEqual(source.read(), archive.read())
+            embedder.embed_image.assert_called_once_with(archived, "image/png")
+            blobs = conn.execute(
+                "SELECT vec FROM embeddings WHERE owner_type='turn' AND owner_id=?",
+                (str(turn_id),)).fetchall()
+            self.assertEqual(blobs, [(memory_mod.embed.pack_f32([0.0, 1.0], 2),)])
+            self.assertNotEqual(blobs[0][0], old_blob)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0], 2)
+
+            # 3) A non-empty dedup is a no-op, including media/vector/eviction.
+            _ingest_turn_sync(_payload(reply_text="又一条", dedup_key="dk-1", media=(item,)))
+            self.assertEqual(embedder.embed_text.call_count, 2)
+            self.assertEqual(embedder.embed_image.call_count, 1)
+            self.assertEqual(evict.call_count, 2)
+            rows = conn.execute(
+                "SELECT reply_text FROM turns WHERE dedup_key='dk-1'").fetchall()
+            self.assertEqual(rows, [("真实回复",)])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM turn_media").fetchone()[0], 1)
+
+            # 4) Without a dedup id, the normal INSERT path still runs.
+            _ingest_turn_sync(_payload(reply_text="无 id 回复", dedup_key=None))
+            self.assertEqual(embedder.embed_text.call_count, 3)
+            self.assertEqual(evict.call_count, 3)
+            total = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+            self.assertEqual(total, 2)
+            last = conn.execute(
+                "SELECT reply_text FROM turns ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertEqual(last[0], "无 id 回复")
+
+
+class TestReloginDrainSkipsSerialWorker(unittest.IsolatedAsyncioTestCase):
+    """Item 3: 重登录排空不得把永不结束的 _serial_worker 一起 wait 到超时。"""
+
+    async def test_relogin_drain_does_not_wait_drain_timeout(self):
+        from wechatbridge import main as main_mod
+
+        fake_client = MagicMock()
+        fake_client.state = MagicMock()
+        fake_client.state.load.return_value = True
+        fake_client.state.baseurl = "https://ilink.test"
+        fake_client.state.bot_token = "tok-1"
+        fake_client.close = AsyncMock()
+
+        poll_calls = 0
+
+        async def _fake_get_updates(buf, baseurl, bot_token):
+            nonlocal poll_calls
+            poll_calls += 1
+            if poll_calls == 1:
+                return ([
+                    {"message_type": 1, "from_user_id": "u1",
+                     # Unique message_id: the process-wide msg dedup cache
+                     # outlives a single test, so a generic "m1" here would
+                     # make later tests (e.g. TestMainLoopSerialWiring) skip
+                     # their own m1 as a duplicate when classes run in this
+                     # order.
+                     "context_token": "c1", "message_id": "m-relogin-drain"},
+                ], "buf-1")
+            fake_client.state.bot_token = ""  # token died -> relogin path
+            return ([], "buf-1")
+
+        fake_client.get_updates = _fake_get_updates
+
+        class _StopLoop(BaseException):
+            pass
+
+        orig_sleep = asyncio.sleep
+
+        async def _fake_sleep(secs):
+            if secs == 2:
+                raise _StopLoop()
+            return await orig_sleep(secs)
+
+        async def _fake_pm(client, msg):
+            return None
+
+        with mock.patch.object(main_mod, "ILinkClient", return_value=fake_client), \
+             mock.patch.object(main_mod, "_DRAIN_TIMEOUT_S", 5.0), \
+             mock.patch.object(main_mod, "ensure_runtime_dirs"), \
+             mock.patch.object(main_mod, "clean_scratch"), \
+             mock.patch.object(main_mod, "update_check_loop", new=MagicMock()), \
+             mock.patch.object(main_mod, "periodic_clean_scratch", new=MagicMock()), \
+             mock.patch.object(main_mod, "_spawn_bg"), \
+             mock.patch.object(main_mod, "process_message", new=_fake_pm), \
+             mock.patch.object(main_mod.asyncio, "sleep", new=_fake_sleep):
+            t0 = time.monotonic()
+            with self.assertRaises(_StopLoop):
+                await asyncio.wait_for(main_mod.main_loop(), timeout=15.0)
+            elapsed = time.monotonic() - t0
+
+        # The old code waited the FULL _DRAIN_TIMEOUT_S (5s) for the
+        # never-ending serial worker; the fix must finish far below it.
+        self.assertLess(elapsed, 2.5,
+                        f"relogin drain took {elapsed:.1f}s; it must not wait "
+                        "for _serial_worker up to _DRAIN_TIMEOUT_S")
+        fake_client.close.assert_awaited_once()
+
+    async def test_relogin_worker_exception_still_closes_client(self):
+        """C-gate: a serial worker that died on its own error must not skip
+        client.close() in the relogin finally block."""
+        from wechatbridge import main as main_mod
+
+        fake_client = MagicMock()
+        fake_client.state = MagicMock()
+        fake_client.state.load.return_value = True
+        fake_client.state.baseurl = "https://ilink.test"
+        fake_client.state.bot_token = "tok-1"
+        fake_client.close = AsyncMock()
+
+        poll_calls = 0
+
+        async def _fake_get_updates(buf, baseurl, bot_token):
+            nonlocal poll_calls
+            poll_calls += 1
+            if poll_calls == 1:
+                # One real scheduler yield so the dying worker's first step
+                # runs BEFORE the relogin finally cancels it. No message is
+                # dispatched: a dead worker can never consume an enqueued
+                # turn, and this test targets the worker-exception path only.
+                await asyncio.sleep(0)
+                return ([], "buf-0")
+            fake_client.state.bot_token = ""  # token died -> relogin path
+            return ([], "buf-1")
+
+        fake_client.get_updates = _fake_get_updates
+
+        class _StopLoop(BaseException):
+            pass
+
+        orig_sleep = asyncio.sleep
+
+        async def _fake_sleep(secs):
+            if secs == 2:
+                raise _StopLoop()
+            return await orig_sleep(secs)
+
+        async def _dying_worker(client):
+            # Dies on its own error BEFORE the relogin finally runs.
+            raise RuntimeError("worker boom")
+
+        async def _fake_pm(client, msg):
+            return None
+
+        with mock.patch.object(main_mod, "ILinkClient", return_value=fake_client), \
+             mock.patch.object(main_mod, "_DRAIN_TIMEOUT_S", 5.0), \
+             mock.patch.object(main_mod, "ensure_runtime_dirs"), \
+             mock.patch.object(main_mod, "clean_scratch"), \
+             mock.patch.object(main_mod, "update_check_loop", new=MagicMock()), \
+             mock.patch.object(main_mod, "periodic_clean_scratch", new=MagicMock()), \
+             mock.patch.object(main_mod, "_spawn_bg"), \
+             mock.patch.object(main_mod, "_serial_worker", _dying_worker), \
+             mock.patch.object(main_mod, "process_message", new=_fake_pm), \
+             mock.patch.object(main_mod.asyncio, "sleep", new=_fake_sleep):
+            with self.assertRaises(_StopLoop):
+                await asyncio.wait_for(main_mod.main_loop(), timeout=15.0)
+
+        # The worker's own exception was logged, NOT propagated: the
+        # connection close must still run.
+        fake_client.close.assert_awaited_once()
+
+
+class TestAgyBudgetRetryFromFallbackAndStreamRound(unittest.IsolatedAsyncioTestCase):
+    """Item 4: 配额回退/流式重试轮命中内联媒体预算时也必须 fresh-session 重试一次。"""
+
+    BUDGET_ERR_MAIN = (
+        "Error: request inline media budget exceeded: this conversation's "
+        "inline media is over the cap"
+    )
+
+    def setUp(self):
+        from wechatbridge.config import config
+        self.td = tempfile.mkdtemp(prefix="wb-agy-budget2-")
+        self._patchers = [
+            mock.patch.object(config, "session_base_dir", self.td),
+            mock.patch.dict(
+                os.environ,
+                {"HOME": self.td, "WECHATBRIDGE_HOST_HOME": self.td},
+                clear=False,
+            ),
+            mock.patch.object(
+                config, "agy_scratch_dir", os.path.join(self.td, "scratch")
+            ),
+        ]
+        for p in self._patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patchers:
+            p.stop()
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def _prepare(self, model):
+        from wechatbridge.workspace import ensure_session_dir
+        from wechatbridge.runner_common import save_prefs
+        sess = ensure_session_dir()
+        with open(os.path.join(sess, ".initialized.agy"), "w") as f:
+            f.write("1")
+        save_prefs({"backend": "agy", "model": model, "effort": ""})
+        return sess
+
+    async def test_quota_fallback_budget_hit_retries_fresh_session(self):
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.runner_common import load_prefs
+        from wechatbridge.result import RunStatus
+
+        sess = self._prepare("claude-opus-5-5-medium")
+        quota = ("Third-party quota reached. Please switch to Gemini models. "
+                 "Resets in 142h4m22s. AGY_ERROR: RESOURCE_EXHAUSTED quota")
+        calls = []
+        procs = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            if len(calls) == 1:
+                proc = _FakeAgyProc("", quota, rc=1)              # claude quota exhausted
+            elif len(calls) == 2:
+                proc = _FakeAgyProc("", self.BUDGET_ERR_MAIN, rc=1)  # fallback hits budget
+            else:
+                self.assertEqual(mock_term.await_count, 2, "both groups reaped before fresh spawn")
+                proc = _FakeAgyProc("fresh session reply", "", rc=0)
+            procs.append(proc)
+            return proc
+
+        mock_term = AsyncMock()
+        real_clear = agy_mod.clear_initialized
+        clear_calls = []
+
+        def _spy_clear(session_dir, backend=""):
+            clear_calls.append((session_dir, backend))
+            return real_clear(session_dir, backend=backend)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=mock_term), \
+             mock.patch.object(agy_mod, "clear_initialized", new=_spy_clear):
+            res = await agy_mod.run_agy("继续")
+
+        self.assertEqual(len(calls), 3,
+                         "quota round + fallback + exactly one fresh retry")
+        self.assertIn("-c", calls[0])     # first round was a continuation
+        self.assertNotIn("-c", calls[2])  # fresh retry must NOT carry -c
+        # C-gate fix: the fresh retry runs on the agy DEFAULT model -- the
+        # exhausted Claude --model/--effort argv must be stripped (prompt kept).
+        self.assertNotIn("--model", calls[2])
+        self.assertNotIn("--effort", calls[2])
+        self.assertIn("继续", calls[2])
+        self.assertIs(res.status, RunStatus.OK)
+        # The retry ran on the DEFAULT model: the result carries model="".
+        self.assertEqual(res.model, "")
+        self.assertIn("fresh session reply", res.text)
+        self.assertIn("已开启新会话", res.text)
+        # C-gate fix: the fresh session SUCCEEDED on the default model, so the
+        # switch commits exactly like the plain Claude fallback: both notices
+        # prefix the reply (model switch first), stacked one after another.
+        self.assertIn("已自动切换至默认模型", res.text)
+        self.assertLess(res.text.index("已自动切换至默认模型"),
+                        res.text.index("已开启新会话"))
+        self.assertLess(res.text.index("已开启新会话"),
+                        res.text.index("fresh session reply"))
+        self.assertEqual(clear_calls, [(sess, "agy")])
+        # Reap both the failed fallback AND the initial quota round.
+        self.assertEqual(mock_term.await_args_list, [
+            mock.call(procs[1], graceful=False, pgid=procs[1].pid),
+            mock.call(procs[0], graceful=False, pgid=procs[0].pid),
+        ])
+        # C-gate fix: the fresh-session retry really answered on the default
+        # model, so -- like the plain Claude fallback -- the switch commits:
+        # prefs are cleared (model AND effort).
+        self.assertEqual(load_prefs().get("model"), "")
+        self.assertEqual(load_prefs().get("effort"), "")
+
+    async def test_stream_retry_round_budget_hit_retries_fresh_session(self):
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.result import RunStatus
+
+        sess = self._prepare("")  # no model -> no claude fallback interference
+        stream_err = (
+            "Error: the connection to the agent was interrupted before the response finished: "
+            "subscriber fell behind updates, stalled for 8s"
+        )
+        calls = []
+        procs = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            if len(calls) == 1:
+                proc = _FakeAgyProc("", stream_err, rc=1)  # transient stream error
+            elif len(calls) == 2:
+                proc = _FakeAgyProc("partial output", self.BUDGET_ERR_MAIN, rc=1)
+            else:
+                self.assertEqual(mock_term.await_count, 2, "both groups reaped before fresh spawn")
+                proc = _FakeAgyProc("fresh session reply", "", rc=0)
+            procs.append(proc)
+            return proc
+
+        mock_term = AsyncMock()
+        real_clear = agy_mod.clear_initialized
+        clear_calls = []
+
+        def _spy_clear(session_dir, backend=""):
+            clear_calls.append((session_dir, backend))
+            return real_clear(session_dir, backend=backend)
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=mock_term), \
+             mock.patch.object(agy_mod, "clear_initialized", new=_spy_clear), \
+             mock.patch.object(agy_mod.asyncio, "sleep", new=AsyncMock()):
+            res = await agy_mod.run_agy("继续")
+
+        self.assertEqual(len(calls), 3,
+                         "stream round + retry + exactly one fresh retry")
+        self.assertIn("-c", calls[0])
+        self.assertNotIn("-c", calls[2])
+        self.assertIs(res.status, RunStatus.OK)
+        self.assertIn("fresh session reply", res.text)
+        self.assertIn("已开启新会话", res.text)
+        self.assertNotIn("partial output", res.text,
+                         "non-empty stdout of a budget-hit retry is NOT a success reply")
+        self.assertEqual(clear_calls, [(sess, "agy")])
+        self.assertEqual(mock_term.await_args_list, [
+            mock.call(procs[1], graceful=False, pgid=procs[1].pid),
+            mock.call(procs[0], graceful=False, pgid=procs[0].pid),
+        ])
+
+    async def test_quota_fallback_budget_hit_fresh_retry_failure_keeps_prefs(self):
+        """C-gate: a FAILED fresh retry must not commit the default-model switch."""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.runner_common import load_prefs
+        from wechatbridge.result import RunStatus
+
+        sess = self._prepare("claude-opus-5-5-medium")
+        quota = ("Third-party quota reached. Please switch to Gemini models. "
+                 "AGY_ERROR: RESOURCE_EXHAUSTED quota")
+        calls = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            if len(calls) == 1:
+                return _FakeAgyProc("", quota, rc=1)                 # claude quota exhausted
+            if len(calls) == 2:
+                return _FakeAgyProc("", self.BUDGET_ERR_MAIN, rc=1)  # fallback hits budget
+            return _FakeAgyProc("", "backend exploded", rc=1)        # fresh retry ALSO fails
+
+        mock_term = AsyncMock()
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=mock_term), \
+             mock.patch.object(agy_mod, "clear_initialized", wraps=agy_mod.clear_initialized):
+            res = await agy_mod.run_agy("继续")
+
+        self.assertEqual(len(calls), 3, "quota round + fallback + one fresh retry, no loop")
+        self.assertNotIn("-c", calls[2])
+        self.assertNotIn("--model", calls[2])
+        self.assertNotIn("--effort", calls[2])
+        self.assertIn("继续", calls[2])
+        # A FAILED fresh retry keeps the user's model/effort prefs untouched
+        # and must NOT announce a model switch that never happened.
+        self.assertEqual(load_prefs().get("model"), "claude-opus-5-5-medium")
+        self.assertEqual(load_prefs().get("effort"), "")
+        self.assertNotIn("已自动切换至默认模型", res.text)
+        # The new-session notice still prefixes the error card (unchanged);
+        # the card itself is a real structured ERROR (unknown stderr).
+        self.assertIn("已开启新会话", res.text)
+        self.assertIs(res.status, RunStatus.ERROR)
+        self.assertIn("🔴", res.text)
+
+    async def test_stream_retry_round_rc0_success_not_discarded_by_budget_stderr(self):
+        """C-gate: a rc==0 retry with a real answer is kept even if its stderr
+        happens to contain the inline-media-budget wording."""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge.result import RunStatus
+
+        self._prepare("")  # continuation turn, no model -> no claude fallback
+        stream_err = (
+            "Error: the connection to the agent was interrupted before the response finished: "
+            "subscriber fell behind updates, stalled for 8s"
+        )
+        calls = []
+
+        async def spawn(*args, **_k):
+            calls.append(list(args))
+            if len(calls) == 1:
+                return _FakeAgyProc("", stream_err, rc=1)  # transient stream error
+            # Retry round SUCCEEDS (rc=0, real answer) but its stderr happens
+            # to contain the budget wording -- must NOT be discarded.
+            return _FakeAgyProc("good answer after retry", self.BUDGET_ERR_MAIN, rc=0)
+
+        mock_term = AsyncMock()
+        clear_spy = mock.Mock(wraps=agy_mod.clear_initialized)
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+             mock.patch.object(agy_mod, "terminate_process", new=mock_term), \
+             mock.patch.object(agy_mod, "clear_initialized", new=clear_spy), \
+             mock.patch.object(agy_mod.asyncio, "sleep", new=AsyncMock()):
+            res = await agy_mod.run_agy("继续")
+
+        self.assertEqual(len(calls), 2,
+                         "rc==0 success must NOT trigger a fresh retry")
+        self.assertIs(res.status, RunStatus.OK)
+        self.assertIn("good answer after retry", res.text)
+        self.assertNotIn("已开启新会话", res.text)
+        clear_spy.assert_not_called()
+
+
+class TestSecurityAuditMedia(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from wechatbridge import ilink as il
+        self.il = il
+        self.client = il.ILinkClient.__new__(il.ILinkClient)
+        self.client.http_client = MagicMock()
+        self.client.http_client.aclose = AsyncMock()
+        self.addAsyncCleanup(self.client.close)
+
+    async def test_buffered_download_rejects_302_without_following(self):
+        import base64
+        il = self.il
+        response = MagicMock(status_code=302, is_redirect=True, headers={})
+        response.raise_for_status.return_value = None  # must not rely on this
+        ciphertext = il._encrypt_aes_ecb(b"redirect body", bytes(range(16)))
+
+        async def chunks():
+            yield ciphertext
+
+        response.aiter_bytes = chunks
+        cm = AsyncMock()
+        cm.__aenter__.return_value = response
+        self.client.http_client.stream.return_value = cm
+        with self.assertRaisesRegex(RuntimeError, "302.*重定向拒绝"):
+            await self.client.download_and_decrypt_media({
+                "aes_key": base64.b64encode(bytes(range(16))).decode(), "encrypt_query_param": "q",
+            })
+        self.client.http_client.stream.assert_called_once()
+        self.assertIs(self.client.http_client.stream.call_args.kwargs["follow_redirects"], False)
+        response.raise_for_status.assert_not_called()
+
+    async def test_upload_rejects_302_without_following(self):
+        response = MagicMock(status_code=302, is_redirect=True,
+                             headers={"x-encrypted-param": "redirect-param"})
+        response.raise_for_status.return_value = None
+        self.client.http_client.post = AsyncMock(return_value=response)
+        with self.assertRaisesRegex(RuntimeError, "302.*重定向拒绝"):
+            await self.client.upload_ciphertext(
+                upload_url="https://cdn.weixin.qq.com/upload", ciphertext=b"cipher",
+            )
+        self.client.http_client.post.assert_awaited_once()
+        self.assertIs(self.client.http_client.post.call_args.kwargs["follow_redirects"], False)
+        response.raise_for_status.assert_not_called()
+
+    async def test_illegal_upload_full_url_falls_back_or_refuses(self):
+        client = self.client
+        client.upload_ciphertext = AsyncMock(return_value="enc")
+        client.send_media_message = AsyncMock(return_value=SendResult.OK)
+        with mock.patch.object(self.il, "_read_hash_and_encrypt_media",
+                               return_value=(5, "md5", b"cipher")), \
+             mock.patch.object(self.il.config, "cdn_base_url", "https://cdn.weixin.qq.com"):
+            client.get_upload_url = AsyncMock(return_value=("fallback q&x", "http://127.0.0.1/upload"))
+            result = await client.send_media(
+                to_user_id="u", baseurl="https://ilink.test", bot_token="fake",
+                context_token="ctx", path="picture.png",
+            )
+            self.assertIs(result, SendResult.OK)
+            client.upload_ciphertext.assert_awaited_once()
+            url = client.upload_ciphertext.call_args.kwargs["upload_url"]
+            self.assertTrue(url.startswith("https://cdn.weixin.qq.com/upload?"), url)
+            self.assertIn("encrypted_query_param=fallback%20q%26x", url)
+            client.send_media_message.assert_awaited_once()
+            client.upload_ciphertext.reset_mock()
+            client.send_media_message.reset_mock()
+            client.get_upload_url.return_value = ("", "http://127.0.0.1/upload")
+            with self.assertRaises(ValueError):
+                await client.send_media(
+                    to_user_id="u", baseurl="https://ilink.test", bot_token="fake",
+                    context_token="ctx", path="picture.png",
+                )
+            client.upload_ciphertext.assert_not_awaited()
+            client.send_media_message.assert_not_awaited()
+
+    async def test_video_failure_card_hides_exception_details(self):
+        from wechatbridge import main as mm
+        from wechatbridge import inbound_media as im
+        with tempfile.TemporaryDirectory() as td:
+            client = MagicMock()
+            msg = {"from_user_id": "u", "context_token": "ctx", "item_list": [
+                {"type": 5, "video_item": {"media": {
+                    "aes_key": "00" * 16, "encrypt_query_param": "q",
+                }}},
+            ]}
+            sent = AsyncMock(return_value=SendResult.OK)
+            gate = AsyncMock()
+            with mock.patch.object(mm.config, "session_base_dir", td), \
+                 mock.patch.object(mm, "load_prefs", return_value={"backend": "agy", "model": "gemini-3-pro"}), \
+                 mock.patch.object(mm, "send_to_user", new=sent), \
+                 mock.patch.object(mm, "gate_and_run", new=gate), \
+                 mock.patch.object(mm, "flush_pending_replies", new=AsyncMock()), \
+                 mock.patch.object(im, "download_and_save_media", new=AsyncMock(
+                     side_effect=OSError("/private/persona/secret.txt failed"))) as download:
+                await mm._process_message_body(client, msg)
+                download.assert_awaited_once()
+                sent.assert_awaited_once()
+                card = sent.call_args.args[1]
+                self.assertIn("视频下载失败", card)
+                self.assertNotIn("/private/persona/secret.txt", card)
+                self.assertNotIn("OSError", card)
+                gate.assert_not_awaited()
+                sent.reset_mock()
+                download.reset_mock(side_effect=True)
+                download.side_effect = ValueError("入站视频过大 /private/persona/secret.txt")
+                await mm._process_message_body(client, msg)
+                download.assert_awaited_once()
+                sent.assert_awaited_once()
+                self.assertIn("视频太大", sent.call_args.args[1])
+                self.assertNotIn("/private", sent.call_args.args[1])
+                gate.assert_not_awaited()
+
+
+class TestSecurityAuditPaths(unittest.TestCase):
+    def setUp(self):
+        from wechatbridge import security as sec
+        self.sanitize = sec._sanitize_prompt_at_paths
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.session = os.path.join(self.td.name, "session")
+        os.mkdir(self.session)
+
+    def test_file_uri_authorities_blocked_local_absolute_allowed(self):
+        for host in ("localhost", "127.0.0.1"):
+            with self.subTest(host=host):
+                self.assertEqual(self.sanitize("@file://" + host + "/report.txt", self.session),
+                                 "[blocked-path]")
+        allowed = "@file://" + self.session + "/report.txt"
+        self.assertEqual(self.sanitize(allowed, self.session), allowed)
+
+    def test_double_encoded_traversal_blocked(self):
+        prompt = "@%252e%252e/outside/report.txt"
+        self.assertEqual(self.sanitize(prompt, self.session), "[blocked-path]")
+        allowed = "@" + self.session + "/report%20one.txt"
+        self.assertEqual(self.sanitize(allowed, self.session), allowed)
+
+    def test_decoded_nul_fails_closed(self):
+        for token in ("@%00", "@./%00/report.txt"):
+            with self.subTest(token=token):
+                self.assertEqual(self.sanitize(token, self.session), "[blocked-path]")
+
+    def test_file_scheme_uppercase_passes_candidate_gate(self):
+        """C-gate: the candidate gate is case-insensitive for the file: scheme,
+        so an uppercase @FILE: token cannot smuggle a sensitive session
+        dotfile through as a bare token."""
+        self.assertEqual(self.sanitize("@FILE:.env", self.session),
+                         "[blocked-path]")
+        allowed = "@FILE:" + self.session + "/report.txt"
+        self.assertEqual(self.sanitize(allowed, self.session), allowed)
+        self.assertEqual(self.sanitize("@FILE:/etc/passwd", self.session),
+                         "[blocked-path]")
+
+    def test_persona_atomic_pins_parent_dir_fd_on_capable_platform(self):
+        """C-gate: on a dir_fd-capable POSIX platform (Linux) the persona write
+        takes the PINNED-PARENT branch -- entry ops carry dir_fd and
+        os.replace keeps src/dst dir_fd -- and stays functionally correct."""
+        from wechatbridge import security as sec
+
+        capable = (getattr(os, "O_NOFOLLOW", 0) and getattr(os, "O_DIRECTORY", 0)
+                   and {os.open, os.stat, os.unlink, os.rename}
+                   <= getattr(os, "supports_dir_fd", set()))
+        if not capable:
+            self.skipTest("platform lacks dir_fd pinning capabilities")
+        path = os.path.join(self.session, "persona.txt")
+        # NOTE: only os.replace is spied -- can_pin checks the IDENTITY of
+        # os.open/os.stat/os.unlink/os.rename against os.supports_dir_fd at
+        # call time, so replacing those would flip the capability check off.
+        # os.replace is NOT part of that check, and the pinned branch is the
+        # only one passing src/dst dir_fd kwargs to it.
+        with mock.patch.object(sec.os, "replace", wraps=os.replace) as mock_replace:
+            sec._write_persona_atomic(path, b"pinned persona")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"pinned persona")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        # Pinned-branch proof: os.replace kept src/dst dir_fd (the fallback
+        # branch passes none -- see test_persona_atomic_without_posix_...).
+        mock_replace.assert_called_once()
+        rep_kwargs = mock_replace.call_args.kwargs
+        self.assertIsNotNone(rep_kwargs.get("src_dir_fd"))
+        self.assertIsNotNone(rep_kwargs.get("dst_dir_fd"))
+        self.assertFalse(any(n.startswith(".tmp_persona_")
+                             for n in os.listdir(self.session)))
+
+    def test_persona_atomic_bare_filename_pins_cwd(self):
+        """C-gate: a bare filename (no directory part) pins os.curdir instead
+        of failing on the empty parent path."""
+        from wechatbridge import security as sec
+
+        capable = (getattr(os, "O_NOFOLLOW", 0) and getattr(os, "O_DIRECTORY", 0)
+                   and {os.open, os.stat, os.unlink, os.rename}
+                   <= getattr(os, "supports_dir_fd", set()))
+        if not capable:
+            self.skipTest("platform lacks dir_fd pinning capabilities")
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.session)
+            sec._write_persona_atomic("persona_bare.txt", b"bare")
+            with open(os.path.join(self.session, "persona_bare.txt"), "rb") as f:
+                self.assertEqual(f.read(), b"bare")
+        finally:
+            os.chdir(old_cwd)
+
+    def test_persona_atomic_without_posix_capabilities(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from wechatbridge import security as sec
+
+        path = Path(self.session) / "persona.txt"
+        canary = Path(self.td.name) / "canary"
+        canary.write_bytes(b"untouched")
+        for missing in ("flags", "dir_fd"):
+            with self.subTest(missing=missing):
+                platform_os = SimpleNamespace(**vars(os))
+                if missing == "flags":
+                    del platform_os.O_DIRECTORY
+                    del platform_os.O_NOFOLLOW
+                else:
+                    platform_os.supports_dir_fd = set()
+                platform_os.replace = mock.Mock(wraps=os.replace)
+                with mock.patch.object(sec, "os", new=platform_os):
+                    path.write_bytes(b"old persona")
+                    sec._write_persona_atomic(str(path), b"new persona")
+                    platform_os.replace.assert_called_once()
+                    args, kwargs = platform_os.replace.call_args
+                    self.assertEqual(kwargs, {})
+                    self.assertEqual(os.path.dirname(args[0]), self.session)
+                    self.assertEqual(args[1], str(path))
+                    self.assertEqual(path.read_bytes(), b"new persona")
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    path.unlink()
+                    platform_os.replace.reset_mock()
+                    for kind in ("symlink", "hardlink", "directory"):
+                        with self.subTest(kind=kind):
+                            if kind == "symlink":
+                                path.symlink_to(canary)
+                            elif kind == "hardlink":
+                                os.link(canary, path)
+                            else:
+                                path.mkdir()
+                            with self.assertRaisesRegex(OSError, "linked or non-regular persona"):
+                                sec._write_persona_atomic(str(path), b"blocked")
+                            platform_os.replace.assert_not_called()
+                            self.assertEqual(canary.read_bytes(), b"untouched")
+                            if kind == "directory":
+                                path.rmdir()
+                            else:
+                                path.unlink()
+                    parent_link = Path(self.td.name) / "linked-parent"
+                    parent_link.symlink_to(self.session, target_is_directory=True)
+                    with self.assertRaises(OSError):
+                        sec._write_persona_atomic(str(parent_link / path.name), b"blocked")
+                    platform_os.replace.assert_not_called()
+                    self.assertFalse(path.exists())
+                    parent_link.unlink()
+                    self.assertFalse(any(n.startswith(".tmp_persona_")
+                                         for n in os.listdir(self.session)))
+
+    def test_persona_writes_do_not_follow_links(self):
+        from wechatbridge import agy, grok, codex
+        home = os.path.join(self.td.name, "home")
+        os.makedirs(os.path.join(home, ".gemini"))
+        with open(os.path.join(home, ".gemini", "GEMINI.md"), "w") as f:
+            f.write("default persona")
+        cases = [(agy, agy.handle_persona, ".gemini/GEMINI.md", "get_session_dir"),
+                 (grok, grok.handle_grok_persona, "grok_persona.txt", "get_session_dir"),
+                 (codex, codex.handle_codex_persona, "AGENTS.md", "ensure_session_dir")]
+        with mock.patch.dict(os.environ, {"HOME": home, "WECHATBRIDGE_HOST_HOME": home}):
+            for mod, handler, relative, getdir in cases:
+                for command in ("set new persona", "implicit persona", *(["reset"] if mod is agy else [])):
+                    for link_kind in ("symlink", "hardlink"):
+                        with self.subTest(backend=mod.__name__, command=command, link=link_kind):
+                            path = os.path.join(self.session, relative)
+                            os.makedirs(os.path.dirname(path), exist_ok=True)
+                            target = os.path.join(self.td.name, "canary")
+                            with open(target, "w") as f:
+                                f.write("untouched")
+                            if link_kind == "symlink":
+                                os.symlink(target, path)
+                            else:
+                                os.link(target, path)
+                            with mock.patch.object(mod, getdir, return_value=self.session):
+                                handler(command)
+                            with open(target) as f:
+                                actual = f.read()
+                            os.unlink(path)  # clean even when the canary assertion fails
+                            self.assertEqual(actual, "untouched")
+                            with mock.patch.object(mod, getdir, return_value=self.session):
+                                handler(command)
+                            with open(path) as f:
+                                actual = f.read()
+                            mode = os.stat(path).st_mode & 0o777
+                            os.unlink(path)
+                            self.assertEqual(actual, "default persona" if command == "reset"
+                                             else command.removeprefix("set "))
+                            self.assertEqual(mode, 0o600)
+            # Default copy must not follow a dangling GEMINI.md symlink.
+            path = os.path.join(self.session, ".gemini", "GEMINI.md")
+            target = os.path.join(self.td.name, "missing-canary")
+            os.symlink(target, path)
+            with mock.patch.object(agy, "ensure_session_dir", return_value=self.session):
+                agy.ensure_gemini_dir()
+            self.assertFalse(os.path.exists(target))
+            os.unlink(path)
+            with mock.patch.object(agy, "ensure_session_dir", return_value=self.session):
+                agy.ensure_gemini_dir()
+            with open(path) as f:
+                self.assertEqual(f.read(), "default persona")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertFalse(any(n.startswith(".tmp_persona_") for n in os.listdir(self.session)))
 
 
 if __name__ == "__main__":

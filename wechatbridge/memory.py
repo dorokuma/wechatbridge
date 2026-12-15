@@ -198,6 +198,10 @@ def _canonical_dedup_key(rec: TurnRecord, user_text: str) -> str | None:
 def _post_run_hook(rec: TurnRecord) -> None:
     if not getattr(config, "memory_enabled", False):
         return
+    if getattr(rec, "cancelled", False):
+        # Cancelled mid-flight (/stop, relogin drain): the reply was
+        # interrupted and must never enter persistent memory.
+        return
     if rec.consumed_pending_confirm:
         # The reply that just approved/executed a pending confirm must never
         # be ingested into the just-cleared store.
@@ -376,21 +380,43 @@ def _ingest_turn_sync(p: dict) -> None:
             store.set_meta("epoch", str(target_epoch), conn)
         session_dir = p.get("session_dir", "")
 
+        turn_id = None
         dedup = p["dedup_key"]
         if dedup:
-            exist = conn.execute("SELECT id FROM turns WHERE dedup_key = ?", (dedup,)).fetchone()
+            exist = conn.execute(
+                "SELECT id, reply_text FROM turns WHERE dedup_key = ?", (dedup,)
+            ).fetchone()
             if exist:
-                return  # idempotent: already ingested
-        cur = conn.execute(
-            "INSERT INTO turns(ts, epoch, backend, model, status, continued, send_ok, "
-            "dedup_key, user_text, reply_text, artifacts_json) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (now, target_epoch, p["backend"], p["model"], p["status"],
-             1 if p["continued"] else 0,
-             None if p["send_ok"] is None else (1 if p["send_ok"] else 0),
-             dedup, p["user_text"], p["reply_text"], p["artifacts"]),
-        )
-        turn_id = cur.lastrowid
+                # A cancelled/failed turn can leave an EMPTY reply_text behind
+                # while its dedup_key stays locked forever. A later genuinely
+                # successful payload for the SAME messages fills that empty
+                # row instead of dropping the reply or inserting a duplicate.
+                # Every other dedup hit stays idempotent (no-op).
+                if not (exist[1] or "").strip() and (p["reply_text"] or "").strip():
+                    conn.execute(
+                        "UPDATE turns SET ts = ?, epoch = ?, backend = ?, model = ?, "
+                        "status = ?, continued = ?, send_ok = ?, reply_text = ?, "
+                        "artifacts_json = ? WHERE id = ?",
+                        (now, target_epoch, p["backend"], p["model"], p["status"],
+                         1 if p["continued"] else 0,
+                         None if p["send_ok"] is None else (1 if p["send_ok"] else 0),
+                         p["reply_text"], p["artifacts"], exist[0]),
+                    )
+                    logger.info("memory_dedup_filled turn_id=%d", exist[0])
+                    turn_id = exist[0]
+                else:
+                    return  # idempotent: already ingested
+        if turn_id is None:
+            cur = conn.execute(
+                "INSERT INTO turns(ts, epoch, backend, model, status, continued, send_ok, "
+                "dedup_key, user_text, reply_text, artifacts_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (now, target_epoch, p["backend"], p["model"], p["status"],
+                 1 if p["continued"] else 0,
+                 None if p["send_ok"] is None else (1 if p["send_ok"] else 0),
+                 dedup, p["user_text"], p["reply_text"], p["artifacts"]),
+            )
+            turn_id = cur.lastrowid
         media_root = os.path.join(base, "media")
         sha_by_ord: dict = {}
         for item in p["media"]:
