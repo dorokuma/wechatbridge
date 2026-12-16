@@ -751,6 +751,87 @@ class TestGrokSessionScanArtifacts(unittest.TestCase):
             self.assertFalse(any(os.path.realpath(images_dir) in p for p in paths))
             self.assertFalse(any(os.path.realpath(files_dir) in p for p in paths))
 
+    def test_scan_abort_dir_limit_returns_empty_and_warns(self):
+        """POSIX fd-anchored walk: >200 dirs -> [] + WARNING (kind/limit/count)."""
+        from wechatbridge.grok import _scan_grok_session_artifacts
+
+        with tempfile.TemporaryDirectory() as session_dir:
+            for i in range(201):
+                os.makedirs(os.path.join(session_dir, f"d_{i:03d}"))
+            with self.assertLogs("grok_runner", level="WARNING") as cm:
+                arts = _scan_grok_session_artifacts(session_dir, since=time.time())
+            self.assertEqual(arts, [], "dir-limit abort must return []")
+            self.assertIn("directory-count", cm.output[0])
+            self.assertIn("limit=200", cm.output[0])
+            self.assertIn("observed=201", cm.output[0])
+
+    def test_scan_abort_file_limit_returns_empty_and_warns(self):
+        """POSIX fd-anchored walk: >2000 files -> [] + WARNING; no file names."""
+        from wechatbridge.grok import _scan_grok_session_artifacts
+
+        with tempfile.TemporaryDirectory() as session_dir:
+            for i in range(2001):
+                with open(os.path.join(session_dir, f"f_{i:04d}.txt"), "wb") as f:
+                    f.write(b"x")
+            with self.assertLogs("grok_runner", level="WARNING") as cm:
+                arts = _scan_grok_session_artifacts(session_dir, since=time.time())
+            self.assertEqual(arts, [], "file-limit abort must return []")
+            self.assertIn("file-count", cm.output[0])
+            self.assertIn("limit=2000", cm.output[0])
+            self.assertIn("observed=2001", cm.output[0])
+            self.assertNotIn("f_2000.txt", cm.output[0], "file names must not leak into the log")
+
+    def test_scan_abort_scan_time_returns_empty_and_warns(self):
+        """POSIX fd-anchored walk: scan over 2s -> [] + WARNING (stubbed clock)."""
+        from wechatbridge import grok as grok_mod
+        from wechatbridge.grok import _scan_grok_session_artifacts
+
+        with tempfile.TemporaryDirectory() as session_dir:
+            os.makedirs(os.path.join(session_dir, "sub"))
+            fake_time = mock.Mock(wraps=time)
+            # t_start=1010.0, first per-dir check at 1020.0 -> elapsed 10s > 2s.
+            state = {"t": 1000.0}
+
+            def fake_monotonic():
+                state["t"] += 10.0
+                return state["t"]
+
+            fake_time.monotonic.side_effect = fake_monotonic
+            with mock.patch.object(grok_mod, "time", fake_time):
+                with self.assertLogs("grok_runner", level="WARNING") as cm:
+                    arts = _scan_grok_session_artifacts(session_dir, since=time.time())
+            self.assertEqual(arts, [], "scan-time abort must return []")
+            self.assertIn("scan-time", cm.output[0])
+            self.assertIn("limit=2.0", cm.output[0])
+            self.assertIn("observed=10.0", cm.output[0])
+
+    def test_scan_abort_nonposix_walk_returns_empty_and_warns(self):
+        """Non-POSIX os.walk fallback: >200 dirs -> [] + WARNING (same contract)."""
+        from wechatbridge.grok import _scan_grok_session_artifacts
+
+        with tempfile.TemporaryDirectory() as session_dir:
+            for i in range(201):
+                os.makedirs(os.path.join(session_dir, f"d_{i:03d}"))
+            # Force the path-walk fallback even on Linux.
+            with mock.patch.object(os, "supports_dir_fd", frozenset()):
+                with self.assertLogs("grok_runner", level="WARNING") as cm:
+                    arts = _scan_grok_session_artifacts(session_dir, since=time.time())
+            self.assertEqual(arts, [], "walk-branch abort must return []")
+            self.assertIn("directory-count", cm.output[0])
+            self.assertIn("limit=200", cm.output[0])
+
+    def test_scan_within_limits_no_warning(self):
+        """Normal in-budget scan collects artifacts and stays silent."""
+        from wechatbridge.grok import _scan_grok_session_artifacts
+
+        with tempfile.TemporaryDirectory() as session_dir:
+            pdf = os.path.join(session_dir, "out.pdf")
+            with open(pdf, "wb") as f:
+                f.write(b"%PDF-1.4")
+            with self.assertNoLogs("grok_runner", level="WARNING"):
+                arts = _scan_grok_session_artifacts(session_dir, since=time.time())
+            self.assertEqual([p for _, p in arts], [os.path.realpath(pdf)])
+
 
 class TestGrokAuthPassthrough(unittest.TestCase):
     def test_apply_reinjects_xai_key(self):

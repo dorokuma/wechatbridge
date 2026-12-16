@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.22.4] - 2026-12-16
+
+### Fixed
+
+- **Grok 会话产物扫描中止日志**：`_scan_grok_session_artifacts` 命中上限（>2000 文件 / >200 目录 / >2 秒）中止时原先静默返回空列表，导致该轮产物被跳过完全不可追踪；现于返回前发射一条脱敏 `WARNING` 日志，含限制类型、阈值与实测计数（路径经 `_log_safe` 清洗，绝不带文件名），同时覆盖 POSIX fd 锚定遍历与非 POSIX `os.walk` 回退两条路径；返回值与扫描语义不变。
+
 ## [1.22.3] - 2026-12-15
 
 ### Fixed
