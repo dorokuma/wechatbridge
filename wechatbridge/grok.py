@@ -564,7 +564,10 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
     trees so bundled skill PDFs are not sent back.
 
     Bounded like the codex fallback: empty result if the walk exceeds
-    2000 files, 200 directories, or 2 seconds. Traversal is fd-anchored on POSIX
+    2000 files, 200 directories, or 2 seconds; the abort is logged at
+    WARNING level (limit kind + thresholds + observed counts, no file
+    names) so a skipped turn of artifacts is never completely silent.
+    Traversal is fd-anchored on POSIX
     (``O_DIRECTORY | O_NOFOLLOW`` + ``os.scandir(fd)`` + ``os.stat(dir_fd=)``)
     so a symlink swapped in mid-walk is refused; non-POSIX falls back to a
     path walk retaining ``path_is_under``.
@@ -589,6 +592,19 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
     max_files = 2000
     max_dirs = 200
     max_scan_time = 2.0
+
+    def _log_safe(s: str) -> str:
+        return "".join(
+            ch if (ord(ch) >= 0x20 and ord(ch) != 0x7F) else "?" for ch in s
+        )
+
+    def _abort(kind: str, limit, observed, dirpath: str):
+        logger.warning(
+            "Grok session artifact scan aborted: %s limit exceeded "
+            "(limit=%s, observed=%s, session=%s, dir=%s); "
+            "artifacts this turn are not collected",
+            kind, limit, observed, _log_safe(session_dir), _log_safe(dirpath),
+        )
 
     _FD_ANCHORED = (
         hasattr(os, "supports_dir_fd")
@@ -637,7 +653,13 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
                 dfd, dpath, is_root = stack.pop()
                 if not is_root:
                     dir_count += 1
-                    if dir_count > max_dirs or time.monotonic() - t_start > max_scan_time:
+                    if dir_count > max_dirs:
+                        _abort("directory-count", max_dirs, dir_count, dpath)
+                        aborted = True
+                        break
+                    elapsed = time.monotonic() - t_start
+                    if elapsed > max_scan_time:
+                        _abort("scan-time", max_scan_time, elapsed, dpath)
                         aborted = True
                         break
                 try:
@@ -673,6 +695,7 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
                         continue
                     full = os.path.join(dpath, name)
                     if not _consider(name, full, st):
+                        _abort("file-count", max_files, file_count, dpath)
                         aborted = True
                         break
                 if aborted:
@@ -688,7 +711,12 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
     # Non-POSIX fallback: original os.walk path walk with path_is_under guard.
     for dirpath, dirnames, filenames in os.walk(session_dir, followlinks=False):
         dir_count += 1
-        if dir_count > max_dirs or time.monotonic() - t_start > max_scan_time:
+        if dir_count > max_dirs:
+            _abort("directory-count", max_dirs, dir_count, dirpath)
+            return []
+        elapsed = time.monotonic() - t_start
+        if elapsed > max_scan_time:
+            _abort("scan-time", max_scan_time, elapsed, dirpath)
             return []
         dirnames[:] = [d for d in dirnames if d not in _GROK_SKIP_DIR_NAMES]
         if dirpath == session_dir:
@@ -706,6 +734,7 @@ def _scan_grok_session_artifacts(session_dir: str, since: float = 0.0) -> list:
             except OSError:
                 continue
             if not _consider(fn, fp, st):
+                _abort("file-count", max_files, file_count, dirpath)
                 return []
     return artifacts
 
