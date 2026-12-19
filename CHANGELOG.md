@@ -5,6 +5,16 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.22.5] - 2026-12-20
+
+### Added
+
+- **跨平台文件身份原语模块 `wechatbridge/file_identity.py`**：抽象零业务依赖的标准库原语（`stat_identity`、`stat_change_sig`、`is_symlink_or_reparse`、`entry_identity`、`dir_identity_matches`、`sha256_file_chunked`），统一 POSIX 与 Windows 零身份/重解析点处理；`security._stat_sig` 与 `inbound_media` 全面收口复用（保留 `_stat_sig` 与 `_sha256_file_chunked` 兼容门面），并修复 `inbound_media.download_and_save_video` 中 `videos_stat` 在 Windows 零身份下的对称归 `None` 处理。
+
+### Fixed
+
+- **存量 `prefs.json` 遗留 `effort` 展示与清理**：`/status` 状态面板在活跃 `prefs.effort` 非空时新增 `- 推理档位: \`...\`` 展示（为空时输出保持不变）；`agy` 后端 `/model` 显式切换任意模型（含 `-xhigh` 后缀、裸家族名、无后缀未知模型及前缀匹配）时主动清空遗留 `effort=""`，消除无效 WARNING 与意外后缀拼接；同时保护 `codex` / `grok` / `pig` 的独立推理档位语义（`parse_model_effort` 保持 3 档严格匹配并防裸后缀误拆，不误伤 `gpt-5.1-codex-max` 等模型名）。
+
 ## [1.22.4] - 2026-12-16
 
 ### Fixed

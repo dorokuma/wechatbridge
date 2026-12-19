@@ -19,6 +19,7 @@ from collections import OrderedDict
 from urllib.parse import unquote
 
 from .config import config, host_dsh_home as _ORIG_HOST_DSH_HOME
+from .file_identity import stat_change_sig
 from .result import resolve_facade_attr
 from .workspace import (
     _WORKSPACE_MARKER,
@@ -285,9 +286,9 @@ _LIVE_KEY_CLEAN_CACHE = OrderedDict()  # clean live-key fingerprints
 _CAND_CRED_CLEAN_CACHE = OrderedDict()  # clean candidate fingerprints
 
 
-def _stat_sig(st: os.stat_result) -> tuple:
+def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
     """Identity+content-change signature used by all three caches."""
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    return stat_change_sig(st)
 
 
 def _is_cache_safe_age(scan_start_ns: int, st: os.stat_result) -> bool:

@@ -451,6 +451,11 @@ def _cmd_backend(args: str) -> str:
     )
 
 
+_KNOWN_EFFORT_LEVELS = frozenset({
+    "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+})
+
+
 def _cmd_status() -> str:
     """/status — render a compact status panel (never leak server paths)."""
     cfg = _facade("config", _ORIG_CONFIG)
@@ -463,6 +468,8 @@ def _cmd_status() -> str:
             model = _PID
         except (ImportError, ModuleNotFoundError):
             pass
+    raw_effort = prefs.get("effort")
+    effort = raw_effort.strip() if isinstance(raw_effort, str) else ""
     planning = "开启" if prefs.get("mode") == "plan" else "关闭"
     try:
         add_dirs_n = len(prefs.get("add_dirs") or [])
@@ -478,9 +485,16 @@ def _cmd_status() -> str:
         backlog = len(_outbox_load())
     except Exception:
         backlog = 0
+    if not effort:
+        effort_line = ""
+    elif effort.lower() in _KNOWN_EFFORT_LEVELS:
+        effort_line = f"- 推理档位: `{effort.lower()}`\n"
+    else:
+        effort_line = "- 推理档位: `未知`\n"
     detail = (
         f"- 引擎: `{backend}`\n"
         f"- 模型: `{model}`\n"
+        f"{effort_line}"
         f"- 规划模式: {planning}\n"
         f"- 额外目录: {add_dirs_n} · 工作区: `{workspace}`\n"
         f"- 待发队列: {backlog} 条\n"

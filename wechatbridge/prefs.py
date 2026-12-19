@@ -28,14 +28,30 @@ def _empty_backend_slot() -> dict:
     return {"model": "", "effort": "", "mode": ""}
 
 
+def _coerce_pref_str(value) -> str:
+    """Coerce a backend-scoped preference value (model/effort/mode) to str.
+
+    None, booleans, and containers (list/dict) collapse to ``""``; strings and
+    non-bool numeric scalars convert safely to stripped strings so top-level
+    and ``by_backend`` slots share identical ``str`` invariants.
+    """
+    if isinstance(value, str):
+        return value.strip()
+    if value is None or isinstance(value, (bool, list, dict)):
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value).strip() if value else ""
+    return ""
+
+
 def _slot_from(data) -> dict:
     """Normalize a by_backend slot to model/effort/mode strings."""
     if not isinstance(data, dict):
         return _empty_backend_slot()
     return {
-        "model": data.get("model") or "",
-        "effort": data.get("effort") or "",
-        "mode": data.get("mode") or "",
+        "model": _coerce_pref_str(data.get("model")),
+        "effort": _coerce_pref_str(data.get("effort")),
+        "mode": _coerce_pref_str(data.get("mode")),
     }
 
 
@@ -66,15 +82,9 @@ def normalize_prefs(data: dict | None) -> dict:
     if backend not in KNOWN_BACKENDS:
         backend = base["backend"]
 
-    model = data.get("model") if data.get("model") is not None else ""
-    effort = data.get("effort") if data.get("effort") is not None else ""
-    mode = data.get("mode") if data.get("mode") is not None else ""
-    if not isinstance(model, str):
-        model = str(model) if model else ""
-    if not isinstance(effort, str):
-        effort = str(effort) if effort else ""
-    if not isinstance(mode, str):
-        mode = str(mode) if mode else ""
+    model = _coerce_pref_str(data.get("model"))
+    effort = _coerce_pref_str(data.get("effort"))
+    mode = _coerce_pref_str(data.get("mode"))
 
     add_dirs = data.get("add_dirs", [])
     if not isinstance(add_dirs, list):
@@ -118,7 +128,7 @@ def sync_active_to_memory(prefs: dict) -> None:
         prefs["by_backend"] = by
     slot = _empty_backend_slot()
     for k in BACKEND_SCOPED_KEYS:
-        slot[k] = prefs.get(k) or ""
+        slot[k] = _coerce_pref_str(prefs.get(k))
     by[backend] = slot
     # Ensure sibling backends exist
     for b in KNOWN_BACKENDS:
@@ -136,7 +146,7 @@ def apply_memory_to_active(prefs: dict, backend: str) -> None:
     by = prefs.get("by_backend") if isinstance(prefs.get("by_backend"), dict) else {}
     slot = _slot_from(by.get(backend))
     for k in BACKEND_SCOPED_KEYS:
-        prefs[k] = slot.get(k) or ""
+        prefs[k] = _coerce_pref_str(slot.get(k))
 
 
 def switch_backend_prefs(prefs: dict, new_backend: str) -> tuple[str, str]:
@@ -217,7 +227,7 @@ def save_prefs(prefs: dict) -> None:
         # Prefer caller's active fields / backend / add_dirs / by_backend
         for k in BACKEND_SCOPED_KEYS:
             if k in prefs:
-                payload[k] = prefs.get(k) or ""
+                payload[k] = _coerce_pref_str(prefs.get(k))
         if prefs.get("backend") in KNOWN_BACKENDS:
             payload["backend"] = prefs["backend"]
         if isinstance(prefs.get("add_dirs"), list):
@@ -244,10 +254,12 @@ def parse_model_effort(model: str) -> tuple[str, str | None]:
     """Split 'gemini-3.6-flash-high' -> ('gemini-3.6-flash', 'high').
 
     Returns (base_model, embedded_effort) where embedded_effort is None if
-    the model name does not end with -high, -medium, or -low.
+    the model name does not end with -high, -medium, or -low (strictly 3-tier
+    for codex/grok so real model names like ``gpt-5.1-codex-max`` are never
+    mis-split).
     """
     for suffix in ("-high", "-medium", "-low"):
-        if model.endswith(suffix):
+        if model.endswith(suffix) and len(model) > len(suffix):
             base = model[: -len(suffix)]
             effort = suffix[1:]  # strip leading dash
             return base, effort
