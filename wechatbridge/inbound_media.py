@@ -382,9 +382,8 @@ def _unlink_video_temp(tmp_name: str, videos_fd: int, videos_dir: str,
     """
     if expect_id is None:
         return False  # identity unknown: never delete by name
-    if not use_fd and expect_parent_id is not None:
-        if not _dir_identity_matches(videos_dir, expect_parent_id):
-            return False  # parent dir swapped: never delete through it
+    if not use_fd and not _dir_identity_matches(videos_dir, expect_parent_id):
+        return False  # parent dir swapped or unknown: never delete through it
     if _video_entry_identity(videos_fd, videos_dir, tmp_name, use_fd) != expect_id:
         return False  # not our inode (or unknown): leave the foreign entry alone
     target = tmp_name if use_fd else os.path.join(videos_dir, tmp_name)
@@ -657,6 +656,9 @@ async def download_and_save_video(
                 raise ValueError("视频临时文件已被替换，拒绝提交")
             _pst = os.stat(os.path.join(videos_dir, tmp_name),
                            follow_symlinks=False)
+            if not _dir_identity_matches(videos_dir, videos_stat):
+                state = "swapped"
+                raise ValueError("视频临时文件已被替换，拒绝提交")
         if written_stat is None or stat_identity(_pst) != written_stat:
             state = "swapped"
             raise ValueError("视频临时文件已被替换，拒绝提交")

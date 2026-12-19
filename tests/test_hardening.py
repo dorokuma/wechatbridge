@@ -9312,6 +9312,93 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
             out_without = mm._cmd_status()
             self.assertNotIn("推理档位", out_without)
 
+    def test_prefs_nonstring_slot_effort_and_status_no_attribute_error(self):
+        from wechatbridge import main as mm
+        from wechatbridge.config import config as cfg
+        from wechatbridge.runner_common import get_session_dir, load_prefs
+
+        td = tempfile.mkdtemp(prefix="wb-prefs-nonstring-")
+        self.addCleanup(shutil.rmtree, td, True)
+        with mock.patch.object(cfg, "session_base_dir", td):
+            sess = get_session_dir()
+            os.makedirs(sess, exist_ok=True)
+            prefs_path = os.path.join(sess, "prefs.json")
+            for bad_val in (1, True, ["high"], {"nested": "low"}):
+                with self.subTest(bad_val=bad_val):
+                    raw = {
+                        "backend": "agy",
+                        "model": "",
+                        "effort": "",
+                        "mode": "",
+                        "by_backend": {
+                            "agy": {
+                                "model": bad_val,
+                                "effort": bad_val,
+                                "mode": bad_val,
+                            }
+                        },
+                    }
+                    with open(prefs_path, "w", encoding="utf-8") as f:
+                        json.dump(raw, f)
+                    loaded = load_prefs()
+                    for key in ("model", "effort", "mode"):
+                        self.assertIsInstance(loaded[key], str)
+                        self.assertIsInstance(loaded["by_backend"]["agy"][key], str)
+                    out = mm._cmd_status()
+                    self.assertTrue(out.startswith("⚪ **当前状态**"))
+                    if isinstance(bad_val, (bool, list, dict)):
+                        self.assertEqual(loaded["effort"], "")
+                        self.assertNotIn("推理档位", out)
+
+    def test_status_panel_effort_whitelist_blocks_untrusted_injection(self):
+        from wechatbridge import main as mm
+        from wechatbridge.config import config as cfg
+        from wechatbridge.runner_common import get_session_dir
+
+        td = tempfile.mkdtemp(prefix="wb-status-whitelist-")
+        self.addCleanup(shutil.rmtree, td, True)
+        with mock.patch.object(cfg, "session_base_dir", td):
+            sess = get_session_dir()
+            os.makedirs(sess, exist_ok=True)
+            prefs_path = os.path.join(sess, "prefs.json")
+
+            for valid_raw, expect_lower in (
+                ("low", "low"),
+                ("HIGH", "high"),
+                ("xhigh", "xhigh"),
+            ):
+                with self.subTest(valid_raw=valid_raw):
+                    with open(prefs_path, "w", encoding="utf-8") as f:
+                        json.dump(
+                            {
+                                "backend": "agy",
+                                "by_backend": {"agy": {"model": "", "effort": valid_raw, "mode": ""}},
+                            },
+                            f,
+                        )
+                    out = mm._cmd_status()
+                    self.assertIn(f"- 推理档位: `{expect_lower}`", out)
+
+            for untrusted, forbidden in (
+                ("low`\n- 规划模式: 开启（伪造）", "伪造"),
+                ("/root/secret/token", "/root/"),
+                ("TOKEN_SECRET_VALUE_987654", "TOKEN_SECRET_VALUE"),
+            ):
+                with self.subTest(untrusted=untrusted):
+                    with open(prefs_path, "w", encoding="utf-8") as f:
+                        json.dump(
+                            {
+                                "backend": "agy",
+                                "by_backend": {"agy": {"model": "", "effort": untrusted, "mode": ""}},
+                            },
+                            f,
+                        )
+                    out = mm._cmd_status()
+                    self.assertIn("- 推理档位: `未知`", out)
+                    self.assertEqual(out.count("- 推理档位:"), 1)
+                    self.assertNotIn(forbidden, out)
+                    self.assertNotIn(untrusted, out)
+
     async def test_flush_multiple_items_merged_header(self):
         from wechatbridge import main as mm
         base = tempfile.mkdtemp()
@@ -18205,6 +18292,101 @@ class TestWCB1220R4VideoSave(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(os.listdir(videos2), [],
                          "a cancelled delivery must leave no final name")
+
+    async def test_no_dir_fd_unknown_or_swapped_parent_refuses_commit_and_unlink(self):
+        """Non-use_fd parent-dir guard fails closed when videos_stat is None
+        (e.g. Windows zero st_ino on dir while file st_ino is non-zero) or when
+        videos_dir is swapped to a different real directory before commit."""
+        from wechatbridge import inbound_media as im
+
+        mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 8
+        real_stat = os.stat
+        real_replace = os.replace
+        real_unlink = os.unlink
+
+        # (a) Windows non-use_fd: videos_dir reports st_ino == 0 (videos_stat=None)
+        # while the .part file reports a real non-zero identity (written_stat != None).
+        # Must refuse BEFORE os.replace and refuse _unlink_video_temp by name.
+        sess_a = os.path.join(self.base, "sess_parent_zero")
+        os.makedirs(sess_a)
+        videos_a = os.path.join(sess_a, "videos")
+        os.makedirs(videos_a)
+
+        def stat_zero_dir(path, *a, **kw):
+            st = real_stat(path, *a, **kw)
+            if os.path.normpath(str(path)) == os.path.normpath(videos_a):
+                return os.stat_result((
+                    st.st_mode, 0, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
+                    st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+                ))
+            return st
+
+        replace_spy = mock.Mock(side_effect=real_replace)
+        unlink_spy = mock.Mock(side_effect=real_unlink)
+        with mock.patch.object(im, "_HAS_O_DIRECTORY", False), \
+             mock.patch.object(im, "_HAS_O_NOFOLLOW", False), \
+             mock.patch.object(im.os, "name", "nt"), \
+             mock.patch.object(im.os, "stat", side_effect=stat_zero_dir), \
+             mock.patch.object(im.os, "replace", replace_spy), \
+             mock.patch.object(im.os, "unlink", unlink_spy):
+            with self.assertRaisesRegex(ValueError, "拒绝提交"):
+                await im.download_and_save_video(
+                    self._client(mp4), sess_a, {"aes_key": "x"}
+                )
+            replace_spy.assert_not_called()
+            unlink_spy.assert_not_called()
+            parts = [n for n in os.listdir(videos_a) if n.endswith(".part")]
+            self.assertEqual(len(parts), 1)
+            part_st = real_stat(os.path.join(videos_a, parts[0]), follow_symlinks=False)
+            # Direct _unlink_video_temp with expect_parent_id=None must fail closed
+            removed = im._unlink_video_temp(
+                parts[0], -1, videos_a,
+                use_fd=False,
+                expect_id=(part_st.st_dev, part_st.st_ino),
+                expect_parent_id=None,
+            )
+            self.assertFalse(removed)
+            unlink_spy.assert_not_called()
+            self.assertTrue(os.path.exists(os.path.join(videos_a, parts[0])))
+
+        # (b) Non-use_fd: videos_dir is swapped to another real directory mid-download
+        # while the temp file inode is hardlinked into the new dir so file inode still
+        # matches written_stat. Pre-commit guard must reject BEFORE os.replace.
+        sess_b = os.path.join(self.base, "sess_parent_swapped")
+        os.makedirs(sess_b)
+        videos_b = os.path.join(sess_b, "videos")
+        moved_b = os.path.join(sess_b, "videos_moved")
+        os.makedirs(videos_b)
+
+        class _SwappingClient:
+            async def download_and_decrypt_media_to_path(
+                self, media, dest, *, max_bytes, timeout
+            ):
+                dest.write(mp4)
+                dest.flush()
+                part_names = [n for n in os.listdir(videos_b) if n.endswith(".part")]
+                os.rename(videos_b, moved_b)
+                os.mkdir(videos_b)
+                os.link(
+                    os.path.join(moved_b, part_names[0]),
+                    os.path.join(videos_b, part_names[0]),
+                )
+                return hashlib.sha256(mp4).hexdigest(), len(mp4)
+
+        replace_spy_b = mock.Mock(side_effect=real_replace)
+        with mock.patch.object(im, "_HAS_O_DIRECTORY", False), \
+             mock.patch.object(im, "_HAS_O_NOFOLLOW", False), \
+             mock.patch.object(im.os, "name", "nt"), \
+             mock.patch.object(im.os, "replace", replace_spy_b):
+            with self.assertRaisesRegex(ValueError, "拒绝提交"):
+                await im.download_and_save_video(
+                    _SwappingClient(), sess_b, {"aes_key": "x"}
+                )
+            replace_spy_b.assert_not_called()
+            self.assertFalse(
+                any(n.endswith(".mp4") for n in os.listdir(videos_b)),
+                "must never commit into a swapped parent directory",
+            )
 
 
 # ---------------------------------------------------------------------------
