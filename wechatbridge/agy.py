@@ -1189,24 +1189,17 @@ async def _cmd_model(args: str) -> str:
 
     # Exact match
     if name in models:
-        # If model name carries an effort suffix, clear stored effort so
-        # run_agy doesn't pass a conflicting --effort flag
-        _, embedded = parse_model_effort(name)
-        if embedded:
-            update_active_prefs(model=name, effort="")
-        else:
-            update_active_prefs(model=name)
+        # agy only passes bare --effort when no model is set; clear any legacy
+        # stored effort on explicit /model switch so it neither warns against a
+        # suffixed/unknown model nor silently folds onto a bare family alias.
+        update_active_prefs(model=name, effort="")
         return format_ok('模型已切换', f'agy / `{name}`', inline=True)
 
     # Prefix match
     prefix_matches = [m for m in models if m.startswith(name)]
     if prefix_matches:
         matched = prefix_matches[0]
-        _, embedded = parse_model_effort(matched)
-        if embedded:
-            update_active_prefs(model=matched, effort="")
-        else:
-            update_active_prefs(model=matched)
+        update_active_prefs(model=matched, effort="")
         return format_ok('模型已切换', f'agy / `{matched}`', inline=True)
 
     return format_error('模型不存在', f'`{name}`')

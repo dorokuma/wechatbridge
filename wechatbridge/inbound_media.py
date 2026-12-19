@@ -27,6 +27,13 @@ import uuid
 from dataclasses import dataclass, field
 
 from .config import config
+from .file_identity import (
+    dir_identity_matches as _dir_identity_matches,
+    entry_identity,
+    is_symlink_or_reparse as _is_symlink_or_reparse,
+    sha256_file_chunked,
+    stat_identity,
+)
 from .formatting import format_error
 from .ilink import ILinkClient
 from .media import MediaItem
@@ -91,32 +98,8 @@ def _write_and_hash(save_path: str, data: bytes) -> tuple[str, int]:
     return h.hexdigest(), len(data)
 
 
-def _sha256_file_chunked(
-    path: str, chunk: int = 1 << 20, max_bytes: int | None = None
-) -> tuple[str, int]:
-    """Chunked (O(1)-memory) SHA-256 of an existing file, read-only.
-
-    Used by the Windows post-commit integrity check: the delivered file's
-    CONTENT must equal what the streaming decryptor wrote, because Windows
-    has no inode anchor (see ``download_and_save_video``).
-
-    *max_bytes* bounds the read: at most that many bytes are hashed, so an
-    externally GROWN file is never read to EOF.  The caller passes
-    ``nbytes + 1`` (one byte past the expected length already proves the size
-    is wrong) and verifies the returned byte COUNT as well as the digest.
-    Returns ``(sha256_hex, total_read)``.
-    """
-    h = hashlib.sha256()
-    total = 0
-    with open(path, "rb") as f:
-        while max_bytes is None or total < max_bytes:
-            want = chunk if max_bytes is None else min(chunk, max_bytes - total)
-            buf = f.read(want)
-            if not buf:
-                break
-            h.update(buf)
-            total += len(buf)
-    return h.hexdigest(), total
+# Compatibility facade: tests patch ``wechatbridge.inbound_media._sha256_file_chunked``.
+_sha256_file_chunked = sha256_file_chunked
 
 
 def _write_inbound_bytes(save_path: str, data: bytes) -> None:
@@ -358,26 +341,6 @@ def _open_dir(path: str, dir_fd=None) -> int:
     return os.open(path, flags)
 
 
-def _is_symlink_or_reparse(path: str) -> bool:
-    """True when *path* is a symlink or a Windows junction/reparse point.
-
-    POSIX: ``os.path.islink``.  Windows: also reject any directory carrying
-    ``FILE_ATTRIBUTE_REPARSE_POINT`` (covers junctions that ``islink`` alone
-    misses).  Missing paths are NOT symlinks — the caller decides whether to
-    create them.
-    """
-    if os.path.islink(path):
-        return True
-    if os.name == "nt" and hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):
-        try:
-            st = os.lstat(path)
-            return bool(getattr(st, "st_file_attributes", 0) &
-                        stat.FILE_ATTRIBUTE_REPARSE_POINT)
-        except OSError:
-            return False
-    return False
-
-
 def _video_entry_identity(videos_fd: int, videos_dir: str, name: str,
                           use_fd: bool) -> tuple[int, int] | None:
     """Non-following ``(st_dev, st_ino)`` of the ``videos/<name>`` entry.
@@ -388,47 +351,11 @@ def _video_entry_identity(videos_fd: int, videos_dir: str, name: str,
     Returns None when the entry is absent or cannot be stat'ed — the caller
     must then treat the identity as UNKNOWN and never delete anything.
     """
-    try:
-        if use_fd:
-            st = os.stat(name, dir_fd=videos_fd, follow_symlinks=False)
-        else:
-            if _is_symlink_or_reparse(videos_dir):
-                return None
-            st = os.stat(os.path.join(videos_dir, name), follow_symlinks=False)
-    except OSError:
+    if use_fd:
+        return entry_identity(name, dir_fd=videos_fd, follow_symlinks=False)
+    if _is_symlink_or_reparse(videos_dir):
         return None
-    if os.name == "nt" and (st.st_ino == 0 or st.st_dev == 0):
-        # Windows: (st_dev, st_ino) does NOT uniquely identify a file there —
-        # [MS-FSCC] 2.4.20 says a volume without file reference numbers MUST
-        # report st_ino == 0, and CPython's st_dev may be 0 too.  A zero
-        # identity therefore matches EVERY file on such a volume, so it is
-        # reported as UNKNOWN (None): the caller must never delete by name or
-        # deliver on it (the same fail-safe contract as a missing entry).
-        return None
-    return (st.st_dev, st.st_ino)
-
-
-def _dir_identity_matches(path: str, expect: tuple[int, int] | None) -> bool:
-    """True when *path* still resolves to the directory inode in *expect*.
-
-    Used on the no-dir_fd path, where every delete/stat resolves through
-    ``videos_dir`` itself: a retargeted parent would otherwise redirect the
-    operation onto another tree.  An unknown identity (*expect* is None) never
-    matches.
-    """
-    if expect is None:
-        return False
-    if _is_symlink_or_reparse(path):
-        return False
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except OSError:
-        return False
-    if os.name == "nt" and (st.st_ino == 0 or st.st_dev == 0):
-        # Zero identity on Windows = "no usable file ID on this volume"
-        # ([MS-FSCC] 2.4.20): it matches every file, so it never matches.
-        return False
-    return (st.st_dev, st.st_ino) == expect
+    return entry_identity(os.path.join(videos_dir, name), follow_symlinks=False)
 
 
 def _unlink_video_temp(tmp_name: str, videos_fd: int, videos_dir: str,
@@ -617,7 +544,7 @@ async def download_and_save_video(
                 # A symlink/non-dir at videos/: O_NOFOLLOW refused it.
                 raise ValueError("videos 目录不可用（符号链接或缺失），拒绝写入视频") from None
             _vst0 = os.fstat(videos_fd)
-            videos_stat = (_vst0.st_dev, _vst0.st_ino)
+            videos_stat = stat_identity(_vst0)
         else:
             if not os.path.isdir(videos_dir):
                 os.mkdir(videos_dir, mode=0o700)
@@ -625,7 +552,7 @@ async def download_and_save_video(
                 raise ValueError("videos 目录不可用（符号链接或目录联接），拒绝写入视频")
             videos_fd = -1  # sentinel: no fd; all ops use full joined paths
             _vst0 = os.stat(videos_dir, follow_symlinks=False)
-            videos_stat = (_vst0.st_dev, _vst0.st_ino)
+            videos_stat = stat_identity(_vst0)
         tmp_name = f"{VIDEO_FILE_PREFIX}{uuid.uuid4().hex[:12]}.part"
         # Exclusive 0600 temp file — the ONLY inode carrying plaintext for the
         # whole download.  O_EXCL means a raced-in symlink can never be
@@ -651,21 +578,10 @@ async def download_and_save_video(
             # must already be able to reclaim the .part by IDENTITY, never by
             # name (a foreign entry swapped into that name must survive).
             _wst0 = os.fstat(raw_fd)
-            if os.name == "nt" and (_wst0.st_ino == 0 or _wst0.st_dev == 0):
-                # R10 (Windows trust boundary): on a volume without file
-                # reference numbers Windows reports st_ino == 0 ([MS-FSCC]
-                # 2.4.20), so (st_dev, st_ino) would match EVERY file there
-                # and the identity guard would be worthless — an external file
-                # swapped into the temp name could be committed and delivered
-                # as the decrypted video, or deleted by name on rollback.
-                # Record the identity as UNKNOWN instead: that lands straight
-                # in the existing fail-safe contract — the pre-commit check
-                # refuses to commit (never deliver a foreign file) and the
-                # finally deletes NOTHING by name (the entry is left to the
-                # TTL sweeper).
-                written_stat = None
-            else:
-                written_stat = (_wst0.st_dev, _wst0.st_ino)
+            # R10 (Windows trust boundary): stat_identity normalizes Windows
+            # zero file IDs ([MS-FSCC] 2.4.20) to None (UNKNOWN) so the
+            # pre-commit check refuses to commit and finally never unlinks by name.
+            written_stat = stat_identity(_wst0)
             _register_active_part(_tmp_target)
             # M1/R9: pin the WRITTEN inode HERE — right after the exclusive
             # create and BEFORE os.fdopen — so the recorded identity is anchored
@@ -741,7 +657,7 @@ async def download_and_save_video(
                 raise ValueError("视频临时文件已被替换，拒绝提交")
             _pst = os.stat(os.path.join(videos_dir, tmp_name),
                            follow_symlinks=False)
-        if (_pst.st_dev, _pst.st_ino) != written_stat:
+        if written_stat is None or stat_identity(_pst) != written_stat:
             state = "swapped"
             raise ValueError("视频临时文件已被替换，拒绝提交")
         if use_fd:
@@ -774,9 +690,9 @@ async def download_and_save_video(
         # videos/ dir swapped or re-targeted between open and delivery must
         # not be trusted as the delivery location.
         _vst = os.stat(videos_dir, follow_symlinks=False)
-        if (_fst.st_dev, _fst.st_ino) != written_stat:
+        if written_stat is None or stat_identity(_fst) != written_stat:
             raise ValueError("视频提交后身份校验失败")
-        if (_vst.st_dev, _vst.st_ino) != videos_stat:
+        if videos_stat is None or stat_identity(_vst) != videos_stat:
             raise ValueError("视频提交后身份校验失败")
         if os.name == "nt":
             # R10 (Windows trust boundary): Windows gets NO inode anchor here

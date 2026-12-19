@@ -463,6 +463,7 @@ def _cmd_status() -> str:
             model = _PID
         except (ImportError, ModuleNotFoundError):
             pass
+    effort = (prefs.get("effort") or "").strip()
     planning = "开启" if prefs.get("mode") == "plan" else "关闭"
     try:
         add_dirs_n = len(prefs.get("add_dirs") or [])
@@ -478,9 +479,11 @@ def _cmd_status() -> str:
         backlog = len(_outbox_load())
     except Exception:
         backlog = 0
+    effort_line = f"- 推理档位: `{effort}`\n" if effort else ""
     detail = (
         f"- 引擎: `{backend}`\n"
         f"- 模型: `{model}`\n"
+        f"{effort_line}"
         f"- 规划模式: {planning}\n"
         f"- 额外目录: {add_dirs_n} · 工作区: `{workspace}`\n"
         f"- 待发队列: {backlog} 条\n"

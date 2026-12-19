@@ -244,10 +244,12 @@ def parse_model_effort(model: str) -> tuple[str, str | None]:
     """Split 'gemini-3.6-flash-high' -> ('gemini-3.6-flash', 'high').
 
     Returns (base_model, embedded_effort) where embedded_effort is None if
-    the model name does not end with -high, -medium, or -low.
+    the model name does not end with -high, -medium, or -low (strictly 3-tier
+    for codex/grok so real model names like ``gpt-5.1-codex-max`` are never
+    mis-split).
     """
     for suffix in ("-high", "-medium", "-low"):
-        if model.endswith(suffix):
+        if model.endswith(suffix) and len(model) > len(suffix):
             base = model[: -len(suffix)]
             effort = suffix[1:]  # strip leading dash
             return base, effort

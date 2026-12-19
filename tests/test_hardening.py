@@ -4104,6 +4104,60 @@ class TestAgyModelFlag(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("--effort", argv)
         self.assertNotIn("--model", argv)
 
+    async def test_agy_cmd_model_clears_legacy_effort_without_affecting_codex(self):
+        """Explicit agy /model switch always clears legacy effort (exact/prefix/bare/unknown);
+        codex /model keeps effort for non-suffixed models including *-max."""
+        from wechatbridge import agy as agy_mod
+        from wechatbridge import codex as codex_mod
+        from wechatbridge.prefs import parse_model_effort
+        from wechatbridge.result import RunResult, RunStatus
+        from wechatbridge.runner_common import load_prefs, save_prefs
+
+        # parse_model_effort preserves codex/grok 3-tier contract and guards bare suffixes
+        self.assertEqual(parse_model_effort("gpt-5.1-codex-high"), ("gpt-5.1-codex", "high"))
+        self.assertEqual(parse_model_effort("gpt-5.1-codex-max"), ("gpt-5.1-codex-max", None))
+        self.assertEqual(parse_model_effort("-high"), ("-high", None))
+
+        agy_models_out = RunResult(
+            text=(
+                "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+                "gemini-4-neon\tGemini 4 Neon\n"
+                "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+                "some-future-model\tFuture\n"
+            ),
+            status=RunStatus.OK,
+        )
+        for query, expected_model in (
+            ("gemini-4-neon-xhigh", "gemini-4-neon-xhigh"),
+            ("gemini-4-neon", "gemini-4-neon"),
+            ("some-future-model", "some-future-model"),
+            ("gemini-4-carbon", "gemini-4-carbon-high"),
+        ):
+            with self.subTest(query=query):
+                save_prefs({"backend": "agy", "model": "", "effort": "low", "mode": ""})
+                with mock.patch.object(
+                    agy_mod, "_run_agy_subcommand", new=AsyncMock(return_value=agy_models_out)
+                ):
+                    out = await agy_mod._cmd_model(query)
+                self.assertIn("模型已切换", out)
+                prefs = load_prefs()
+                self.assertEqual(prefs["model"], expected_model)
+                self.assertEqual(prefs["effort"], "")
+                self.assertEqual(prefs["by_backend"]["agy"]["effort"], "")
+
+        # Cross-backend boundary: codex keeps user effort when switching to non-suffixed / -max model
+        save_prefs({"backend": "codex", "model": "", "effort": "low", "mode": ""})
+        with mock.patch.object(
+            codex_mod,
+            "_fetch_codex_model_list",
+            new=AsyncMock(return_value=["gpt-5.1-codex", "gpt-5.1-codex-max"]),
+        ):
+            out = await codex_mod._cmd_model("gpt-5.1-codex-max")
+        self.assertIn("模型已切换", out)
+        prefs = load_prefs()
+        self.assertEqual(prefs["model"], "gpt-5.1-codex-max")
+        self.assertEqual(prefs["effort"], "low")
+
 
 class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
     """Regression tests for deep-audit security and correctness fixes."""
@@ -9242,6 +9296,21 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
         # never leak a server absolute path
         self.assertNotIn("/root/", out)
         self.assertNotIn("/tmp/", out)
+
+    def test_status_panel_displays_nonempty_effort(self):
+        from wechatbridge import main as mm
+        from wechatbridge.config import config as cfg
+        from wechatbridge.runner_common import save_prefs
+
+        td = tempfile.mkdtemp(prefix="wb-status-effort-")
+        self.addCleanup(shutil.rmtree, td, True)
+        with mock.patch.object(cfg, "session_base_dir", td):
+            save_prefs({"backend": "agy", "model": "", "effort": "low", "mode": ""})
+            out_with = mm._cmd_status()
+            self.assertIn("- 推理档位: `low`", out_with)
+            save_prefs({"backend": "agy", "model": "gemini-4-neon", "effort": "", "mode": ""})
+            out_without = mm._cmd_status()
+            self.assertNotIn("推理档位", out_without)
 
     async def test_flush_multiple_items_merged_header(self):
         from wechatbridge import main as mm
