@@ -1212,7 +1212,7 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=name, effort="")
         else:
             update_active_prefs(model=name)
-        return format_ok('模型已切换', f'grok / `{name}`', inline=True)
+        return format_ok('模型已切换', f'grok / `{format_model_label(name)}`', inline=True)
 
     # Prefix match
     prefix_matches = [m for m in models if m.startswith(name)]
@@ -1223,9 +1223,9 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=matched, effort="")
         else:
             update_active_prefs(model=matched)
-        return format_ok('模型已切换', f'grok / `{matched}`', inline=True)
+        return format_ok('模型已切换', f'grok / `{format_model_label(matched)}`', inline=True)
 
-    return format_error('模型不存在', f'`{name}`')
+    return format_error('模型不存在', f'`{format_model_label(name)}`')
 
 
 def _cmd_help() -> str:
@@ -1344,7 +1344,14 @@ async def handle_grok_slash_command(text: str) -> str | None:
         return (await _run_grok_subcommand(["agent"])).text
 
     if cmd == "/models":
-        return (await _run_grok_subcommand(["models"])).text
+        sub = await _run_grok_subcommand(["models"])
+        if not sub.ok:
+            return sub.text
+        models = _parse_grok_models(sub.text)
+        if models:
+            listing = "\n".join(f"- `{format_model_label(m)}`" for m in models)
+            return format_info('grok 可用模型', f'{listing}\n\n用 `/model <名称>` 切换（支持前缀匹配）。')
+        return format_info('grok 可用模型', '未能从输出中解析出可用模型列表，请在服务器运行 `grok models` 查看。')
 
     if cmd == "/persona":
         return handle_grok_persona(args)

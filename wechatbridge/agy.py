@@ -617,7 +617,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                         update_active_prefs(model="", effort="")
                         notice = format_notice(
                             "已自动切换至默认模型",
-                            f"原模型 `{model}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
+                            f"原模型 `{format_model_label(model)}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
                         )
                         return replace(fb, text=notice + "\n\n" + fb.text)
                     # Runtime-audit fix: the fallback failed AND its stderr
@@ -652,7 +652,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                             extract_and_filter=_extract_and_filter,
                             extra_notice=format_notice(
                                 "已自动切换至默认模型",
-                                f"原模型 `{model}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
+                                f"原模型 `{format_model_label(model)}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
                             ),
                         )
                         # Same commit rule as the plain fallback: only a real
@@ -1193,16 +1193,16 @@ async def _cmd_model(args: str) -> str:
         # stored effort on explicit /model switch so it neither warns against a
         # suffixed/unknown model nor silently folds onto a bare family alias.
         update_active_prefs(model=name, effort="")
-        return format_ok('模型已切换', f'agy / `{name}`', inline=True)
+        return format_ok('模型已切换', f'agy / `{format_model_label(name)}`', inline=True)
 
     # Prefix match
     prefix_matches = [m for m in models if m.startswith(name)]
     if prefix_matches:
         matched = prefix_matches[0]
         update_active_prefs(model=matched, effort="")
-        return format_ok('模型已切换', f'agy / `{matched}`', inline=True)
+        return format_ok('模型已切换', f'agy / `{format_model_label(matched)}`', inline=True)
 
-    return format_error('模型不存在', f'`{name}`')
+    return format_error('模型不存在', f'`{format_model_label(name)}`')
 
 
 async def handle_slash_command(text: str) -> str | None:
@@ -1271,7 +1271,14 @@ async def handle_slash_command(text: str) -> str | None:
         return sub.text
 
     if cmd == "/models":
-        return (await _run_agy_subcommand(["models"])).text
+        sub = await _run_agy_subcommand(["models"])
+        if not sub.ok:
+            return sub.text
+        models = _parse_agy_model_ids(sub.text)
+        if models:
+            listing = "\n".join(f"- `{format_model_label(m)}`" for m in models)
+            return format_info('agy 可用模型', f'{listing}\n\n用 `/model <名称>` 切换（支持前缀匹配）。')
+        return format_info('agy 可用模型', '未能从输出中解析出可用模型列表，请在服务器运行 `agy models` 查看。')
 
     if cmd == "/persona":
         return handle_persona(args)

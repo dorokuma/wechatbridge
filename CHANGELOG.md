@@ -5,6 +5,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.22.7] - 2026-12-20
+
+### Fixed
+
+- **配额耗尽卡与自动回退通知净化**：`formatting.format_cli_error` 的配额卡统一经 `sanitize_optional_model_label` 净化模型名，`agy` 的两处自动切回默认模型通知也使用净化后的标签，防止非法模型名、路径、凭据、反引号与换行伪造内容回显；空模型、纯 ASCII 空格及类型收敛后为空的模型仍保留账号级配额卡文案，不显示“默认（未指定）”。
+- **`/model` 回显净化**：`agy`、`grok`、`codex` 的模型切换成功卡与未知参数错误卡，以及 `pig` 的“模型不可用”错误卡统一经 `format_model_label` 净化；合法模型名与合法未知参数仍原样展示，模型匹配和偏好保存语义不变。
+- **`/models` 列表卡净化**：`codex`、`agy`、`grok` 的可解析模型列表逐项经 `format_model_label` 安全展示，阻断活凭据泄漏与反引号、换行伪造卡片；`agy`、`grok` 非标准成功输出不再回显原始 stdout，改为返回固定提示卡（提示在服务器运行对应 `models` 命令），空输出（`RunStatus.EMPTY`）与失败错误卡原样返回，原始模型解析与 `/model` 匹配语义不变。
+- **可选模型标签抽离**：`prefs.sanitize_optional_model_label` 独立保留空模型语义，`format_model_label` 仍提供既有默认展示；配额卡不再依赖“默认（未指定）”哨兵文案，并明确记录非空模型脱敏可能涉及尽力而为的会话凭据扫描与会话目录解析 I/O（首次访问可能初始化工作区目录/标记）。
+
 ## [1.22.6] - 2026-12-20
 
 ### Fixed

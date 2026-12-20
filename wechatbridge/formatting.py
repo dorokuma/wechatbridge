@@ -657,9 +657,16 @@ def _render_cli_error(
 ) -> str:
     """Render the user-facing Chinese card for an already-classified error.
 
-    Pure rendering: no I/O, no classification, no structured state.  Kept
-    separate so ``build_cli_error_result`` can classify once and reuse both
-    the card and the category without a second classification pass.
+    Non-quota branches are pure rendering without credential/directory I/O
+    (apart from existing diagnostic logging). ``quota`` / ``third_party_quota``
+    branches use ``prefs.sanitize_optional_model_label`` for non-empty models:
+    best-effort session credential redaction performs credential scanning and
+    directory-resolution I/O; on first access ``get_session_dir()`` may create
+    the session directory and write the ``.workspace`` marker. Exceptions are
+    safely caught by the helpers.
+    No classification or structured state; kept separate so
+    ``build_cli_error_result`` can classify once and reuse both the card and
+    the category without a second classification pass.
     ``raw`` is expected pre-cleaned and non-empty (defaults to ``未知错误``).
     """
     # --- category → user-facing copy -----------------------------------------------
@@ -707,10 +714,12 @@ def _render_cli_error(
     # vs account) and the body names the exact backend/model plus the action
     # that backend actually supports (dsh has no /models).
     if category in ("third_party_quota", "quota"):
+        from .prefs import sanitize_optional_model_label
+
         reset_hint = _extract_reset_hint_cn(raw)
         reset_part = f"（{reset_hint}）" if reset_hint else ""
         backend_name = (backend or "").strip()
-        model_name = (model or "").strip()
+        model_name = sanitize_optional_model_label(model)
         if model_name:
             title = "当前模型额度已用尽"
         elif not backend_name and not reset_hint:

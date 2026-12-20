@@ -796,7 +796,9 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
 
     prefs = load_prefs()
     # Effective model name shown to the user if this turn hits a quota error.
-    # Kept as a plain string — format_cli_error does no disk I/O of its own.
+    # Kept as a plain string; quota cards sanitize it via prefs, including
+    # best-effort session credential scanning / session-directory resolution
+    # I/O (first access may initialize the workspace dir / marker).
     model_name = prefs.get("model", "")
     # 验证并规范化 add_dirs，确保命令构建与 fallback 扫描使用同一批目录
     validated_add_dirs = _resolve_add_dirs(prefs.get("add_dirs"), session_dir)
@@ -1306,7 +1308,7 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=model_name, effort="")
         else:
             update_active_prefs(model=model_name)
-        return format_ok('模型已切换', f'codex / `{model_name}`', inline=True)
+        return format_ok('模型已切换', f'codex / `{format_model_label(model_name)}`', inline=True)
 
     # Exact match
     if name in models:
@@ -1317,7 +1319,7 @@ async def _cmd_model(args: str) -> str:
     if prefix_matches:
         return _apply(prefix_matches[0])
 
-    return format_error('模型不存在', f'`{name}`')
+    return format_error('模型不存在', f'`{format_model_label(name)}`')
 
 
 async def _cmd_models() -> str:
@@ -1333,7 +1335,7 @@ async def _cmd_models() -> str:
         "",
     ]
     for m in models:
-        lines.append(f"- `{m}`")
+        lines.append(f"- `{format_model_label(m)}`")
     lines.append("")
     lines.append("用 `/model <名称>` 切换（支持前缀匹配）。")
     return "\n".join(lines)
