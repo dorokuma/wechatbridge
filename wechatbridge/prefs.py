@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import unicodedata
 
 from .config import config
 from .result import resolve_facade_attr
@@ -190,11 +192,29 @@ def update_active_prefs(**fields) -> dict:
 
 
 def format_model_label(model: str) -> str:
-    """Human-readable model for switch replies."""
-    model = (model or "").strip()
+    """Render a model label without leaking secrets, paths or card markup.
+
+    Validate before stripping so leading/trailing controls cannot disappear.
+    Provider namespaces (including @cf/...) are model IDs, not absolute paths.
+    """
+    if not isinstance(model, str):
+        model = _coerce_pref_str(model)
     if not model:
         return "默认（未指定）"
-    return model
+    invalid = "未知（无效模型名）"
+    if (
+        len(model) > 128
+        or "`" in model
+        or any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in model)
+        or re.search(r"(?:^|[\s@=:(\'\"])[/\\]|[A-Za-z]:[/\\]|\\\\", model)
+    ):
+        return invalid
+    # Keep the security scanner out of prefs' module-initialisation graph.
+    from .security import redact_sensitive_text
+
+    if redact_sensitive_text(model) != model:
+        return invalid
+    return model.strip() or "默认（未指定）"
 
 
 def load_prefs() -> dict:

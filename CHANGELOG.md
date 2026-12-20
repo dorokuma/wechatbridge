@@ -5,6 +5,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.22.6] - 2026-12-20
+
+### Fixed
+
+- **模型标签安全展示**：`prefs.format_model_label` 对非字符串输入复用偏好类型收敛；含控制字符、换行、反引号、服务端绝对路径、超过 128 字符或命中敏感信息脱敏的模型名统一显示为“未知（无效模型名）”，防止 `/status`、`/model`、`/planning` 与 `/backend` 回显凭据、路径或伪造状态行；合法模型名（含提供商命名空间与 `/`、`:`、`.`、`@`、`-`）及默认模型展示保持不变。
+
 ## [1.22.5] - 2026-12-20
 
 ### Added
