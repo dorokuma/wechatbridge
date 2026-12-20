@@ -1306,7 +1306,7 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=model_name, effort="")
         else:
             update_active_prefs(model=model_name)
-        return format_ok('模型已切换', f'codex / `{model_name}`', inline=True)
+        return format_ok('模型已切换', f'codex / `{format_model_label(model_name)}`', inline=True)
 
     # Exact match
     if name in models:
@@ -1317,7 +1317,7 @@ async def _cmd_model(args: str) -> str:
     if prefix_matches:
         return _apply(prefix_matches[0])
 
-    return format_error('模型不存在', f'`{name}`')
+    return format_error('模型不存在', f'`{format_model_label(name)}`')
 
 
 async def _cmd_models() -> str:

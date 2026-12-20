@@ -1212,7 +1212,7 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=name, effort="")
         else:
             update_active_prefs(model=name)
-        return format_ok('模型已切换', f'grok / `{name}`', inline=True)
+        return format_ok('模型已切换', f'grok / `{format_model_label(name)}`', inline=True)
 
     # Prefix match
     prefix_matches = [m for m in models if m.startswith(name)]
@@ -1223,9 +1223,9 @@ async def _cmd_model(args: str) -> str:
             update_active_prefs(model=matched, effort="")
         else:
             update_active_prefs(model=matched)
-        return format_ok('模型已切换', f'grok / `{matched}`', inline=True)
+        return format_ok('模型已切换', f'grok / `{format_model_label(matched)}`', inline=True)
 
-    return format_error('模型不存在', f'`{name}`')
+    return format_error('模型不存在', f'`{format_model_label(name)}`')
 
 
 def _cmd_help() -> str:

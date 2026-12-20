@@ -47,6 +47,7 @@ from .runner_common import (
     update_active_prefs,
     format_error, format_ok, format_warn, format_info, format_switch_ok,
     format_cli_error,
+    format_model_label,
     format_timeout_error,
     build_cli_error_result, build_timeout_result,
     EMPTY_REPLY,
@@ -1381,7 +1382,7 @@ def _cmd_pig_model(args: str) -> str:
         label = PIG_MODEL_ID + (f"（思考档位 `{thinking}`）" if thinking else "")
         return format_ok('模型已切换', f'pig / `{label}`', inline=True)
     return (
-        format_error('模型不可用', f'`{name}`\n\npig 引擎仅开放 `{PIG_MODEL_ID}`（不含 `-task` 等其它模型）。')
+        format_error('模型不可用', f'`{format_model_label(name)}`\n\npig 引擎仅开放 `{PIG_MODEL_ID}`（不含 `-task` 等其它模型）。')
     )
 
 

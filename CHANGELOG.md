@@ -5,6 +5,13 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.22.7] - 2026-12-20
+
+### Fixed
+
+- **配额耗尽卡与自动回退通知净化**：`formatting.format_cli_error` 的配额卡统一经 `format_model_label` 净化模型名，`agy` 的两处自动切回默认模型通知也使用净化后的标签，防止非法模型名、路径、凭据、反引号与换行伪造内容回显；空模型、纯 ASCII 空格及类型收敛后为空的模型仍保留账号级配额卡文案，不显示“默认（未指定）”。
+- **`/model` 回显净化**：`agy`、`grok`、`codex` 的模型切换成功卡与未知参数错误卡，以及 `pig` 的“模型不可用”错误卡统一经 `format_model_label` 净化；合法模型名与合法未知参数仍原样展示，模型匹配和偏好保存语义不变。
+
 ## [1.22.6] - 2026-12-20
 
 ### Fixed

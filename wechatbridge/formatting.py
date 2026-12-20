@@ -707,10 +707,14 @@ def _render_cli_error(
     # vs account) and the body names the exact backend/model plus the action
     # that backend actually supports (dsh has no /models).
     if category in ("third_party_quota", "quota"):
+        from .prefs import format_model_label
+
         reset_hint = _extract_reset_hint_cn(raw)
         reset_part = f"（{reset_hint}）" if reset_hint else ""
         backend_name = (backend or "").strip()
-        model_name = (model or "").strip()
+        model_name = format_model_label(model)
+        if model_name == "默认（未指定）":
+            model_name = ""
         if model_name:
             title = "当前模型额度已用尽"
         elif not backend_name and not reset_hint:

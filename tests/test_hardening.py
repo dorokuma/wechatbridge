@@ -19071,6 +19071,86 @@ class TestAgyBudgetRetryFromFallbackAndStreamRound(unittest.IsolatedAsyncioTestC
         save_prefs({"backend": "agy", "model": model, "effort": ""})
         return sess
 
+    def test_quota_cards_sanitize_model_labels_preserving_account_scope(self):
+        from wechatbridge import security
+        from wechatbridge.formatting import format_cli_error
+
+        fake_key = "LIVEKEY_fixture_9f3a1c2d"
+        invalid = ("model`\n- 伪造行", "/root/secret/key", "\u2800/etc/passwd", fake_key)
+        with mock.patch.object(security, "_iter_live_magpie_keys", return_value=[fake_key]):
+            for raw in ("quota exceeded", "Third-party quota reached. Resets in 2h"):
+                for model in ("known-model", "", None, "   ", True, {}, 0, *invalid):
+                    with self.subTest(raw=raw, model=model):
+                        card = format_cli_error(raw, backend="agy", model=model)
+                        if model in invalid:
+                            self.assertIn("`未知（无效模型名）`", card)
+                            self.assertNotIn(model, card)
+                            self.assertNotIn("伪造行", card)
+                        elif model == "known-model":
+                            self.assertIn("`known-model`", card)
+                        else:
+                            self.assertIn("当前账号额度已用尽", card)
+                            self.assertNotIn("默认（未指定）", card)
+
+    async def test_model_commands_sanitize_unknown_and_switch_echoes(self):
+        from wechatbridge import agy, grok, codex, pig
+        from wechatbridge.result import RunResult, RunStatus
+
+        models = ["known-model", "/root/private-model"]
+        listed = RunResult(text="\n".join(models), status=RunStatus.OK)
+        with mock.patch.object(agy, "_run_agy_subcommand", new=AsyncMock(return_value=listed)), \
+             mock.patch.object(grok, "_run_grok_subcommand", new=AsyncMock(return_value=listed)), \
+             mock.patch.object(codex, "_fetch_codex_model_list", new=AsyncMock(return_value=models)):
+            for mod, handler, title in (
+                (agy, agy.handle_slash_command, "模型不存在"),
+                (grok, grok.handle_grok_slash_command, "模型不存在"),
+                (codex, codex.handle_codex_slash_command, "模型不存在"),
+                (pig, pig.handle_pig_slash_command, "模型不可用"),
+            ):
+                queries = ["nonexistent-model", "bad`\n- 伪造行", "/root/secret/key"]
+                if mod is not pig:
+                    queries += ["known-model", "/root/private-model", "/root/private"]
+                for name in queries:
+                    switched = mod is not pig and name not in queries[:3]
+                    expected = name if name in ("nonexistent-model", "known-model") else "未知（无效模型名）"
+                    with self.subTest(backend=mod.__name__, name=name), \
+                         mock.patch.object(mod, "update_active_prefs") as update:
+                        card = await handler("/model " + name)
+                        self.assertEqual(update.call_count, int(switched))
+                        if switched:
+                            self.assertEqual(update.call_args.kwargs["model"], models[0] if name == "known-model" else models[1])
+                        self.assertIn("模型已切换" if switched else title, card)
+                        self.assertIn(f"`{expected}`", card)
+                        self.assertNotIn("伪造行", card)
+                        if expected != name:
+                            self.assertNotIn(name, card)
+
+    async def test_quota_fallback_notices_sanitize_model_on_both_paths(self):
+        from wechatbridge import agy
+        from wechatbridge.runner_common import load_prefs
+
+        model = "claude-bad`\n- 伪造行 /root/secret/key"
+        for budget in (False, True):
+            with self.subTest(budget=budget):
+                self._prepare(model)
+                procs = [_FakeAgyProc(stdout="", stderr="Third-party quota reached", rc=1)]
+                if budget:
+                    procs.append(_FakeAgyProc(stdout="", stderr=self.BUDGET_ERR_MAIN, rc=1))
+                procs.append(_FakeAgyProc(stdout="safe reply", stderr="", rc=0))
+                with mock.patch("asyncio.create_subprocess_exec", side_effect=procs) as spawn, \
+                     mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+                    res = await agy.run_agy("继续")
+                    self.assertEqual(spawn.await_count, len(procs))
+                    self.assertTrue(res.ok)
+                    self.assertEqual(load_prefs()["model"], "")
+                    self.assertEqual(res.text.count("已自动切换至默认模型"), 1)
+                    self.assertIn("原模型 `未知（无效模型名）` 配额已用尽", res.text)
+                    self.assertIn("safe reply", res.text)
+                    self.assertNotIn(model, res.text)
+                    self.assertNotIn("伪造行", res.text)
+                    self.assertNotIn("/root/secret/key", res.text)
+                    self.assertEqual("已开启新会话" in res.text, budget)
+
     async def test_quota_fallback_budget_hit_retries_fresh_session(self):
         from wechatbridge import agy as agy_mod
         from wechatbridge.runner_common import load_prefs
