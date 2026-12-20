@@ -1271,7 +1271,23 @@ async def handle_slash_command(text: str) -> str | None:
         return sub.text
 
     if cmd == "/models":
-        return (await _run_agy_subcommand(["models"])).text
+        sub = await _run_agy_subcommand(["models"])
+        if sub.failed:
+            return sub.text
+        models = _parse_agy_model_ids(sub.text)
+        if models:
+            listing = "\n".join(f"- `{format_model_label(m)}`" for m in models)
+            return format_info('agy 可用模型', f'{listing}\n\n用 `/model <名称>` 切换（支持前缀匹配）。')
+        from .security import redact_sensitive_text
+
+        try:
+            session_dir = get_session_dir()
+        except (OSError, ValueError):
+            session_dir = ""
+        safe_text = redact_sensitive_text(sub.text, session_dir=session_dir)
+        # A single quoted line cannot introduce standalone cards or code fences.
+        safe_text = " ".join(safe_text.replace("`", "'").split())
+        return format_info('agy 可用模型', f'> {safe_text}')
 
     if cmd == "/persona":
         return handle_persona(args)

@@ -190,8 +190,8 @@ def update_active_prefs(**fields) -> dict:
     return prefs
 
 
-def format_model_label(model: str) -> str:
-    """Render a model label without leaking secrets, paths or card markup.
+def sanitize_optional_model_label(model: str) -> str:
+    """Sanitize a model label, keeping an unspecified model empty.
 
     Strict ASCII whitelist over the space-stripped value: anything outside
     ``[A-Za-z0-9@._:/+-]`` (backticks, newlines/tabs, invisible characters
@@ -206,7 +206,7 @@ def format_model_label(model: str) -> str:
     if len(model) > 128:
         return invalid
     if not model or model.strip(" ") == "":
-        return "默认（未指定）"
+        return ""
     stripped = model.strip(" ")
     if not re.fullmatch(r"[A-Za-z0-9@._:/+-]+", stripped):
         return invalid
@@ -222,6 +222,11 @@ def format_model_label(model: str) -> str:
     if redact_sensitive_text(stripped, session_dir=session_dir) != stripped:
         return invalid
     return stripped
+
+
+def format_model_label(model: str) -> str:
+    """Render a safe model label, with a display default for unspecified models."""
+    return sanitize_optional_model_label(model) or "默认（未指定）"
 
 
 def load_prefs() -> dict:

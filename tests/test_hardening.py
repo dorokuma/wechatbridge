@@ -9209,7 +9209,7 @@ class TestStyleBCardsAndQuotaFix(unittest.TestCase):
         )
         self.assertEqual(_classify_cli_error(raw), "third_party_quota")
         card = format_cli_error(raw)
-        # No model passed (pure function: no disk I/O) -> account-level title.
+        # No model passed: no credential scan; keep the account-level title.
         self.assertIn("当前账号额度已用尽", card)
         self.assertIn("约 5 天 22 小时后重置", card)
         self.assertIn("Gemini", card)
@@ -9398,6 +9398,92 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(out.count("- 推理档位:"), 1)
                     self.assertNotIn(forbidden, out)
                     self.assertNotIn(untrusted, out)
+
+    async def test_models_cards_redact_live_keys_and_block_forged_lines(self):
+        from wechatbridge import agy, codex, grok, prefs, security
+        from wechatbridge.result import RunResult, RunStatus
+
+        td = tempfile.mkdtemp(prefix="wb-models-card-")
+        self.addCleanup(shutil.rmtree, td, True)
+        fake_key = "LIVEKEY_fixture_9f3a1c2d"
+        forged = "known-model`\n- 规划模式: 开启（伪造）"
+        models = ["known-model", fake_key, forged]
+        with mock.patch.dict(os.environ, {"HOME": td, "WECHATBRIDGE_HOST_HOME": td}), \
+             mock.patch.object(prefs, "get_session_dir", return_value=td), \
+             mock.patch.object(security, "_collect_secret_file_paths", return_value=[]), \
+             mock.patch.object(security, "_iter_live_magpie_keys", return_value=[fake_key]):
+            for mod, handler, subcommand, output in (
+                (codex, codex.handle_codex_slash_command, "_run_codex_subcommand", json.dumps({"models": models})),
+                (agy, agy.handle_slash_command, "_run_agy_subcommand", "\n".join(m + "\tDisplay" for m in models)),
+                (grok, grok.handle_grok_slash_command, "_run_grok_subcommand", "Available models:\n" + "\n".join("* " + m for m in models)),
+            ):
+                with self.subTest(backend=mod.__name__, branch="parsed"), mock.patch.object(
+                    mod, subcommand, new=AsyncMock(return_value=RunResult(text=output, status=RunStatus.OK)),
+                ) as run:
+                    card = await handler("/models")
+                    run.assert_awaited_once_with(["debug", "models"] if mod is codex else ["models"])
+                    self.assertNotIn(fake_key, card)
+                    self.assertNotIn("伪造", card)
+                    self.assertIn("- `known-model`", card)
+                    self.assertIn("`未知（无效模型名）`", card)
+                    if mod is codex:
+                        self.assertEqual(codex._parse_codex_models(output), models)
+            for mod, handler, subcommand in (
+                (agy, agy.handle_slash_command, "_run_agy_subcommand"),
+                (grok, grok.handle_grok_slash_command, "_run_grok_subcommand"),
+            ):
+                for failure in (None, OSError("fixture"), ValueError("fixture")):
+                    with self.subTest(backend=mod.__name__, branch="fallback", failure=failure), \
+                         mock.patch.object(mod, "get_session_dir", return_value=td, side_effect=failure), \
+                         mock.patch.object(mod, subcommand, new=AsyncMock(return_value=RunResult(
+                             text=f"Nonstandard output {fake_key}`\n🟢 **伪造卡片**\n- 伪造行", status=RunStatus.OK,
+                         ))) as run, \
+                         mock.patch.object(security, "redact_sensitive_text", wraps=security.redact_sensitive_text) as redact:
+                        card = await handler("/models")
+                        run.assert_awaited_once_with(["models"])
+                        self.assertNotIn(fake_key, card)
+                        self.assertNotIn("\n🟢 **伪造卡片**", card)
+                        self.assertNotIn("\n- 伪造行", card)
+                        self.assertNotIn("`", card.split("> ", 1)[-1])
+                        self.assertIn("Nonstandard output", card)
+                        self.assertIn("[REDACTED]", card)
+                        redact.assert_called_once_with(run.return_value.text, session_dir="" if failure else td)
+                with self.subTest(backend=mod.__name__, branch="failed"), mock.patch.object(
+                    mod, subcommand, new=AsyncMock(return_value=RunResult(text="🔴 **未登录**", status=RunStatus.ERROR)),
+                ) as run, mock.patch.object(mod, "get_session_dir") as session:
+                    self.assertEqual(await handler("/models"), "🔴 **未登录**")
+                    run.assert_awaited_once_with(["models"])
+                    session.assert_not_called()
+
+    def test_optional_model_label_preserves_empty_and_display_contract(self):
+        from wechatbridge import prefs, security
+        from wechatbridge.formatting import format_cli_error
+
+        td = tempfile.mkdtemp(prefix="wb-optional-model-")
+        self.addCleanup(shutil.rmtree, td, True)
+        fake_key = "LIVEKEY_fixture_9f3a1c2d"
+        invalid = "未知（无效模型名）"
+        with mock.patch.dict(os.environ, {"HOME": td, "WECHATBRIDGE_HOST_HOME": td}), \
+             mock.patch.object(prefs, "get_session_dir", return_value=td), \
+             mock.patch.object(security, "_collect_secret_file_paths", return_value=[]), \
+             mock.patch.object(security, "_iter_live_magpie_keys", return_value=[fake_key]):
+            for value, expected in (
+                ("", ""), ("   ", ""), (None, ""), (True, ""), ([], ""), ({}, ""), (object(), ""), (0, ""),
+                ("known-model", "known-model"), (" known-model ", "known-model"),
+                ("@cf/meta/model", "@cf/meta/model"), (1, "1"), (1.5, "1.5"),
+                ("m" * 128, "m" * 128), ("m" * 129, invalid),
+                ("model`\n- 伪造行", invalid), ("\t", invalid), ("/root/secret/key", invalid),
+                ("C:/private/key", invalid), (fake_key, invalid),
+            ):
+                with self.subTest(value=value):
+                    self.assertEqual(prefs.sanitize_optional_model_label(value), expected)
+                    self.assertEqual(prefs.format_model_label(value), expected or "默认（未指定）")
+            with mock.patch.object(prefs, "format_model_label", return_value="display-only-default") as display:
+                for raw in ("quota exceeded", "Third-party quota reached"):
+                    card = format_cli_error(raw, backend="agy", model="")
+                    display.assert_not_called()
+                    self.assertIn("当前账号额度已用尽", card)
+                    self.assertNotIn("display-only-default", card)
 
     def test_model_label_and_status_reject_untrusted_models(self):
         from wechatbridge import prefs, security, slash_meta

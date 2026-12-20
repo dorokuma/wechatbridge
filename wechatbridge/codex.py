@@ -796,7 +796,8 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
 
     prefs = load_prefs()
     # Effective model name shown to the user if this turn hits a quota error.
-    # Kept as a plain string — format_cli_error does no disk I/O of its own.
+    # Kept as a plain string; quota cards sanitize it via prefs, including
+    # best-effort read-only session credential scanning / directory I/O.
     model_name = prefs.get("model", "")
     # 验证并规范化 add_dirs，确保命令构建与 fallback 扫描使用同一批目录
     validated_add_dirs = _resolve_add_dirs(prefs.get("add_dirs"), session_dir)
@@ -1333,7 +1334,7 @@ async def _cmd_models() -> str:
         "",
     ]
     for m in models:
-        lines.append(f"- `{m}`")
+        lines.append(f"- `{format_model_label(m)}`")
     lines.append("")
     lines.append("用 `/model <名称>` 切换（支持前缀匹配）。")
     return "\n".join(lines)
