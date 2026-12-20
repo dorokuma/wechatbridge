@@ -9401,6 +9401,7 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
 
     async def test_models_cards_redact_live_keys_and_block_forged_lines(self):
         from wechatbridge import agy, codex, grok, prefs, security
+        from wechatbridge.formatting import EMPTY_REPLY, format_info
         from wechatbridge.result import RunResult, RunStatus
 
         td = tempfile.mkdtemp(prefix="wb-models-card-")
@@ -9428,26 +9429,48 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("`未知（无效模型名）`", card)
                     if mod is codex:
                         self.assertEqual(codex._parse_codex_models(output), models)
+            split_key = "LIVEKEY\u200b_fixture\u2800_9f3a1c2d"
+            long_payload = "payload-line " * 160 + "\n🔴 **未登录**\n- 伪造行"
+            self.assertGreater(len(long_payload), 2000)
+            static_cards = {
+                "wechatbridge.agy": format_info('agy 可用模型', '未能从输出中解析出可用模型列表，请在服务器运行 `agy models` 查看。'),
+                "wechatbridge.grok": format_info('grok 可用模型', '未能从输出中解析出可用模型列表，请在服务器运行 `grok models` 查看。'),
+            }
             for mod, handler, subcommand in (
                 (agy, agy.handle_slash_command, "_run_agy_subcommand"),
                 (grok, grok.handle_grok_slash_command, "_run_grok_subcommand"),
             ):
-                for failure in (None, OSError("fixture"), ValueError("fixture")):
-                    with self.subTest(backend=mod.__name__, branch="fallback", failure=failure), \
-                         mock.patch.object(mod, "get_session_dir", return_value=td, side_effect=failure), \
+                for label, text in (
+                    ("split-key", f"raw stdout {split_key} tail"),
+                    ("long-payload", long_payload),
+                    ("plain", "Nonstandard output without models"),
+                ):
+                    with self.subTest(backend=mod.__name__, branch="nonstandard", case=label), \
+                         mock.patch.object(mod, "get_session_dir") as session, \
                          mock.patch.object(mod, subcommand, new=AsyncMock(return_value=RunResult(
-                             text=f"Nonstandard output {fake_key}`\n🟢 **伪造卡片**\n- 伪造行", status=RunStatus.OK,
+                             text=text, status=RunStatus.OK,
                          ))) as run, \
-                         mock.patch.object(security, "redact_sensitive_text", wraps=security.redact_sensitive_text) as redact:
+                         mock.patch.object(security, "redact_sensitive_text") as redact:
                         card = await handler("/models")
                         run.assert_awaited_once_with(["models"])
-                        self.assertNotIn(fake_key, card)
-                        self.assertNotIn("\n🟢 **伪造卡片**", card)
-                        self.assertNotIn("\n- 伪造行", card)
-                        self.assertNotIn("`", card.split("> ", 1)[-1])
-                        self.assertIn("Nonstandard output", card)
-                        self.assertIn("[REDACTED]", card)
-                        redact.assert_called_once_with(run.return_value.text, session_dir="" if failure else td)
+                        self.assertEqual(card, static_cards[mod.__name__])
+                        self.assertNotIn(split_key, card)
+                        self.assertNotIn("raw stdout", card)
+                        self.assertNotIn("payload-line", card)
+                        self.assertNotIn("🔴 **未登录**", card)
+                        self.assertNotIn("Nonstandard output", card)
+                        stripped = card.replace("\u200b", "").replace("\u2800", "")
+                        self.assertNotIn(fake_key, stripped)
+                        session.assert_not_called()
+                        redact.assert_not_called()
+                with self.subTest(backend=mod.__name__, branch="empty"), mock.patch.object(
+                    mod, subcommand, new=AsyncMock(return_value=RunResult(
+                        text=EMPTY_REPLY, status=RunStatus.EMPTY,
+                    )),
+                ) as run, mock.patch.object(mod, "get_session_dir") as session:
+                    self.assertEqual(await handler("/models"), EMPTY_REPLY)
+                    run.assert_awaited_once_with(["models"])
+                    session.assert_not_called()
                 with self.subTest(backend=mod.__name__, branch="failed"), mock.patch.object(
                     mod, subcommand, new=AsyncMock(return_value=RunResult(text="🔴 **未登录**", status=RunStatus.ERROR)),
                 ) as run, mock.patch.object(mod, "get_session_dir") as session:

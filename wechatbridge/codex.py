@@ -797,7 +797,8 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
     prefs = load_prefs()
     # Effective model name shown to the user if this turn hits a quota error.
     # Kept as a plain string; quota cards sanitize it via prefs, including
-    # best-effort read-only session credential scanning / directory I/O.
+    # best-effort session credential scanning / session-directory resolution
+    # I/O (first access may initialize the workspace dir / marker).
     model_name = prefs.get("model", "")
     # 验证并规范化 add_dirs，确保命令构建与 fallback 扫描使用同一批目录
     validated_add_dirs = _resolve_add_dirs(prefs.get("add_dirs"), session_dir)

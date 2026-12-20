@@ -1345,22 +1345,13 @@ async def handle_grok_slash_command(text: str) -> str | None:
 
     if cmd == "/models":
         sub = await _run_grok_subcommand(["models"])
-        if sub.failed:
+        if not sub.ok:
             return sub.text
         models = _parse_grok_models(sub.text)
         if models:
             listing = "\n".join(f"- `{format_model_label(m)}`" for m in models)
             return format_info('grok 可用模型', f'{listing}\n\n用 `/model <名称>` 切换（支持前缀匹配）。')
-        from .security import redact_sensitive_text
-
-        try:
-            session_dir = get_session_dir()
-        except (OSError, ValueError):
-            session_dir = ""
-        safe_text = redact_sensitive_text(sub.text, session_dir=session_dir)
-        # A single quoted line cannot introduce standalone cards or code fences.
-        safe_text = " ".join(safe_text.replace("`", "'").split())
-        return format_info('grok 可用模型', f'> {safe_text}')
+        return format_info('grok 可用模型', '未能从输出中解析出可用模型列表，请在服务器运行 `grok models` 查看。')
 
     if cmd == "/persona":
         return handle_grok_persona(args)

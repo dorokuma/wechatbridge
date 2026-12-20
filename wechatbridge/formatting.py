@@ -660,8 +660,10 @@ def _render_cli_error(
     Non-quota branches are pure rendering without credential/directory I/O
     (apart from existing diagnostic logging). ``quota`` / ``third_party_quota``
     branches use ``prefs.sanitize_optional_model_label`` for non-empty models:
-    best-effort session credential redaction includes read-only scanning and
-    directory-resolution I/O, with safe exception fallbacks in the helpers.
+    best-effort session credential redaction performs credential scanning and
+    directory-resolution I/O; on first access ``get_session_dir()`` may create
+    the session directory and write the ``.workspace`` marker. Exceptions are
+    safely caught by the helpers.
     No classification or structured state; kept separate so
     ``build_cli_error_result`` can classify once and reuse both the card and
     the category without a second classification pass.
