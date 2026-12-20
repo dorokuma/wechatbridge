@@ -9402,17 +9402,20 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
     def test_model_label_and_status_reject_untrusted_models(self):
         from wechatbridge import prefs, security, slash_meta
         from wechatbridge.config import config as cfg
+        from wechatbridge.workspace import get_session_dir
 
         td = tempfile.mkdtemp(prefix="wb-status-model-label-")
         self.addCleanup(shutil.rmtree, td, True)
         placeholder = "未知（无效模型名）"
+        real_collect = security._collect_secret_file_paths
         with mock.patch.object(cfg, "session_base_dir", td), \
              mock.patch.object(security, "_collect_secret_file_paths", return_value=[]), \
              mock.patch.object(security, "_iter_live_magpie_keys", return_value=[]), \
              mock.patch("wechatbridge.outbox._outbox_load", return_value=[]):
             for model in (
                 "gemini-4-neon-medium", "magpie/group/worker", "gpt-5.1-codex-max",
-                "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "hotkids-rp/qwen38-27b-rp:none",
+                "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/cloudflare/clef",
+                "hotkids-rp/qwen38-27b-rp:none",
                 "m" * 128,
             ):
                 with self.subTest(valid=model):
@@ -9435,6 +9438,9 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
                 "/root/secret/key", "/home/user/key", "/etc/passwd", "/tmp/key",
                 "/var/private/key", r"C:\private\key", "C:/private/key",
                 r"\\server\private\key", "gemini /root/secret/key",
+                "\u2800/etc/passwd", "\u034f/root/secret/key",
+                "\uff0fetc\uff0fpasswd", "@/etc/passwd",
+                "file:///etc/passwd", "C:/Users/root",
             ):
                 with self.subTest(model=model, output="label"):
                     self.assertEqual(prefs.format_model_label(model), placeholder)
@@ -9450,13 +9456,14 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(model, out)
                     self.assertNotIn("伪造", out)
             model = "fixture-sensitive-model"
+            sess = get_session_dir()
             with mock.patch.object(
                 security, "redact_sensitive_text", return_value="[REDACTED]",
             ) as redact:
                 with self.subTest(output="credential-label"):
                     label = prefs.format_model_label(model)
                     self.assertEqual(label, placeholder)
-                    redact.assert_called_once_with(model)
+                    redact.assert_called_once_with(model, session_dir=sess)
                 redact.reset_mock()
                 with self.subTest(output="credential-status"), mock.patch.object(
                     slash_meta, "load_prefs",
@@ -9467,7 +9474,30 @@ class TestStatusAndFlushAndInterrupt(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(f"- 模型: `{placeholder}`\n", out)
                     self.assertNotIn(model, out)
                     self.assertNotIn("[REDACTED]", out)
-                    redact.assert_called_once_with(model)
+                    redact.assert_called_once_with(model, session_dir=sess)
+            # Oracle #1/#2: invisible non-Cf chars and fullwidth lookalikes
+            # slip past the old category blacklist; the ASCII whitelist kills
+            # them, including split live keys that would dodge exact redaction.
+            fake_key = "LIVEKEY_fixture_9f3a1c2d"
+            with mock.patch.object(
+                security, "_iter_live_magpie_keys", return_value=[fake_key],
+            ):
+                for broken in (
+                    fake_key[:12] + "\u2800" + fake_key[12:],
+                    fake_key[:12] + "\u034f" + fake_key[12:],
+                ):
+                    with self.subTest(model=broken):
+                        self.assertEqual(prefs.format_model_label(broken), placeholder)
+            # Session-scoped credential file is only found via session_dir.
+            tok_path = os.path.join(sess, ".gemini", "antigravity-oauth-token")
+            os.makedirs(os.path.dirname(tok_path), exist_ok=True)
+            token_text = "".join(["session", "-", "cred", "-", "77"]) * 4
+            with open(tok_path, "w", encoding="utf-8") as f:
+                f.write(token_text)
+            with mock.patch.object(
+                security, "_collect_secret_file_paths", real_collect,
+            ), self.subTest(output="session-credential-label"):
+                self.assertEqual(prefs.format_model_label(token_text), placeholder)
 
     async def test_flush_multiple_items_merged_header(self):
         from wechatbridge import main as mm

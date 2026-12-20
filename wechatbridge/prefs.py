@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import unicodedata
 
 from .config import config
 from .result import resolve_facade_attr
@@ -194,27 +193,35 @@ def update_active_prefs(**fields) -> dict:
 def format_model_label(model: str) -> str:
     """Render a model label without leaking secrets, paths or card markup.
 
-    Validate before stripping so leading/trailing controls cannot disappear.
-    Provider namespaces (including @cf/...) are model IDs, not absolute paths.
+    Strict ASCII whitelist over the space-stripped value: anything outside
+    ``[A-Za-z0-9@._:/+-]`` (backticks, newlines/tabs, invisible characters
+    like U+2800/U+034F, fullwidth lookalikes, backslashes) is rejected
+    outright, so no non-Cf trick can hide an absolute path or split a live
+    key to dodge redaction. Provider namespaces (including @cf/...) are
+    model IDs, not absolute paths.
     """
     if not isinstance(model, str):
         model = _coerce_pref_str(model)
-    if not model:
-        return "默认（未指定）"
     invalid = "未知（无效模型名）"
-    if (
-        len(model) > 128
-        or "`" in model
-        or any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in model)
-        or re.search(r"(?:^|[\s@=:(\'\"])[/\\]|[A-Za-z]:[/\\]|\\\\", model)
-    ):
+    if len(model) > 128:
+        return invalid
+    if not model or model.strip(" ") == "":
+        return "默认（未指定）"
+    stripped = model.strip(" ")
+    if not re.fullmatch(r"[A-Za-z0-9@._:/+-]+", stripped):
+        return invalid
+    if stripped.startswith("/") or re.search(r"[@:]/|[A-Za-z]:/", stripped):
         return invalid
     # Keep the security scanner out of prefs' module-initialisation graph.
     from .security import redact_sensitive_text
 
-    if redact_sensitive_text(model) != model:
+    try:
+        session_dir = get_session_dir()
+    except (OSError, ValueError):
+        session_dir = ""
+    if redact_sensitive_text(stripped, session_dir=session_dir) != stripped:
         return invalid
-    return model.strip() or "默认（未指定）"
+    return stripped
 
 
 def load_prefs() -> dict:
