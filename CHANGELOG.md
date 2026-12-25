@@ -5,6 +5,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.24.0] - 2026-12-25
+
+### Added
+
+- **酒馆 RP 直连引擎（Gemini 官方 REST + 通用 OpenAI 兼容 / `magpie`）**：
+  - `wechatbridge/rp_direct.py`：新增纯 Python `httpx` 直连传输层，支持 Gemini 官方 REST（`x-goog-api-key` 请求头、4 项标准 `BLOCK_NONE` 安全阈值、Gemini 2.5 `thinkingBudget` 与 Gemini 3 `thinkingLevel` 适配、`thinkingBudget` 自动抬升 `maxOutputTokens`、`part.thought` 思考分离、禁止 `contents` 以 `model` 结尾、429/5xx 指数退避重试）与通用 OpenAI 兼容 / `magpie` 端点（URL 智能规范化、本机回环禁用代理环境变量、`reasoning_effort` 400 自动降级、`reasoning_content` 提取）。
+  - `wechatbridge/tavern_bridge_cli.mjs`：新增 `assemble-direct-messages` 与 `commit-direct-turn` 本地协议命令（复用 `Tavern-In-AGY` 核心完成预设 `prompt_order`、`@D` 深度插槽、QuickJS EJS、世界书扫描、数字选项展开、MVU 状态更新、StoryLog 落盘与微信多气泡渲染），并内置 `STALE_TURN` 一致性防跨卡污染校验与 16MB `stdin` 上限保护。
+  - `wechatbridge/prefs.py` & `wechatbridge/tavern_rp.py` & `wechatbridge/main.py` & `wechatbridge/slash_meta.py` & `wechatbridge/message_flow.py`：新增 `/rp engine|model|thinking|api (status|url|key|model|effort|test)` 指令与多引擎独立配置槽位（支持环境变量回退且不固化至磁盘）、非 `agy` 日常后端独立运行直连 RP、`prefs.json` 强制 `0600` 权限、日志与 `ref_index` 全链路脱敏 `/rp api key`。
+
 ## [1.23.5] - 2026-12-25
 
 ### Changed

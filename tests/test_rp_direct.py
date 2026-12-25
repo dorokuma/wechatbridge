@@ -1,0 +1,1083 @@
+"""Tests for v1.24.0 direct RP engines (Gemini official REST & OpenAI / magpie)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import httpx
+
+from wechatbridge import config, main as wb_main, message_flow, postrun, prefs, rp_direct, runner_common, slash_meta, tavern_rp, workspace
+from wechatbridge.result import ErrorCategory, RunStatus
+
+
+def _write_direct_fake_plugin(plugin_dir: Path) -> None:
+    """Create a self-contained minimal Tavern-In-AGY dist/core/* fixture for Node CLI tests."""
+    dist = plugin_dir / "dist"
+    (dist / "core").mkdir(parents=True, exist_ok=True)
+    (dist / "agy").mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.json").write_text('{"name":"tavern-in-agy"}', encoding="utf-8")
+
+    (dist / "core/storage.js").write_text(
+        r'''
+import fs from 'node:fs';
+import path from 'node:path';
+
+export class TavernStorage {
+  constructor(dir) {
+    this.rootDir = dir;
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  file(rel) { return path.join(this.rootDir, rel); }
+  read(rel, def) {
+    try { return JSON.parse(fs.readFileSync(this.file(rel), 'utf8')); } catch { return def; }
+  }
+  write(rel, val) {
+    const p = this.file(rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(val, null, 2));
+  }
+  getConfig() {
+    return this.read('config.json', {
+      userName: '旅人',
+      userPersona: '好奇的冒险者',
+      activeCardId: null,
+      activePresetId: null,
+      activeLorebookIds: [],
+      activeSlots: {},
+      imBridge: { outputFormat: { mode: 'clean', includeThinking: false, style: 'prose' } },
+    });
+  }
+  saveConfig(patch) {
+    const next = { ...this.getConfig(), ...patch };
+    this.write('config.json', next);
+    return next;
+  }
+  getSession(id = 'default') {
+    return this.read('sessions/' + id + '.json', {
+      id,
+      variables: {},
+      statData: {},
+      state: { location: '王城广场', timeOfDay: '黄昏', mood: '警觉', outfit: '轻甲', affection: 15 },
+      turnCount: 0,
+      latestOptions: [],
+    });
+  }
+  saveSession(s) { this.write('sessions/' + (s.id || 'default') + '.json', s); return s; }
+  getCard(id) { return this.read('cards/' + id + '.json', null); }
+  saveCard(c) { this.write('cards/' + c.id + '.json', c); return c; }
+  listCards() {
+    try { return fs.readdirSync(this.file('cards')).map(f => this.read('cards/' + f, null)).filter(Boolean); }
+    catch { return []; }
+  }
+  getPreset(id) { return this.read('presets/' + id + '.json', null); }
+  savePreset(p) { this.write('presets/' + p.id + '.json', p); return p; }
+  getLorebook(id) { return this.read('lorebooks/' + id + '.json', null); }
+  saveLorebook(b) { this.write('lorebooks/' + b.id + '.json', b); return b; }
+  getGlobalRegexScripts() { return this.read('regex.json', []); }
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/story-log.js").write_text(
+        r'''
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function resolveStoryKey(cardId, slotId = 'default') {
+  return slotId === 'default' ? cardId : cardId + '__slot_' + slotId;
+}
+
+export function countHistoryMessages(history) {
+  let n = 0;
+  for (const t of history || []) {
+    if (t.userMessage) n += 1;
+    if (!t.userOnly) n += 1;
+  }
+  return n;
+}
+
+export function estimateContextTokens(text) {
+  return Math.ceil(String(text || '').length / 3);
+}
+
+export function storyTurnText(narrative, displayNarrative) {
+  let memorySummary = '';
+  const cleaned = String(narrative || '').replace(/<memory_summary>([\s\S]*?)<\/memory_summary>/gi, (_m, inner) => {
+    memorySummary = inner.trim();
+    return '';
+  }).trim();
+  const display = displayNarrative !== undefined
+    ? String(displayNarrative).replace(/<memory_summary>[\s\S]*?<\/memory_summary>/gi, '').trim()
+    : undefined;
+  return { narrative: cleaned, displayNarrative: display, memorySummary };
+}
+
+export class StoryLogStore {
+  constructor(dir) {
+    this.dir = path.join(dir, 'stories');
+    fs.mkdirSync(this.dir, { recursive: true });
+  }
+  p(k) { return path.join(this.dir, String(k).replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_') + '.jsonl'); }
+  readTurns(k) {
+    try { return fs.readFileSync(this.p(k), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); }
+    catch { return []; }
+  }
+  appendTurn(k, turnData) {
+    const existing = this.readTurns(k);
+    const turn = { index: existing.length + 1, ...turnData };
+    fs.appendFileSync(this.p(k), JSON.stringify(turn) + '\n', 'utf8');
+    return turn;
+  }
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/types.js").write_text(
+        "export function createDefaultState() { return { location: '', timeOfDay: '', mood: '', outfit: '', affection: 0 }; }\n",
+        encoding="utf-8",
+    )
+
+    (dist / "core/story-input.js").write_text(
+        r'''
+export function buildStoryInput(turns, rawUserInput, cfg, card, storyKey) {
+  const history = Array.isArray(turns) ? turns : [];
+  let userInput = String(rawUserInput || '');
+  const trimmed = userInput.trim();
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    const idx = Number(trimmed) - 1;
+    const latest = history.at(-1)?.options || [];
+    if (latest[idx]) {
+      const optText = latest[idx].text || latest[idx].label || '';
+      userInput = `${trimmed}\n【已选行动】${optText}`;
+    }
+  }
+  const scanMessages = [...history.map(t => t.narrative || ''), userInput].filter(Boolean);
+  return { userInput, history, scanMessages };
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/lorebook-engine.js").write_text(
+        r'''
+export function scanLorebooks(books) {
+  const constantBefore = [];
+  const constantAfter = [];
+  const triggered = [];
+  for (const b of books || []) {
+    for (const entry of b.entries || []) {
+      if (entry.enabled === false) continue;
+      const item = { entry };
+      if (entry.position === 'before_char') constantBefore.push(item);
+      else if (entry.position === 'after_char') constantAfter.push(item);
+      else triggered.push(item);
+    }
+  }
+  return { constantBefore, constantAfter, triggered };
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/regex-engine.js").write_text(
+        r'''
+export function resolveRegexScripts(globalScripts, preset, card) {
+  return [...(globalScripts || []), ...(preset?.regexScripts || []), ...(card?.regexScripts || [])];
+}
+export function applyRegexScripts(text) { return String(text || ''); }
+export function stripInitVarBlocks(text) { return String(text || '').replace(/\[initvar\][\s\S]*?\[\/initvar\]/gi, ''); }
+export function stripPromptOptionBlocks(text) { return String(text || '').replace(/<options>[\s\S]*?<\/options>/gi, ''); }
+export function closeDanglingCotTags(text) {
+  const s = String(text || '');
+  if (/<thinking>/i.test(s) && !/<\/thinking>/i.test(s)) return s + '</thinking>';
+  return s;
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/ejs-engine.js").write_text(
+        r'''
+export function hasEjsInAssets() { return false; }
+export function hasEjsTemplate() { return false; }
+export async function initEjsSandbox() {}
+export function renderEjsTemplate(raw) { return String(raw || ''); }
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/macro-engine.js").write_text(
+        r'''
+export function evaluateMacros(text, ctx) {
+  return String(text || '')
+    .replace(/\{\{char\}\}/g, ctx?.char || '')
+    .replace(/\{\{user\}\}/g, ctx?.user || '');
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/mvu-engine.js").write_text(
+        r'''
+export function extractInitVarFromLorebooks() { return { 好感度: 10, 金币: 50 }; }
+export function extractInitVarFromText() { return null; }
+export function mergeInitVarDefaults(a, b) { return { ...a, ...b }; }
+export function computeMvuBlockSignature(text) { return 'sig:' + String(text || '').length; }
+export function applyMvuUpdates(statData, text, opts = {}) {
+  const next = { ...(statData || {}) };
+  let appliedCount = 0;
+  const cleanedText = String(text || '').replace(/<UpdateVariable>([\s\S]*?)<\/UpdateVariable>/gi, (_m, body) => {
+    const matches = body.matchAll(/_\.assign\(\s*['"]([^'"]+)['"]\s*,\s*([^)]+)\)/g);
+    for (const m of matches) {
+      const key = m[1];
+      const rawVal = m[2].trim();
+      const val = /^-?\d+(\.\d+)?$/.test(rawVal) ? Number(rawVal) : rawVal.replace(/^['"]|['"]$/g, '');
+      next[key] = val;
+      appliedCount += 1;
+      if (typeof opts.onCommand === 'function') opts.onCommand(`_.assign('${key}', ${rawVal})`);
+    }
+    return '';
+  }).trim();
+  return { statData: next, cleanedText, appliedCount };
+}
+export function splitMvuNarrative(text) {
+  return { cleanedText: String(text || '').trim(), displayText: undefined };
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/memory-engine.js").write_text(
+        r'''
+export function stripMemorySummaryTags(text) {
+  return String(text || '').replace(/<memory_summary>[\s\S]*?<\/memory_summary>/gi, '');
+}
+export function resolveMemoryPluginConfig(cfg) {
+  return { enabled: Boolean(cfg?.enabled), recentFullFloors: cfg?.recentFullFloors || 4, summaryLengthHint: 160 };
+}
+export function splitTurnsByRecentFloors(history, recentFullFloors) {
+  const cut = Math.max(0, history.length - recentFullFloors);
+  return {
+    summarizedTurns: history.slice(0, cut),
+    fullEntries: history.slice(cut).map(turn => ({ turn, includeUserFull: true })),
+  };
+}
+export function extractMemorySummary(text) {
+  const m = String(text || '').match(/<memory_summary>([\s\S]*?)<\/memory_summary>/i);
+  return { summary: m ? m[1].trim() : '' };
+}
+export function buildFallbackSummary(turn) { return String(turn.narrative || '').slice(0, 60); }
+export function buildMemoryPromptInstruction(cfg) {
+  return cfg?.enabled ? '请在 story_commit_turn 的 narrative 参数正文末尾附带 <memory_summary> 摘要。' : '';
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/bopomofo-filter.js").write_text(
+        r'''
+export function filterSensitiveWordsToBopomofo(text) { return { text, hitCount: 0 }; }
+export function buildBopomofoFilterHint() { return ''; }
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/preset-parser.js").write_text(
+        r'''
+export function compareInChatDepthBlocks(a, b) {
+  if (a.depth !== b.depth) return b.depth - a.depth;
+  if (a.order !== b.order) return a.order - b.order;
+  return a.seq - b.seq;
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/prompt-assembler.js").write_text(
+        r'''
+export function formatCompactState(state, charName) {
+  return `[State:${charName}] 地点=${state.location || '未知'} 好感=${state.affection ?? 0}`;
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/im-formatter.js").write_text(
+        r'''
+export function stripHtmlWidgetsFromText(s) { return String(s || '').replace(/<script>[\s\S]*?<\/script>/g, '').trim(); }
+export function stripCustomXmlTags(s) {
+  return String(s || '')
+    .replace(/<options>[\s\S]*?<\/options>/gi, '')
+    .replace(/<UpdateVariable>[\s\S]*?<\/UpdateVariable>/gi, '')
+    .replace(/<memory_summary>[\s\S]*?<\/memory_summary>/gi, '')
+    .replace(/<story_start>/gi, '')
+    .trim();
+}
+export function extractThinkingBlocks(s) {
+  const thinking = [];
+  const stripped = String(s || '').replace(/<(thinking|thought)>([\s\S]*?)<\/\1>/gi, (_m, _t, inner) => {
+    thinking.push(inner.trim());
+    return '';
+  }).trim();
+  return { thinking, stripped };
+}
+export function extractTurnOptions({ narrative, displayNarrative }) {
+  const src = String(displayNarrative || narrative || '');
+  const m = src.match(/<options>([\s\S]*?)<\/options>/i);
+  if (!m) return [];
+  return m[1].split('\n').map(l => l.trim()).filter(Boolean).map((line, i) => {
+    const clean = line.replace(/^\d+[.)、]\s*/, '');
+    return { label: `选项 ${i + 1}`, category: `选项 ${i + 1}`, text: clean };
+  });
+}
+export function formatImTurnOutput({ turn, charName }) {
+  const clean = stripCustomXmlTags(turn.displayNarrative ?? turn.narrative);
+  return { text: `✦ ${charName} · 第 #${turn.index} 楼\n\n${clean}` };
+}
+''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/writer-lease.js").write_text("export function clearAllLeases() {}\n", encoding="utf-8")
+    (dist / "core/story-turn-handoff.js").write_text(
+        "export function clearTurnHandoff() {} export function clearPlotHandoff() {}\n",
+        encoding="utf-8",
+    )
+
+
+class DirectRpFixture(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.session = self.root / "session"
+        self.session.mkdir()
+        self.data = self.root / "data"
+        self.plugin = self.root / "plugin"
+        _write_direct_fake_plugin(self.plugin)
+
+        clean_env = {
+            "WECHATBRIDGE_TAVERN_PLUGIN_ROOT": str(self.plugin),
+            "WECHATBRIDGE_TAVERN_DATA_DIR": str(self.data),
+            "WECHATBRIDGE_RP_PROVIDER": "",
+            "WECHATBRIDGE_RP_THINKING": "",
+            "WECHATBRIDGE_RP_GEMINI_BASE_URL": "",
+            "WECHATBRIDGE_RP_GEMINI_API_KEY": "",
+            "WECHATBRIDGE_RP_GEMINI_MODEL": "",
+            "GEMINI_API_KEY": "",
+            "WECHATBRIDGE_RP_OPENAI_BASE_URL": "",
+            "WECHATBRIDGE_RP_OPENAI_API_KEY": "",
+            "WECHATBRIDGE_RP_OPENAI_MODEL": "",
+        }
+        self.env = mock.patch.dict(os.environ, clean_env)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+        self.cfg = mock.patch.object(config, "instance_path", lambda kind: str(self.root / kind))
+        self.cfg.start()
+        self.addCleanup(self.cfg.stop)
+        self.sdir = mock.patch.object(runner_common, "get_session_dir", return_value=str(self.session))
+        self.sdir.start()
+        self.addCleanup(self.sdir.stop)
+        self.cfg_session = mock.patch.object(config.config, "session_base_dir", str(self.root / "sessions"))
+        self.cfg_session.start()
+        self.addCleanup(self.cfg_session.stop)
+        self.orig_session = mock.patch.object(workspace, "_ORIG_GET_SESSION_DIR", return_value=str(self.session))
+        self.orig_session.start()
+        self.addCleanup(self.orig_session.stop)
+        self.trp_sdir = mock.patch.object(tavern_rp, "get_session_dir", return_value=str(self.session))
+        self.trp_sdir.start()
+        self.addCleanup(self.trp_sdir.stop)
+        self.sm_sdir = mock.patch.object(slash_meta, "_resolve_session_dir", return_value=str(self.session))
+        self.sm_sdir.start()
+        self.addCleanup(self.sm_sdir.stop)
+
+        prefs.save_prefs(prefs.default_prefs())
+        self.addCleanup(postrun.clear_post_run_hooks)
+
+    def _seed_card_and_preset(self):
+        (self.data / "cards").mkdir(parents=True, exist_ok=True)
+        (self.data / "presets").mkdir(parents=True, exist_ok=True)
+        (self.data / "lorebooks").mkdir(parents=True, exist_ok=True)
+
+        card = {
+            "id": "knight-card",
+            "name": "艾琳娜",
+            "description": "王国女骑士，{{char}} 与 {{user}} 并肩作战。",
+            "personality": "正直而克制",
+            "scenario": "王城暗流涌动",
+            "firstMessage": "暮色降临，艾琳娜收起长剑望向你。",
+            "alternateGreetings": [],
+        }
+        preset = {
+            "id": "preset-1",
+            "name": "测试预设",
+            "samplingMeta": {
+                "temperature": 0.85,
+                "top_p": 0.92,
+                "top_k": 40,
+                "openai_max_tokens": 4096,
+                "presence_penalty": 0.2,
+                "frequency_penalty": 0.1,
+            },
+            "prompts": [
+                {"identifier": "sys-head", "role": "system", "enabled": True, "content": "主系统指令：扮演 {{char}}"},
+                {"identifier": "disabled-blk", "role": "system", "enabled": False, "content": "SHOULD_NOT_APPEAR"},
+                {"identifier": "worldInfoBefore", "marker": True, "role": "system", "enabled": True},
+                {"identifier": "charDescription", "marker": True, "role": "system", "enabled": True},
+                {"identifier": "chatHistory", "marker": True, "role": "system", "enabled": True},
+                {
+                    "identifier": "depth-1-note",
+                    "role": "system",
+                    "enabled": True,
+                    "injectionPosition": 1,
+                    "injectionDepth": 1,
+                    "injectionOrder": 10,
+                    "content": "DEPTH_1_REMINDER",
+                },
+                {
+                    "identifier": "depth-0-note",
+                    "role": "system",
+                    "enabled": True,
+                    "injectionPosition": 1,
+                    "injectionDepth": 0,
+                    "injectionOrder": 20,
+                    "content": "DEPTH_0_REMINDER",
+                },
+                {"identifier": "post-sys", "role": "system", "enabled": True, "content": "POST_HISTORY_RULE"},
+                {"identifier": "prefill", "role": "assistant", "enabled": True, "content": "<story_start>"},
+            ],
+        }
+        lore = {
+            "id": "lore-1",
+            "name": "世界书",
+            "entries": [
+                {"id": "e1", "enabled": True, "position": "before_char", "order": 1, "content": "LORE_BEFORE_CHAR"},
+                {"id": "e2", "enabled": True, "position": "in_chat", "role": "system", "depth": 0, "order": 5, "content": "LORE_IN_CHAT_D0"},
+            ],
+        }
+        cfg = {
+            "enabled": True,
+            "userName": "旅人",
+            "userPersona": "王城访客",
+            "activeCardId": "knight-card",
+            "activePresetId": "preset-1",
+            "activeLorebookIds": ["lore-1"],
+            "activeSlots": {"knight-card": "default"},
+            "imBridge": {"outputFormat": {"mode": "clean", "includeThinking": False, "style": "prose"}},
+        }
+        (self.data / "cards/knight-card.json").write_text(json.dumps(card, ensure_ascii=False), encoding="utf-8")
+        (self.data / "presets/preset-1.json").write_text(json.dumps(preset, ensure_ascii=False), encoding="utf-8")
+        (self.data / "lorebooks/lore-1.json").write_text(json.dumps(lore, ensure_ascii=False), encoding="utf-8")
+        (self.data / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+
+class TestNodeDirectProtocol(DirectRpFixture):
+    async def test_assemble_no_active_card(self):
+        reply = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "你好"},
+        )
+        self.assertFalse(reply.get("ok"))
+        self.assertEqual(reply.get("code"), "NO_ACTIVE_CARD")
+
+    async def test_assemble_preset_order_depth_prefill_layout_and_numeric_option(self):
+        self._seed_card_and_preset()
+        # Seed a prior turn with 3 options so numeric choice "2" expands cleanly.
+        (self.data / "stories").mkdir(parents=True, exist_ok=True)
+        prior_turn = {
+            "index": 1,
+            "userMessage": "初遇",
+            "userName": "旅人",
+            "narrative": "艾琳娜递出一封密封信件。",
+            "options": [
+                {"label": "选项 1", "category": "选项 1", "text": "当场拆开信封"},
+                {"label": "选项 2", "category": "选项 2", "text": "追问昨夜信件的来历"},
+                {"label": "选项 3", "category": "选项 3", "text": "收下信件告辞"},
+            ],
+        }
+        (self.data / "stories/knight-card.jsonl").write_text(
+            json.dumps(prior_turn, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        reply = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "2"},
+        )
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply.get("storyKey"), "knight-card")
+        self.assertEqual(reply.get("cardName"), "艾琳娜")
+        self.assertEqual(reply.get("resolvedUserInput"), "2\n【已选行动】追问昨夜信件的来历")
+        self.assertNotIn("微信移动端排版", reply.get("resolvedUserInput", ""))
+
+        msgs = reply["messages"]
+        contents = [m["content"] for m in msgs]
+        self.assertTrue(any("主系统指令：扮演 艾琳娜" in c for c in contents))
+        self.assertFalse(any("SHOULD_NOT_APPEAR" in c for c in contents))
+        self.assertTrue(any("LORE_BEFORE_CHAR" in c for c in contents))
+
+        # Check @D depth insertion: DEPTH_1_REMINDER before user input, LORE_IN_CHAT_D0 & DEPTH_0_REMINDER after user input
+        idx_user = next(i for i, m in enumerate(msgs) if m["role"] == "user" and "追问昨夜信件的来历" in m["content"])
+        idx_d1 = next(i for i, m in enumerate(msgs) if "DEPTH_1_REMINDER" in m["content"])
+        idx_lore_d0 = next(i for i, m in enumerate(msgs) if "LORE_IN_CHAT_D0" in m["content"])
+        idx_d0 = next(i for i, m in enumerate(msgs) if "DEPTH_0_REMINDER" in m["content"])
+        self.assertLess(idx_d1, idx_user)
+        self.assertGreater(idx_lore_d0, idx_user)
+        self.assertGreater(idx_d0, idx_lore_d0)
+
+        # Layout guide is an independent system message BEFORE trailing assistant prefill
+        idx_layout = next(i for i, m in enumerate(msgs) if m["role"] == "system" and "微信" in m["content"] and "排版" in m["content"])
+        self.assertEqual(msgs[-1]["role"], "assistant")
+        self.assertEqual(msgs[-1]["content"], "<story_start>")
+        self.assertEqual(reply.get("prefillText"), "<story_start>")
+        self.assertLess(idx_layout, len(msgs) - 1)
+
+        # Sampling params extracted
+        self.assertEqual(reply["sampling"]["temperature"], 0.85)
+        self.assertEqual(reply["sampling"]["topP"], 0.92)
+        self.assertEqual(reply["sampling"]["topK"], 40)
+        self.assertEqual(reply["sampling"]["maxTokens"], 4096)
+
+    async def test_commit_direct_turn_mvu_story_log_and_wechat_bubbles(self):
+        self._seed_card_and_preset()
+        raw_reply = (
+            "<thinking>先观察旅人的反应再回答。</thinking>\n"
+            "「这封信来自边境哨所。」艾琳娜压低声音，将火漆印章转向你。\n"
+            "<UpdateVariable>_.assign('好感度', 25); _.assign('金币', 80)</UpdateVariable>\n"
+            "<memory_summary>艾琳娜透露信件来自边境哨所。</memory_summary>\n"
+            "<options>\n"
+            "1. 请求同行前往哨所\n"
+            "2. 核对火漆印章真伪\n"
+            "3. 先去酒馆打听风声\n"
+            "</options>"
+        )
+        committed = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={
+                "storyKey": "knight-card",
+                "userInput": "2\n【已选行动】追问昨夜信件的来历",
+                "rawReply": raw_reply,
+                "thought": "模型原生思考摘要",
+                "prefillText": "<story_start>",
+            },
+        )
+        self.assertTrue(committed.get("ok"), committed)
+        self.assertTrue(committed.get("hasNewTurn"))
+        self.assertEqual(committed.get("turnIndex"), 1)
+        bubbles = committed.get("formattedMessages")
+        self.assertIsInstance(bubbles, list)
+        self.assertGreaterEqual(len(bubbles), 1)
+        joined = "\n\n".join(bubbles)
+        self.assertIn("这封信来自边境哨所", joined)
+        self.assertIn("请求同行前往哨所", joined)
+        self.assertIn("核对火漆印章真伪", joined)
+        self.assertIn("先去酒馆打听风声", joined)
+        self.assertNotIn("UpdateVariable", joined)
+
+        # Verify StoryTurn persisted & session MVU updated
+        turns = [
+            json.loads(line)
+            for line in (self.data / "stories/knight-card.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["statData"]["好感度"], 25)
+        self.assertEqual(turns[0]["statData"]["金币"], 80)
+        self.assertEqual(turns[0]["memorySummary"], "艾琳娜透露信件来自边境哨所。")
+        self.assertEqual(len(turns[0]["options"]), 3)
+        self.assertIn("模型原生思考摘要", turns[0]["thought"])
+
+        sess = json.loads((self.data / "sessions/default.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess["statData"]["好感度"], 25)
+        self.assertEqual(sess["directorTurnState"], "committed")
+        self.assertEqual(len(sess["latestOptions"]), 3)
+
+    async def test_commit_direct_turn_empty_reply_rejected(self):
+        self._seed_card_and_preset()
+        committed = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={"storyKey": "knight-card", "userInput": "hi", "rawReply": "   "},
+        )
+        self.assertFalse(committed.get("ok"))
+        self.assertEqual(committed.get("code"), "EMPTY_REPLY")
+
+    async def test_commit_direct_turn_stale_turn_blocks_cross_card_pollution(self):
+        self._seed_card_and_preset()
+        # Case 1: storyKey mismatch (card/slot switched mid-generation)
+        stale_key = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={"storyKey": "other-card", "userInput": "hi", "rawReply": "旧卡回复"},
+        )
+        self.assertFalse(stale_key.get("ok"))
+        self.assertEqual(stale_key.get("code"), "STALE_TURN")
+        self.assertFalse((self.data / "stories/other-card.jsonl").exists())
+
+        # Case 2: expectedCardId mismatch
+        stale_card = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={
+                "storyKey": "knight-card",
+                "expectedCardId": "wrong-card",
+                "userInput": "hi",
+                "rawReply": "旧卡回复",
+            },
+        )
+        self.assertFalse(stale_card.get("ok"))
+        self.assertEqual(stale_card.get("code"), "STALE_TURN")
+
+        # Case 3: RP disabled mid-turn (cfg.enabled = False)
+        cfg_path = self.data / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["enabled"] = False
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        stale_off = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={"storyKey": "knight-card", "userInput": "hi", "rawReply": "已关闭后回复"},
+        )
+        self.assertFalse(stale_off.get("ok"))
+        self.assertEqual(stale_off.get("code"), "STALE_TURN")
+        self.assertFalse((self.data / "stories/knight-card.jsonl").exists())
+
+
+class TestRpDirectTransport(DirectRpFixture):
+    def test_url_validation_and_normalization(self):
+        self.assertEqual(
+            rp_direct.normalize_openai_completions_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/v1/chat/completions",
+        )
+        self.assertEqual(
+            rp_direct.normalize_openai_completions_url("https://api.example.com/v1/"),
+            "https://api.example.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            rp_direct.normalize_openai_completions_url("https://proxy.example.com/magpie/v1"),
+            "https://proxy.example.com/magpie/v1/chat/completions",
+        )
+        self.assertEqual(
+            rp_direct.normalize_openai_completions_url("https://api.example.com/v1/chat/completions"),
+            "https://api.example.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            rp_direct.normalize_openai_completions_url("https://api.example.com/v1/chat"),
+            "https://api.example.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            rp_direct.build_gemini_endpoint("https://generativelanguage.googleapis.com", "models/gemini-2.5-pro"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+        )
+        self.assertIn("%3A", rp_direct.build_gemini_endpoint("", "gemini-2.5-pro:latest").split(":generateContent")[0])
+        self.assertNotIn("?key=", rp_direct.build_gemini_endpoint("", "gemini-2.5-pro"))
+
+        for bad in (
+            "ftp://example.com/v1",
+            "https://user:pass@example.com/v1",
+            "https://example.com/v1?key=AIza123456789012345",
+            "https://example.com/v1#frag",
+            "https://example.com/v1\nX-Injected: 1",
+        ):
+            with self.assertRaises(ValueError):
+                rp_direct.validate_api_url(bad)
+
+    def test_gemini_payload_safety_thinking_and_response_parsing(self):
+        msgs = [
+            {"role": "system", "content": "sys-1"},
+            {"role": "system", "content": "sys-2"},
+            {"role": "assistant", "content": "greeting"},
+            {"role": "user", "content": "hello"},
+            {"role": "system", "content": "layout-guide"},
+            {"role": "assistant", "content": "<story_start>"},
+        ]
+        p25 = rp_direct.build_gemini_payload(
+            msgs,
+            model="gemini-2.5-pro",
+            effort="medium",
+            sampling={"temperature": 0.9, "topP": 0.95, "topK": 50, "maxTokens": 4096},
+        )
+        self.assertEqual(p25["systemInstruction"]["parts"][0]["text"], "sys-1\n\nsys-2")
+        # Leading model gets a leading user turn; trailing assistant prefill folded so contents ends with user
+        self.assertEqual(p25["contents"][0]["role"], "user")
+        self.assertEqual(p25["contents"][-1]["role"], "user")
+        self.assertIn("<story_start>", "".join(p["text"] for p in p25["contents"][-1]["parts"]))
+        # Only 4 standard safety categories (no deprecated HARM_CATEGORY_CIVIC_INTEGRITY)
+        self.assertEqual(len(p25["safetySettings"]), 4)
+        self.assertTrue(all(s["threshold"] == "BLOCK_NONE" for s in p25["safetySettings"]))
+        self.assertFalse(any(s["category"] == "HARM_CATEGORY_CIVIC_INTEGRITY" for s in p25["safetySettings"]))
+        self.assertEqual(
+            p25["generationConfig"]["thinkingConfig"],
+            {"thinkingBudget": 8192, "includeThoughts": True},
+        )
+        # P1-6: thinkingBudget > 0 automatically boosts maxOutputTokens above budget + 4096
+        self.assertGreaterEqual(p25["generationConfig"]["maxOutputTokens"], 8192 + 4096)
+
+        # P0-1: gemini-2.5-pro forbids thinkingBudget=0; effort="off" omits thinkingConfig on pro, allows 0 on flash
+        p25_pro_off = rp_direct.build_gemini_payload(msgs, model="gemini-2.5-pro", effort="off")
+        self.assertNotIn("thinkingConfig", p25_pro_off["generationConfig"])
+        p25_flash_off = rp_direct.build_gemini_payload(msgs, model="gemini-2.5-flash", effort="off")
+        self.assertEqual(p25_flash_off["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
+
+        p3 = rp_direct.build_gemini_payload(msgs, model="gemini-3-pro-preview", effort="high")
+        self.assertEqual(
+            p3["generationConfig"]["thinkingConfig"],
+            {"thinkingLevel": "HIGH", "includeThoughts": True},
+        )
+        p3_flash_off = rp_direct.build_gemini_payload(msgs, model="gemini-3-flash-preview", effort="off")
+        self.assertEqual(
+            p3_flash_off["generationConfig"]["thinkingConfig"],
+            {"thinkingLevel": "MINIMAL", "includeThoughts": False},
+        )
+
+        # Response parsing separates thought vs body
+        text, thought = rp_direct.parse_gemini_response({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                    "parts": [
+                        {"text": "内心推演", "thought": True},
+                        {"text": "正式剧情回复。"},
+                    ]
+                },
+            }]
+        })
+        self.assertEqual(text, "正式剧情回复。")
+        self.assertEqual(thought, "内心推演")
+
+        with self.assertRaises(rp_direct.DirectRpApiError) as cm:
+            rp_direct.parse_gemini_response({"promptFeedback": {"blockReason": "SAFETY"}})
+        self.assertEqual(cm.exception.category, ErrorCategory.PERMISSION)
+
+    def test_openai_payload_and_response_parsing(self):
+        p = rp_direct.build_openai_payload(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+            model="claude-sonnet-4",
+            effort="high",
+            sampling={"temperature": 0.7, "topP": 0.9, "maxTokens": 2048, "presencePenalty": 0.1},
+        )
+        self.assertFalse(p["stream"])
+        self.assertEqual(p["reasoning_effort"], "high")
+        self.assertEqual(p["max_tokens"], 2048)
+
+        p_off = rp_direct.build_openai_payload(
+            [{"role": "user", "content": "u"}],
+            model="gpt-4o",
+            effort="off",
+        )
+        self.assertNotIn("reasoning_effort", p_off)
+
+        text, thought = rp_direct.parse_openai_response({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "逐步分析剧情",
+                    "content": "她推开木门走了进来。",
+                },
+            }]
+        })
+        self.assertEqual(text, "她推开木门走了进来。")
+        self.assertEqual(thought, "逐步分析剧情")
+
+    async def test_gemini_header_key_429_retry_and_secret_redaction(self):
+        secret = "AIza" + "SySecretKeyValue1234567890"
+        seen_headers: list[dict] = []
+        seen_urls: list[str] = []
+        attempts = {"n": 0}
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, *, headers=None, json=None):
+                attempts["n"] += 1
+                seen_urls.append(url)
+                seen_headers.append(dict(headers or {}))
+                req = httpx.Request("POST", url)
+                if attempts["n"] == 1:
+                    return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": {"message": "rate limited"}}, request=req)
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "重试后成功"}]}}]},
+                    request=req,
+                )
+
+        cfg = rp_direct.ResolvedRpApiConfig(**{
+            "provider": "gemini",
+            "base_url": "https://generativelanguage.googleapis.com",
+            "base_url_source": "默认",
+            "api_key": secret,
+            "api_key_source": "配置",
+            "model": "gemini-2.5-pro",
+            "model_source": "默认",
+            "effort": "low",
+            "effort_source": "配置",
+        })
+        with mock.patch.object(rp_direct.httpx, "AsyncClient", FakeAsyncClient):
+            with mock.patch.object(rp_direct.asyncio, "sleep", mock.AsyncMock()) as sleep_mock:
+                reply, thought = await rp_direct.call_direct_llm(cfg, [{"role": "user", "content": "hi"}])
+
+        self.assertEqual(reply, "重试后成功")
+        self.assertEqual(thought, "")
+        self.assertEqual(attempts["n"], 2)
+        sleep_mock.assert_awaited_once_with(0.0)
+        self.assertEqual(seen_headers[0]["x-goog-api-key"], secret)
+        self.assertNotIn(secret, seen_urls[0])
+        self.assertNotIn("key=", seen_urls[0])
+
+        # Error redaction must never expose secret
+        fake_sk = "sk-" + "abcdefghijklmnop"
+        raw_err = f"401 Unauthorized Bearer {fake_sk} x-goog-api-key: {secret} ?key={secret}"
+        redacted = rp_direct.redact_secrets(raw_err, (secret,))
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn(fake_sk, redacted)
+
+    async def test_openai_reasoning_effort_400_fallback_and_loopback_trust_env(self):
+        seen_trust_env: list[bool] = []
+        seen_payloads: list[dict] = []
+
+        class FakeAsyncClient:
+            def __init__(self, *args, trust_env=True, **kwargs):
+                seen_trust_env.append(trust_env)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, *, headers=None, json=None):
+                seen_payloads.append(dict(json or {}))
+                req = httpx.Request("POST", url)
+                if "reasoning_effort" in (json or {}):
+                    return httpx.Response(
+                        400,
+                        json={"error": {"message": "Unknown parameter: reasoning_effort"}},
+                        request=req,
+                    )
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "降级成功"}}]},
+                    request=req,
+                )
+
+        cfg = rp_direct.ResolvedRpApiConfig(**{
+            "provider": "openai",
+            "base_url": "http://127.0.0.1:8080",
+            "base_url_source": "配置",
+            "api_key": "sk-" + "localmagpie123456",
+            "api_key_source": "配置",
+            "model": "magpie-rp",
+            "model_source": "配置",
+            "effort": "high",
+            "effort_source": "配置",
+        })
+        with mock.patch.object(rp_direct.httpx, "AsyncClient", FakeAsyncClient):
+            reply, _ = await rp_direct.call_direct_llm(cfg, [{"role": "user", "content": "hi"}])
+
+        self.assertEqual(reply, "降级成功")
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertIn("reasoning_effort", seen_payloads[0])
+        self.assertNotIn("reasoning_effort", seen_payloads[1])
+        self.assertTrue(all(te is False for te in seen_trust_env))
+
+    def test_env_fallback_and_prefs_precedence_no_env_pinning_and_0600_mode(self):
+        with mock.patch.dict(os.environ, {
+            "WECHATBRIDGE_RP_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "AIza" + "SyEnvFallbackKey1234",
+            "WECHATBRIDGE_RP_GEMINI_MODEL": "gemini-2.5-flash",
+            "WECHATBRIDGE_RP_THINKING": "low",
+        }):
+            # P2-11: saving unrelated prefs must NOT pin WECHATBRIDGE_RP_PROVIDER into prefs.json
+            prefs.save_prefs(prefs.default_prefs())
+            prefs_file = self.session / "prefs.json"
+            raw_disk = json.loads(prefs_file.read_text(encoding="utf-8"))
+            self.assertEqual(raw_disk["rp_api"]["provider"], "")
+            # P1-5: prefs.json permissions tightened to 0600
+            if os.name == "posix":
+                mode = prefs_file.stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600)
+
+            cfg = rp_direct.resolve_rp_api_config(prefs.load_prefs())
+            self.assertEqual(cfg.provider, "gemini")
+            self.assertEqual(cfg.api_key, "AIza" + "SyEnvFallbackKey1234")
+            self.assertEqual(cfg.model, "gemini-2.5-flash")
+            self.assertEqual(cfg.effort, "low")
+
+            # Explicit prefs override env
+            p = prefs.default_prefs()
+            p["rp_api"]["provider"] = "gemini"
+            p["rp_api"]["gemini"]["api_key"] = "AIza" + "SyPrefsKey99999999"
+            p["rp_api"]["gemini"]["model"] = "gemini-3-pro-preview"
+            cfg2 = rp_direct.resolve_rp_api_config(p)
+            self.assertEqual(cfg2.api_key, "AIza" + "SyPrefsKey99999999")
+            self.assertEqual(cfg2.model, "gemini-3-pro-preview")
+
+
+class TestRpDirectSlashAndMainFlow(DirectRpFixture):
+    async def test_slash_rp_engine_model_thinking_api_and_slot_isolation(self):
+        gem_secret = "AIza" + "SyGeminiSlotSecret9x2f"
+        oai_secret = "sk-" + "magpieSecretToken1234"
+        # Configure gemini slot
+        r1 = await tavern_rp.handle_rp_command("engine gemini", str(self.session))
+        self.assertIn("gemini", r1)
+        r2 = await tavern_rp.handle_rp_command(f"api key {gem_secret}", str(self.session))
+        self.assertIn("AIza***9x2f", r2)
+        self.assertNotIn(gem_secret, r2)
+        r3 = await tavern_rp.handle_rp_command("model gemini-2.5-pro", str(self.session))
+        self.assertIn("gemini-2.5-pro", r3)
+        r4 = await tavern_rp.handle_rp_command("thinking high", str(self.session))
+        self.assertIn("high", r4)
+
+        # Switch to openai/magpie and configure independently
+        await tavern_rp.handle_rp_command("engine openai", str(self.session))
+        r5 = await tavern_rp.handle_rp_command("api url http://127.0.0.1:8080/v1", str(self.session))
+        self.assertIn("http://127.0.0.1:8080/v1", r5)
+        r6 = await tavern_rp.handle_rp_command(f"api key {oai_secret}", str(self.session))
+        self.assertIn("sk-***1234", r6)
+        self.assertNotIn(oai_secret, r6)
+        await tavern_rp.handle_rp_command("api model deepseek-reasoner", str(self.session))
+        await tavern_rp.handle_rp_command("api effort medium", str(self.session))
+
+        status_oai = await tavern_rp.handle_rp_command("api status", str(self.session))
+        self.assertIn("openai", status_oai)
+        self.assertIn("sk-***1234", status_oai)
+        self.assertNotIn(oai_secret, status_oai)
+
+        # Switching back to gemini preserves gemini slot untouched
+        await tavern_rp.handle_rp_command("engine gemini", str(self.session))
+        status_gem = await tavern_rp.handle_rp_command("api status", str(self.session))
+        self.assertIn("gemini-2.5-pro", status_gem)
+        self.assertIn("AIza***9x2f", status_gem)
+        self.assertIn("high", status_gem)
+        self.assertNotIn(gem_secret, status_gem)
+
+        # `/rp api test` works with mocked LLM, uses maxTokens >= 1024, does not force effort="off", never leaks key
+        probe_calls: list[tuple] = []
+
+        async def fake_probe(cfg, msgs, **kwargs):
+            probe_calls.append((cfg, kwargs))
+            return ("OK", "")
+
+        with mock.patch.object(rp_direct, "call_direct_llm", side_effect=fake_probe):
+            test_card = await tavern_rp.handle_rp_command("api test", str(self.session))
+        self.assertIn("RP 直连测试通过", test_card)
+        self.assertNotIn(gem_secret, test_card)
+        self.assertEqual(probe_calls[0][0].effort, "high")
+        self.assertGreaterEqual(probe_calls[0][1]["sampling"]["maxTokens"], 1024)
+
+    async def test_direct_rp_works_on_non_agy_backend_and_survives_backend_switch(self):
+        # Daily backend is codex, NOT agy
+        prefs.update_active_prefs(backend="codex")
+        await tavern_rp.handle_rp_command("engine gemini", str(self.session))
+        await tavern_rp.handle_rp_command("api key " + "AIza" + "SyCodexBackendKey1234", str(self.session))
+
+        with mock.patch.object(tavern_rp, "call_tavern", mock.AsyncMock(return_value={
+            "ok": True,
+            "activeCardName": "艾琳娜",
+            "slotId": "default",
+            "turnCount": 0,
+        })):
+            on_reply = await tavern_rp.handle_rp_command("on", str(self.session))
+        self.assertIn("酒馆 RP 已开启", on_reply)
+        self.assertTrue(tavern_rp.is_rp_mode_active())
+        self.assertTrue(tavern_rp.is_direct_rp_active())
+
+        # Switching daily backend to grok must NOT disable direct RP
+        fake_client = mock.AsyncMock()
+        await slash_meta._handle_slash(fake_client, "/backend grok", "tok1")
+        self.assertTrue(tavern_rp.is_rp_mode_active())
+        self.assertTrue(tavern_rp.is_direct_rp_active())
+
+        # main._run_llm_with_guard routes directly to direct RP instead of codex/grok/agy
+        self._seed_card_and_preset()
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(return_value=("艾琳娜点头回应。\n<options>\n1. 继续前进\n</options>", "思考中")),
+        ):
+            res = await wb_main._run_llm_with_guard(fake_client, "u1", "tok1", "你好")
+        self.assertEqual(res.status, RunStatus.OK)
+        self.assertEqual(res.backend, "rp-gemini")
+        self.assertIn("艾琳娜点头回应", res.text)
+
+        # P2-8: commit-direct-turn failure must NOT silently leak raw reply as RunStatus.OK
+        async def fake_call_tavern(cmd, *args, **kwargs):
+            if cmd == "assemble-direct-messages":
+                return {
+                    "ok": True,
+                    "storyKey": "knight-card",
+                    "resolvedUserInput": "hi",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "prefillText": "",
+                    "sampling": {},
+                }
+            return {"ok": False, "code": "STALE_TURN", "message": "已变更"}
+
+        with mock.patch.object(tavern_rp, "call_tavern", side_effect=fake_call_tavern):
+            with mock.patch.object(rp_direct, "call_direct_llm", mock.AsyncMock(return_value=("<UpdateVariable>secret</UpdateVariable>", ""))):
+                stale_res = await tavern_rp.run_direct_rp_turn("hi", str(self.session))
+        self.assertNotIn("UpdateVariable", stale_res.text)
+        self.assertIn("变更", stale_res.text)
+
+    async def test_message_flow_redacts_rp_api_key_in_logs_and_skips_ref_index(self):
+        secret = "sk-" + "SuperSecretKeyNeverLog9999"
+        self.assertEqual(
+            prefs.redact_rp_api_key_command(f"/rp api key {secret}"),
+            "/rp api key sk-***9999",
+        )
+        # P2-12: extra tokens / spaces after `/rp api key` must all be redacted
+        multi_secret = "AIza" + "SyExtraArgLeak99887766"
+        redacted_multi = prefs.redact_rp_api_key_command(f"/rp api key gemini {multi_secret}")
+        self.assertNotIn(multi_secret, redacted_multi)
+        self.assertEqual(
+            prefs.redact_rp_api_key_command("/rp api key clear"),
+            "/rp api key clear",
+        )
+
+        # P1-4: _record_inbound_ref_ids skips `/rp api key` even when RP mode is OFF
+        self.assertFalse(tavern_rp.is_rp_mode_active())
+        msg = {
+            "from_user_id": "u1",
+            "context_token": "tok1",
+            "message_id": 123456,
+            "item_list": [{"type": 1, "text_item": {"text": f"/rp api key {secret}"}}],
+        }
+        message_flow._record_inbound_ref_ids(msg, (f"/rp api key {secret}", None, None, None, None, False))
+        ref_file = Path(config.instance_path("ref_index"))
+        if ref_file.exists():
+            self.assertNotIn(secret, ref_file.read_text(encoding="utf-8"))
+
+        # Verify message_flow logs redacted text only
+        fake_client = mock.AsyncMock()
+        fake_client.send_message = mock.AsyncMock(return_value=mock.MagicMock(ok=True, ret=0, msg_id="m1"))
+        with self.assertLogs("wechatbridge", level=logging.INFO) as cm:
+            with mock.patch.object(message_flow, "_handle_slash", mock.AsyncMock(return_value=message_flow._HANDLED)):
+                await message_flow._process_message_body_inner(fake_client, msg)
+        joined_logs = "\n".join(cm.output)
+        self.assertNotIn(secret, joined_logs)
+        self.assertIn("sk-***9999", joined_logs)
+
+
+if __name__ == "__main__":
+    unittest.main()

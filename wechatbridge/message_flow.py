@@ -25,6 +25,7 @@ from io import StringIO
 from .ilink import ILinkClient, SendResult, send_succeeded
 from .formatting import format_error, format_info, format_notice
 from . import inbound_media, tavern_rp
+from .prefs import is_rp_api_key_command, redact_rp_api_key_command
 from .config import config
 from .runner_common import get_session_dir, load_prefs
 from .security import _sanitize_prompt_at_paths
@@ -567,6 +568,8 @@ def _record_inbound_ref_ids(msg: dict, parts: tuple) -> None:
     has_video = parts[14] if len(parts) > 14 else (video_media is not None)
     primary_kind = parts[15] if len(parts) > 15 else None
     summary = text.strip() if isinstance(text, str) else ""
+    if is_rp_api_key_command(summary):
+        return
     if not summary:
         # Strictly follow ``primary_kind`` (the FIRST attachment kind): a
         # file followed by an image with no text indexes as ``[文件]``, never
@@ -1637,11 +1640,12 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 logger.debug("Skipping non-text message from %s", from_user)
             return
 
-        logger.info("收到消息 from=%s: %.100s", from_user, text)
+        safe_log_text = redact_rp_api_key_command(text)
+        logger.info("收到消息 from=%s: %.100s", from_user, safe_log_text)
 
         # Slash command interception
         if text.startswith("/"):
-            logger.info("Slash command from=%s: %.200s", from_user, text)
+            logger.info("Slash command from=%s: %.200s", from_user, safe_log_text)
             # S2: the flag is set HERE — only when the message actually enters
             # the control-command branch.  A slash-prefixed caption that rode
             # on media never reaches this branch (the media cases above win).

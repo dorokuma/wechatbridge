@@ -144,7 +144,7 @@ async def _handle_slash(
                 (target_backend in KNOWN_BACKENDS and target_backend != "agy")
                 or load_prefs().get("backend") != "agy"
             )
-            if had_rp_flag and switched_away:
+            if had_rp_flag and switched_away and tavern_rp.get_rp_provider() == "agy":
                 await tavern_rp.disable_rp_mode(_resolve_session_dir())
                 if was_rp_active:
                     res += "\n\n（新引擎不支持酒馆插件，已自动关闭 RP 模式。）"
@@ -223,6 +223,7 @@ async def _handle_slash(
             res = re.sub(r"\n\*\*工具\*\*\n.*?(?=\n\*\*其他\*\*\n)", "\n", res, flags=re.S)
             block = ("\n**酒馆角色扮演 (RP 模式)**\n"
                      "- `/rp off|status` — 退出 / 查看 RP 状态\n"
+                     "- `/rp engine|model|thinking|api` — 切换直连引擎与 API 配置\n"
                      "- `/cards` / `/card` / `/slots` / `/slot` — 角色与周目\n"
                      "- `/presets` / `/preset` — 预设列表与切换（off 关闭）\n"
                      "- `/lorebooks` / `/lorebook` — 外部世界书列表与开关（off 全关）\n"
