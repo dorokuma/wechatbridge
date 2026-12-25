@@ -42,6 +42,7 @@ class PromptContext:
     media_items: tuple[MediaItem, ...] = ()
     backend: str = ""
     from_user: str = ""
+    rp_mode: bool = False
 
 
 ContextProvider = Callable[[PromptContext], ContextBlock | None]
@@ -82,6 +83,9 @@ async def assemble_prompt(user_text: str, ctx: PromptContext | None = None) -> s
     registered.  Never strips or rewrites it.  ``user_text`` is never trimmed
     to fit the budget; only optional context blocks are dropped/truncated.
     """
+    from .tavern_rp import is_rp_mode_active
+    if (ctx is not None and ctx.rp_mode) or is_rp_mode_active():
+        return user_text
     if not _providers:
         return user_text
 
@@ -164,4 +168,5 @@ def turn_prompt_ctx(from_user: str) -> PromptContext:
         media_items=tuple(rec.media_items),
         backend=rec.backend,
         from_user=from_user,
+        rp_mode=bool(rec.rp_turn),
     )

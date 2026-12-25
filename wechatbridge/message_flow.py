@@ -24,7 +24,7 @@ from io import StringIO
 
 from .ilink import ILinkClient, SendResult, send_succeeded
 from .formatting import format_error, format_info, format_notice
-from . import inbound_media
+from . import inbound_media, tavern_rp
 from .config import config
 from .runner_common import get_session_dir, load_prefs
 from .security import _sanitize_prompt_at_paths
@@ -621,6 +621,7 @@ async def _process_batch_body(
 
     rec = _current_rec()
     if rec is not None:
+        rec.rp_turn = tavern_rp.is_rp_mode_active()
         # v1.18.0: provenance set for idempotent ingest (all batch messages).
         _record_source_msg_ids(rec, batch_msgs)
         # Batch raw text: the user's own text across each message, extracted
@@ -661,6 +662,7 @@ async def _process_batch_body(
     extra_roots = inbound_media.resolve_authorized_add_dirs()
 
     parts: list[str] = []
+    rp_replies: list[str] = []
     errors: list[str] = []
     has_text = False
     image_count = 0
@@ -830,6 +832,17 @@ async def _process_batch_body(
                     save_path, nbytes, ext, item = res
                 item = _fill_media_provenance(item, p["msg"])
                 _record_media(rec, item)
+                if tavern_rp.is_rp_mode_active() and kind in ("image", "file"):
+                    rp_reply = await tavern_rp.try_handle_rp_media(
+                        save_path, file_name=file_name, kind=kind,
+                        caption=text.strip(), session_dir=session_dir,
+                    )
+                    if rp_reply is not None:
+                        rp_replies.append(rp_reply)
+                        if composed:
+                            parts.append(composed)
+                            has_text = True
+                        continue
                 if kind == "video":
                     logger.info("批量视频已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
                     video_count += 1
@@ -887,6 +900,16 @@ async def _process_batch_body(
             if composed:
                 parts.append(composed)
                 has_text = True
+
+    if rp_replies:
+        rp_text = "\n\n".join(rp_replies)
+        if not parts and errors:
+            rp_text += "\n\n注意：" + "；".join(errors)
+        rp_sent = await _send_to_user(client, rp_text, context_token=context_token, to_user=from_user)
+        if rec is not None:
+            rec.send_ok = _main_attr("send_succeeded", send_succeeded)(rp_sent)
+        if not parts:
+            return
 
     if not parts:
         _active_run = _main_attr("_active_run", None)
@@ -1012,6 +1035,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # prompt (user_text) is filled in later once media/ref composition happens.
     rec = _current_rec()
     if rec is not None:
+        rec.rp_turn = tavern_rp.is_rp_mode_active()
         # v1.18.0: provenance set for idempotent ingest (single message).
         _record_source_msg_ids(rec, [msg])
         rec.raw_user_text = text
@@ -1188,6 +1212,16 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
 
                 # Build prompt: user's caption if present, else default
                 raw_caption = text.strip()
+                if tavern_rp.is_rp_mode_active():
+                    rp_reply = await tavern_rp.try_handle_rp_media(
+                        save_path, file_name="", kind="image", caption=raw_caption, session_dir=session_dir,
+                    )
+                    if rp_reply is not None:
+                        notice = ("单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送。\n\n" if media_count > 1 else "")
+                        sent = await _send_to_user(client, cancelled_notice + notice + rp_reply, context_token=context_token, to_user=from_user)
+                        if rec is not None:
+                            rec.send_ok = _send_ok_fn(sent)
+                        return
                 extra_roots = inbound_media.resolve_authorized_add_dirs()
                 prompt = (
                     _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
@@ -1235,6 +1269,16 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 )
 
                 raw_caption = text.strip()
+                if tavern_rp.is_rp_mode_active():
+                    rp_reply = await tavern_rp.try_handle_rp_media(
+                        save_path, file_name=file_name, kind="file", caption=raw_caption, session_dir=session_dir,
+                    )
+                    if rp_reply is not None:
+                        notice = ("单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送。\n\n" if media_count > 1 else "")
+                        sent = await _send_to_user(client, cancelled_notice + notice + rp_reply, context_token=context_token, to_user=from_user)
+                        if rec is not None:
+                            rec.send_ok = _send_ok_fn(sent)
+                        return
                 extra_roots = inbound_media.resolve_authorized_add_dirs()
                 prompt = (
                     _sanitize(raw_caption, session_dir, extra_roots=extra_roots)

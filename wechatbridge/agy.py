@@ -15,6 +15,7 @@ import time
 from urllib.parse import unquote
 
 from .config import config
+from . import tavern_rp
 from .security import _write_persona_atomic
 from .runner_common import (
     MAX_ADD_DIRS,
@@ -437,6 +438,10 @@ def ensure_gemini_dir() -> str:
         except OSError as e:
             logger.warning("Failed to copy default GEMINI.md: %s", e)
 
+    try:
+        tavern_rp.ensure_tavern_runtime(session_dir, rp_enabled=tavern_rp.is_rp_mode_active())
+    except (OSError, ValueError) as e:
+        logger.warning("Tavern runtime sync skipped: %s", e)
     return session_dir
 
 
@@ -444,7 +449,39 @@ def ensure_gemini_dir() -> str:
 # agy CLI execution
 # ---------------------------------------------------------------------------
 
+def _rp_prepare_failure_result(prepared: dict) -> RunResult:
+    if prepared.get("code") == "NO_ACTIVE_CARD":
+        return RunResult(text=tavern_rp.no_active_card_text(), status=RunStatus.OK, backend="agy")
+    return RunResult(
+        text=format_error("酒馆 RP", "酒馆准备未完成，请检查插件配置后重试。"),
+        status=RunStatus.ERROR, backend="agy",
+    )
+
+
 async def run_agy(prompt: str, timeout: int = None) -> RunResult:
+    """RP wrapper; the default runner and all its error paths remain unchanged."""
+    if not tavern_rp.is_rp_mode_active():
+        return await _run_agy_impl(prompt, timeout)
+    try:
+        session_dir = ensure_gemini_dir()
+        first = is_first_message(session_dir, backend="agy")
+        pre = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=first)
+        if not pre.get("ok"):
+            return _rp_prepare_failure_result(pre)
+        result = await _run_agy_impl(prompt, timeout, rp_data_dir=tavern_rp.tavern_data_dir())
+        post = await tavern_rp.finalize_rp_turn(session_dir, pre["storyKey"], pre["beforeCount"], pre.get("beforeLastTurnId", ""))
+        if post.get("ok") and post.get("hasNewTurn") and post.get("formattedText"):
+            if first:
+                mark_initialized(session_dir, backend="agy")
+            return replace(result, text=_strip_file_links(post["formattedText"]),
+                           status=RunStatus.OK, error_category=ErrorCategory.NONE, raw_error="")
+        return result
+    except (OSError, ValueError, KeyError):
+        return RunResult(text=format_error("酒馆 RP", "酒馆准备未完成，请检查插件配置后重试。"),
+                         status=RunStatus.ERROR, backend="agy")
+
+
+async def _run_agy_impl(prompt: str, timeout: int = None, *, rp_data_dir: str = "") -> RunResult:
     """Execute agy CLI for a given user message.
 
     - Creates per-user session directory under config.session_base_dir
@@ -541,6 +578,8 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
     process = None
     try:
         env = sanitize_env(session_dir)
+        if rp_data_dir:
+            env["TAVERN_DATA_DIR"] = rp_data_dir
         env["PAGER"] = "cat"
         env["CI"] = "true"
         env["NONINTERACTIVE"] = "1"
@@ -642,6 +681,10 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                         await terminate_process(process, graceful=False, pgid=process.pid)
                         process = None
                         clear_initialized(session_dir, backend="agy")
+                        if rp_data_dir:
+                            prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
+                            if not prepared.get("ok"):
+                                return _rp_prepare_failure_result(prepared)
                         res = await _run_agy_fresh_session_retry(
                             _strip_model_effort_args(fresh_cmd),
                             env=env,
@@ -682,6 +725,10 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                 # Drop ONLY the agy initialized flag: old history, attachments,
                 # prefs.json, mode and other-backend .initialized.* stay.
                 clear_initialized(session_dir, backend="agy")
+                if rp_data_dir:
+                    prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
+                    if not prepared.get("ok"):
+                        return _rp_prepare_failure_result(prepared)
                 return await _run_agy_fresh_session_retry(
                     fresh_cmd,
                     env=env,
@@ -761,6 +808,10 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                         await terminate_process(process, graceful=False, pgid=process.pid)
                         process = None
                         clear_initialized(session_dir, backend="agy")
+                        if rp_data_dir:
+                            prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
+                            if not prepared.get("ok"):
+                                return _rp_prepare_failure_result(prepared)
                         return await _run_agy_fresh_session_retry(
                             fresh_cmd,
                             env=env,
