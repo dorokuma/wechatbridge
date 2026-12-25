@@ -118,6 +118,7 @@ class RunResult:
     model: str = ""
     elapsed_s: float = 0.0
     continued: bool = False
+    extra_texts: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:

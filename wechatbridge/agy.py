@@ -489,13 +489,25 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
             rp_pre_state["beforeCount"],
             rp_pre_state.get("beforeLastTurnId", ""),
         )
-        if post.get("ok") and post.get("hasNewTurn") and post.get("formattedText"):
+        if post.get("ok") and post.get("hasNewTurn") and (post.get("formattedText") or post.get("formattedMessages")):
             if first:
                 mark_initialized(session_dir, backend="agy")
-            body = _strip_file_links(post["formattedText"])
+            raw_msgs = post.get("formattedMessages")
+            cleaned_msgs = (
+                [_strip_file_links(m) for m in raw_msgs if isinstance(m, str) and m.strip()]
+                if isinstance(raw_msgs, list)
+                else []
+            )
+            cleaned_msgs = [m for m in cleaned_msgs if m]
+            if cleaned_msgs:
+                body = cleaned_msgs[0]
+                extra_texts = tuple(cleaned_msgs[1:])
+            else:
+                body = _strip_file_links(post.get("formattedText") or "")
+                extra_texts = ()
             if rp_notices:
                 body = "\n\n".join(rp_notices) + "\n\n" + body
-            return replace(result, text=body, artifacts=[])
+            return replace(result, text=body, artifacts=[], extra_texts=extra_texts)
         logger.warning(
             "Tavern RP turn completed without new story floor (ok=%s, hasNewTurn=%s)",
             post.get("ok"),
@@ -604,11 +616,19 @@ async def _run_agy_impl(
     safe_prompt = _sanitize_prompt_at_paths(
         prompt, session_dir, extra_roots=valid_add_dirs
     )
+    effective_prompt = safe_prompt
+    if rp_data_dir:
+        wrapped = tavern_rp.wrap_rp_prompt(
+            safe_prompt,
+            (rp_pre_state or {}).get("layoutGuide", ""),
+        )
+        if len(wrapped.encode("utf-8", errors="replace")) <= _MAX_ARG_BYTES:
+            effective_prompt = wrapped
 
     # 内联媒体预算超限自动新会话重试的 argv：在追加 -c 之前构造，确保重试
     # 不含 -c（全新会话），同时保留 --model/--effort/--mode/--add-dir 与
     # 原始 prompt/附件 @路径。
-    fresh_cmd = cmd + ["-p", safe_prompt]
+    fresh_cmd = cmd + ["-p", effective_prompt]
 
     if first:
         logger.info("First message, running: agy -p ...")
@@ -616,7 +636,7 @@ async def _run_agy_impl(
         cmd += ["-c"]
         logger.info("Continuing conversation, running: agy -c -p ...")
 
-    cmd += ["-p", safe_prompt]
+    cmd += ["-p", effective_prompt]
 
     # 执行前快照 session_dir（仅限单用户会话目录，绝不碰共享 scratch），
     # 用于成功退出后的产物回退扫描。

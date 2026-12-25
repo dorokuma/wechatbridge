@@ -23,6 +23,7 @@ from .config import config
 from .formatting import format_error, format_info
 from .prefs import load_prefs, update_active_prefs
 from .proc import terminate_process
+from .result import RunResult, RunStatus
 from .workspace import get_session_dir, clear_initialized
 
 logger = logging.getLogger("wechatbridge.tavern_rp")
@@ -44,6 +45,13 @@ _RUNTIME_THREAD_LOCK = threading.RLock()
 _ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 
 _GUIDE = "请用微信「＋ → 文件」发送原版 `.png` 或 `.json` 角色卡，再用 `/cards` 或 `/card` 选择角色。"
+WECHAT_RP_LAYOUT_GUIDE = (
+    "[微信端排版提示（仅优化展示格式，不影响剧情与角色卡规则）]\n"
+    "- 正文适度使用 **加粗**（关键动作、重要物品、剧情转折）、*斜体*（心理独白、低语）、"
+    "> 引用（旁白提示、信件、告示）、---（场景切换），对话独立成段以方便手机阅读。\n"
+    "- 严禁使用 #/##/### 标题语法与 Markdown 表格。\n"
+    "- 完整保留角色卡原有文风、叙事节奏与 <status> 等自定义标签格式不变。"
+)
 _FAILURE = "酒馆操作未完成，请检查插件配置后重试。"
 _MEDIA_ERRORS = {
     "WECHAT_IMAGE_COMPRESSED": "微信发图会压缩图片并丢失角色卡元数据。",
@@ -427,7 +435,7 @@ async def handle_rp_command(args: str, session_dir: str) -> str:
         return format_error("酒馆 RP", _FAILURE)
 
 
-async def handle_rp_slash_command(text: str, session_dir: str) -> str:
+async def handle_rp_slash_command(text: str, session_dir: str) -> str | RunResult:
     if len(text.encode("utf-8", errors="replace")) > _MAX_SLASH_TEXT_BYTES:
         return format_error("酒馆 RP", "指令内容过长（超过 64KB），请精简后重试。")
     reply = await call_tavern("slash", "--text", text, session_dir=session_dir)
@@ -435,6 +443,16 @@ async def handle_rp_slash_command(text: str, session_dir: str) -> str:
         return format_error("酒馆 RP", _FAILURE)
     if reply.get("resetAgySession"):
         clear_initialized(session_dir, backend="agy")
+    raw_msgs = reply.get("formattedMessages")
+    if isinstance(raw_msgs, list):
+        msgs = [m.strip() for m in raw_msgs if isinstance(m, str) and m.strip()]
+        if len(msgs) > 1:
+            return RunResult(
+                text=msgs[0],
+                extra_texts=tuple(msgs[1:]),
+                status=RunStatus.OK,
+                backend="agy",
+            )
     return reply.get("replyText") or format_info("酒馆 RP", "操作已完成。")
 
 
@@ -489,6 +507,14 @@ async def try_handle_rp_media(save_path: str, *, file_name: str, kind: str,
         return None
     title = "JSON 导入提示" if code in ("UNSUPPORTED_JSON", "INVALID_REGEX", "INVALID_PRESET", "INVALID_LOREBOOK", "FILE_TOO_LARGE_JSON") else "角色卡导入提示"
     return format_info(title, _MEDIA_ERRORS.get(code, _FAILURE) + "\n\n" + _GUIDE)
+
+
+def wrap_rp_prompt(prompt: str, layout_guide: str = "") -> str:
+    """Append compact WeChat Markdown layout guidance to an RP prompt."""
+    guide = (layout_guide or WECHAT_RP_LAYOUT_GUIDE).strip()
+    if not guide or guide in prompt:
+        return prompt
+    return f"{prompt}\n\n{guide}"
 
 
 async def prepare_rp_turn(session_dir: str, *, first_agy_turn: bool) -> dict:
