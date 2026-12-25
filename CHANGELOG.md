@@ -5,6 +5,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.23.4] - 2026-12-25
+
+### Fixed
+
+- **酒馆 RP 并发锁、多气泡保序与 Markdown/状态栏解析加固**：
+  - `tavern_rp.py` 与 `agy.py`：`_acquire_file_lock` 改为非阻塞轮询 + 超时与取消事件保护，`ensure_tavern_runtime_async` 卸载锁等待出事件循环，`call_tavern` 拿锁期间被取消时严格释放 `flock` 不泄漏；`/last` 响应清洗 `file:///` 链接；`rp_notices` 与正文合并超 `message_chunk_chars`（2000 字）时自动拆为独立前置气泡；内联媒体预算超限新会话重试时刷新 `fresh_cmd` 中的 `layoutGuide`；`/rp off` 成功卡片对齐 Style-B 样式。
+  - `message_flow.py`：新增 `_send_bubbles_in_order`，多气泡顺序发送中途任一气泡失败时停止直发并将剩余气泡按原序写入持久化 `outbox`，保证重放顺序严格不乱序。
+  - `tavern_bridge_cli.mjs`：全面加固 Markdown 围栏（支持 `~~~` 围栏与行内三反引号保护，`quoteLines` 不再吞掉行内反引号文本）、CommonMark 中文标点紧贴 `**`/`*` 自动补空、`<status>` 解析（`basic_info` 空槽位不左移、嵌套花括号平衡提取、保留 `<`/`>` 比较符、管道与非管道混写、未闭合尾部兜底、绝不从 `<thinking>` 草稿泄露状态栏且尊重显式 `includeStats: false`）、`enhanceNarrativeBreathing`（孤立 `*`/`**` 不反相劈断、保护 `_`/`__` 与词内下划线、支持 `「...」` 直角引号）、`splitPrimaryBubblesByScene`（首行 `---` 不孤立楼层头 + 单幕超 1900 字二级段落/句末降级拆分），以及 `raw`/`summary` 输出模式下 `pre-turn` 返回空 `layoutGuide`。
+
 ## [1.23.3] - 2026-12-25
 
 ### Changed
