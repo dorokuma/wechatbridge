@@ -530,6 +530,77 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
             self.assertIn("`/slots`", card_reply)
             self.assertIsNone(re.search(r"(?m)^#{1,6}\s", card_reply))
 
+    async def test_agy_rp_multi_bubble_and_layout_guide_injection(self):
+        self.enable()
+        pre = {
+            "ok": True,
+            "storyKey": "card",
+            "beforeCount": 1,
+            "beforeLastTurnId": "turn-1",
+            "layoutGuide": tavern_rp.WECHAT_RP_LAYOUT_GUIDE,
+        }
+        post = {
+            "ok": True,
+            "hasNewTurn": True,
+            "formattedText": "正文气泡\n\n---\n\n📋 **状态栏**\n\n- **状态**：正常",
+            "formattedMessages": ["正文气泡", "📋 **状态栏**\n\n- **状态**：正常"],
+        }
+        with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre)), \
+             mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock(return_value=post)), \
+             mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="raw", backend="agy", status=RunStatus.OK))):
+            res = await agy.run_agy("推开门")
+            self.assertEqual(res.text, "正文气泡")
+            self.assertEqual(res.extra_texts, ("📋 **状态栏**\n\n- **状态**：正常",))
+            self.assertEqual(res.artifacts, [])
+            unpacked_text, unpacked_artifacts = res
+            self.assertEqual((unpacked_text, unpacked_artifacts), ("正文气泡", []))
+
+        # /last with multiple formattedMessages returns RunResult carrying extra_texts; single returns str.
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={
+            "ok": True,
+            "handled": True,
+            "replyText": "正文\n\n---\n\n附卡",
+            "formattedMessages": ["正文", "附卡"],
+            "resetAgySession": False,
+        })):
+            slash_res = await tavern_rp.handle_rp_slash_command("/last", str(self.session))
+            self.assertIsInstance(slash_res, RunResult)
+            self.assertEqual(slash_res.text, "正文")
+            self.assertEqual(slash_res.extra_texts, ("附卡",))
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={
+            "ok": True,
+            "handled": True,
+            "replyText": "单气泡",
+            "formattedMessages": ["单气泡"],
+            "resetAgySession": False,
+        })):
+            single_res = await tavern_rp.handle_rp_slash_command("/last", str(self.session))
+            self.assertEqual(single_res, "单气泡")
+
+        # _run_agy_impl injects layoutGuide into actual agy -p prompt in RP mode, never in non-RP mode.
+        class OkProc:
+            pid = 99
+            returncode = 0
+            async def communicate(self):
+                return b"ok", b""
+
+        for rp_dir, expect_guide in ((str(self.data), True), ("", False)):
+            with mock.patch.object(agy, "ensure_gemini_dir", return_value=str(self.session)), \
+                 mock.patch.object(agy, "is_first_message", return_value=True), \
+                 mock.patch.object(agy, "sanitize_env", return_value={}), \
+                 mock.patch.object(agy, "mark_initialized"), \
+                 mock.patch.object(agy.asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=OkProc())) as create, \
+                 mock.patch.object(agy.asyncio, "to_thread", new=mock.AsyncMock(return_value=[])):
+                await agy._run_agy_impl("推开门", rp_data_dir=rp_dir, rp_pre_state=pre if rp_dir else None)
+                cmd_args = create.await_args.args
+                prompt_arg = cmd_args[cmd_args.index("-p") + 1]
+                if expect_guide:
+                    self.assertIn("微信端排版提示", prompt_arg)
+                    self.assertIn("<status>", prompt_arg)
+                    self.assertIn("严禁使用 #/##/###", prompt_arg)
+                else:
+                    self.assertEqual(prompt_arg, "推开门")
+
 class TavernRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -774,6 +845,78 @@ class TavernMessageTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
         gate.assert_awaited_once()
         self.assertIn("直接开聊", gate.await_args.args[3])
         self.assertNotIn("@" + str(card), gate.await_args.args[3])
+
+    async def test_multi_bubble_sequential_send_and_non_rp_zero_regression(self):
+        from wechatbridge import message_flow
+        import types
+
+        async def noop(*a, **kw):
+            return None
+
+        def make_fake_attr(send, gate, send_ok_fn=lambda r: bool(r)):
+            active_run = types.SimpleNamespace(in_reply_phase=False)
+            def fake_attr(name, default=None):
+                return {
+                    "send_to_user": send,
+                    "gate_and_run": gate,
+                    "get_session_dir": lambda: str(self.session),
+                    "flush_pending_replies": noop,
+                    "maybe_notify_admin": noop,
+                    "prepare_media_validation": lambda kind, media: None,
+                    "send_succeeded": send_ok_fn,
+                    "_sanitize_prompt_at_paths": lambda t, s, extra_roots=None: t,
+                    "_sanitize_display_filename": lambda s: s,
+                    "_active_run": active_run,
+                }.get(name, default)
+            return fake_attr
+
+        msg = {"from_user_id": "u", "context_token": "ctx", "item_list": []}
+        # 1) RP text turn returns RunResult with extra_texts -> sends 2 bubbles sequentially.
+        self.enable(True)
+        send = mock.AsyncMock(return_value=True)
+        rp_res = RunResult(text="✦ **角色** · `#2`\n\n正文内容", extra_texts=("📋 **状态栏**\n\n- **地点**：`大堂`",))
+        gate = mock.AsyncMock(return_value=rp_res)
+        with mock.patch.object(message_flow, "_main_attr", side_effect=make_fake_attr(send, gate)), \
+             mock.patch.object(message_flow, "_extract_msg_parts", return_value=(
+                 "前进", None, None, "", "", False, "", 0, 0, 0, "", None, 0, None, False, "", None,
+             )):
+            await message_flow._process_message_body_inner(None, msg)
+        self.assertEqual([c.args[1] for c in send.await_args_list], [rp_res.text, rp_res.extra_texts[0]])
+
+        # 2) RP slash /last returns RunResult with extra_texts -> sends 2 bubbles sequentially.
+        send.reset_mock()
+        with mock.patch.object(message_flow, "_main_attr", side_effect=make_fake_attr(send, gate)), \
+             mock.patch.object(message_flow, "_handle_slash", new=mock.AsyncMock(return_value=rp_res)), \
+             mock.patch.object(message_flow, "_extract_msg_parts", return_value=(
+                 "/last", None, None, "", "", False, "", 0, 0, 0, "", None, 0, None, False, "", None,
+             )):
+            await message_flow._process_message_body_inner(None, msg)
+        self.assertEqual([c.args[1] for c in send.await_args_list], [rp_res.text, rp_res.extra_texts[0]])
+
+        # 3) Batch body sends extra_texts sequentially and marks rec.send_ok=False if bubble 2 fails.
+        send_fail_second = mock.AsyncMock(side_effect=[True, False])
+        rec = postrun.TurnRecord()
+        batch_msgs = [
+            {"from_user_id": "u", "context_token": "ctx", "item_list": [{"type": 1, "text_item": {"text": "你好"}}]},
+            {"from_user_id": "u", "context_token": "ctx", "item_list": [{"type": 1, "text_item": {"text": "继续"}}]},
+        ]
+        with mock.patch.object(message_flow, "_main_attr", side_effect=make_fake_attr(send_fail_second, gate)), \
+             mock.patch.object(message_flow, "_current_rec", return_value=rec):
+            await message_flow._process_batch_body(None, batch_msgs)
+        self.assertEqual([c.args[1] for c in send_fail_second.await_args_list], [rp_res.text, rp_res.extra_texts[0]])
+        self.assertFalse(rec.send_ok)
+
+        # 4) Non-RP mode returns standard RunResult (no extra_texts) -> single bubble, zero regression.
+        self.enable(False)
+        send.reset_mock()
+        normal_res = RunResult(text="普通模式回复")
+        gate_normal = mock.AsyncMock(return_value=normal_res)
+        with mock.patch.object(message_flow, "_main_attr", side_effect=make_fake_attr(send, gate_normal)), \
+             mock.patch.object(message_flow, "_extract_msg_parts", return_value=(
+                 "帮我查天气", None, None, "", "", False, "", 0, 0, 0, "", None, 0, None, False, "", None,
+             )):
+            await message_flow._process_message_body_inner(None, msg)
+        self.assertEqual([c.args[1] for c in send.await_args_list], ["普通模式回复"])
 
 class TavernNodeTests(unittest.IsolatedAsyncioTestCase):
     """Run real Node with isolated fixture ESM adapters; no installed Tavern or network needed."""
@@ -1321,6 +1464,115 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertNotIn("请在 AGY 发送 /rp", ping["replyText"])
         self.assertNotIn("样式=prose", ping["replyText"])
         self.assertIsNone(re.search(r"(?m)^#{1,6}\s", ping["replyText"]))
+
+    async def test_custom_status_pipe_parsing_noise_filtering_and_bubble_split(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        guide = p.get("layoutGuide", "")
+        self.assertIn("**加粗**", guide)
+        self.assertIn("*斜体*", guide)
+        self.assertIn("严禁使用 #/##/###", guide)
+        self.assertIn("<status>", guide)
+
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p["storyKey"])
+        turn1 = {
+            "turnId": "st-1",
+            "index": 1,
+            "narrative": (
+                "大堂的壁炉噼啪作响，你按住腰间剑柄。\n\n"
+                "<status>"
+                "{basic_info|YOUR_IMAGE_URL|https://cdn.example.com/p.png|portrait.webp|深秋清晨 07:50|野猪旅馆大堂|退伍边防军官|初到橡木镇}"
+                "{skill_info|基础剑术|无|手弩射击}"
+                "{equipment_info|半旧皮甲|无（男性）|骑兵宽剑}"
+                "{body_status|无异状|呼吸略显急促|完好无异感}"
+                "{contract_info|无（仅有野猪旅馆口头周租约定）}"
+                "{empty_section|无|暂无|完好}"
+                "{custom_mood|警觉|冷静}"
+                "</status>"
+            ),
+        }
+        turn2 = {
+            "turnId": "st-2",
+            "index": 2,
+            "narrative": "纯剧情段落，没有任何状态栏或选项。",
+        }
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+        story_file.write_text(json.dumps(turn1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        msgs = post["formattedMessages"]
+        self.assertEqual(len(msgs), 2)
+        b1, b2 = msgs
+        self.assertIn("✦ **星辰老板** · `#1`", b1)
+        self.assertIn("大堂的壁炉噼啪作响", b1)
+        self.assertNotIn("<status>", b1)
+        self.assertNotIn("basic_info", b1)
+
+        self.assertTrue(b2.startswith("📋 **状态栏**"))
+        self.assertIn("- **时间**：`深秋清晨 07:50` · **地点**：`野猪旅馆大堂`", b2)
+        self.assertIn("- **身份**：退伍边防军官", b2)
+        self.assertIn("- **近况**：初到橡木镇", b2)
+        self.assertIn("- **技能**：基础剑术 · 手弩射击", b2)
+        self.assertIn("- **装备**：半旧皮甲 · 骑兵宽剑", b2)
+        self.assertIn("- **身体状态**：呼吸略显急促", b2)
+        self.assertIn("- **契约**：无（仅有野猪旅馆口头周租约定）", b2)
+        self.assertIn("- **custom_mood**：警觉 · 冷静", b2)
+        for noise in ("YOUR_IMAGE_URL", "cdn.example.com", "portrait.webp", "无（男性）", "无异状", "完好无异感", "empty_section"):
+            self.assertNotIn(noise, b2)
+        for bubble in msgs:
+            self.assertIsNone(re.search(r"(?m)^#{1,6}\s", bubble))
+            self.assertIsNone(re.search(r"(?m)^\|.*\|$", bubble))
+            self.assertIsNone(re.search(r"<[a-zA-Z][^>]*>", bubble))
+
+        # /last matches post-turn bubbles exactly.
+        last = await self.cli("slash", "--text", "/last")
+        self.assertEqual(last["formattedMessages"], msgs)
+        self.assertEqual(last["replyText"], post["formattedText"])
+
+        # Turn without status/options/summary yields a single bubble.
+        story_file.write_text(
+            json.dumps(turn1, ensure_ascii=False) + "\n" + json.dumps(turn2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        post2 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "1", "--before-turn-id", "st-1")
+        self.assertEqual(len(post2["formattedMessages"]), 1)
+        self.assertIn("纯剧情段落", post2["formattedMessages"][0])
+
+    async def test_custom_status_non_pipe_generic_parsing(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p["storyKey"])
+        turn = {
+            "turnId": "np-1",
+            "index": 1,
+            "narrative": (
+                "雾气漫过石阶。\n"
+                "<status_bar>"
+                "## 当前状态\n"
+                "<div>- 体力：80/100</div><br>"
+                "无异状\n"
+                "* 理智：稳定"
+                "</status_bar>"
+            ),
+        }
+        (self.data / "stories" / (safe_key + ".jsonl")).write_text(json.dumps(turn, ensure_ascii=False) + "\n", encoding="utf-8")
+        post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        msgs = post["formattedMessages"]
+        self.assertEqual(len(msgs), 2)
+        b1, b2 = msgs
+        self.assertIn("雾气漫过石阶", b1)
+        self.assertNotIn("status_bar", b1)
+        self.assertTrue(b2.startswith("📋 **状态栏**"))
+        self.assertIn("- 当前状态", b2)
+        self.assertIn("- 体力：80/100", b2)
+        self.assertIn("- 理智：稳定", b2)
+        self.assertNotIn("无异状", b2)
+        self.assertIsNone(re.search(r"(?m)^#{1,6}\s", b2))
+        self.assertIsNone(re.search(r"<[a-zA-Z][^>]*>", b2))
+        last = await self.cli("slash", "--text", "/last")
+        self.assertEqual(last["formattedMessages"], msgs)
 
 if __name__ == "__main__":
     unittest.main()

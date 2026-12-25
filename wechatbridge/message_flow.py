@@ -39,6 +39,13 @@ from .prefs import (
 from .ref_index import lookup_ref_message, record_ref_message, record_ref_messages
 from .slash_meta import _HANDLED, _handle_slash
 from .result import RunResult
+
+
+def _extract_extra_texts(result) -> tuple[str, ...]:
+    """Extract optional follow-up text bubbles from a RunResult."""
+    if isinstance(result, RunResult) and result.extra_texts:
+        return tuple(t for t in result.extra_texts if isinstance(t, str) and t)
+    return ()
 from . import __version__  # noqa: F401
 
 logger = logging.getLogger("wechatbridge")
@@ -971,6 +978,7 @@ async def _process_batch_body(
             )
         return
     reply, artifacts = result
+    extra_texts = _extract_extra_texts(result)
     multi_media_notice = (
         "单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送。\n\n"
         if has_multi_media
@@ -989,7 +997,17 @@ async def _process_batch_body(
         context_token=context_token,
         to_user=from_user,
     )
-    _send_ok = _main_attr("send_succeeded", send_succeeded)(send_res)
+    _send_ok_fn_batch = _main_attr("send_succeeded", send_succeeded)
+    _send_ok = _send_ok_fn_batch(send_res)
+    for extra_text in extra_texts:
+        extra_res = await _send_to_user(
+            client,
+            extra_text,
+            context_token=context_token,
+            to_user=from_user,
+        )
+        if not _send_ok_fn_batch(extra_res):
+            _send_ok = False
     if rec is not None:
         rec.send_ok = _send_ok
     if _send_ok:
@@ -1129,14 +1147,22 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 else:
                     logger.warning("回复发送失败到 %s", from_user)
                 return
-            reply, artifacts = await _run_llm_with_guard(
+            pending_res = await _run_llm_with_guard(
                 client, from_user, context_token, pending.prompt,
             )
+            reply, artifacts = pending_res
+            pending_extra = _extract_extra_texts(pending_res)
             # Send reply
             result = await _send_to_user(
                 client, reply, context_token=context_token, to_user=from_user
             )
             _send_ok = _send_ok_fn(result)
+            for extra_text in pending_extra:
+                extra_res = await _send_to_user(
+                    client, extra_text, context_token=context_token, to_user=from_user
+                )
+                if not _send_ok_fn(extra_res):
+                    _send_ok = False
             if rec is not None:
                 rec.send_ok = _send_ok
             if _send_ok:
@@ -1186,6 +1212,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # same-type attachment never supplies the payload.
     artifacts = []
     reply = ""
+    extra_texts: tuple[str, ...] = ()
     # Declared here (before the media branches) so _video_fail's nonlocal
     # notices exist: the failure card consumes the applicable notices
     # (pending-cancel / multi-attachment) ONCE — folded into the first card and
@@ -1251,6 +1278,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                         if result is None:
                             return
                         reply, artifacts = result
+                        extra_texts = _extract_extra_texts(result)
                         rp_handled = True
                 if not rp_handled:
                     extra_roots = inbound_media.resolve_authorized_add_dirs()
@@ -1267,6 +1295,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     if result is None:
                         return
                     reply, artifacts = result
+                    extra_texts = _extract_extra_texts(result)
 
             except Exception as e:
                 # ilink 细节（aes_key / CDN / 字节数等）只写日志，不直出给用户
@@ -1334,6 +1363,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                         if result is None:
                             return
                         reply, artifacts = result
+                        extra_texts = _extract_extra_texts(result)
                         rp_handled = True
                 if not rp_handled:
                     extra_roots = inbound_media.resolve_authorized_add_dirs()
@@ -1362,6 +1392,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     if result is None:
                         return
                     reply, artifacts = result
+                    extra_texts = _extract_extra_texts(result)
 
             except Exception as e:
                 # ilink 细节（aes_key / CDN / 字节数等）只写日志，不直出给用户
@@ -1397,7 +1428,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             caption's gate call requested a high-risk confirmation early exit).
             The card is always delivered BEFORE any such early return.
             """
-            nonlocal reply, artifacts, cancelled_notice, multi_media_notice
+            nonlocal reply, artifacts, extra_texts, cancelled_notice, multi_media_notice
             nonlocal notices_sent
             # M5: enter the reply phase BEFORE the first user-visible card send
             # — same anti-replay semantics as a normal reply (a mid-turn /stop
@@ -1449,6 +1480,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             if _res is None:
                 return True  # danger confirmation pending; card already delivered
             reply, artifacts = _res
+            extra_texts = _extract_extra_texts(_res)
             return False
 
         # Capability gate FIRST: an unsupported backend/model gets a notice
@@ -1521,6 +1553,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     if result is None:
                         return
                     reply, artifacts = result
+                    extra_texts = _extract_extra_texts(result)
 
     # ---- Case 1.6: Voice message (text transcription passthrough) ----
     elif has_voice:
@@ -1538,6 +1571,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             if result is None:
                 return
             reply, artifacts = result
+            extra_texts = _extract_extra_texts(result)
         else:
             # WeChat failed to transcribe the voice → ask user to type.
             reply = format_error("没听清语音", "请改成打字发。")
@@ -1592,9 +1626,11 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 if result is None:
                     return
                 reply, artifacts = result
+                extra_texts = _extract_extra_texts(result)
             elif isinstance(handled, (tuple, RunResult)):
                 # /agent 等元指令经确认门后的执行结果
                 reply, artifacts = handled
+                extra_texts = _extract_extra_texts(handled)
             else:
                 reply = handled
         else:
@@ -1602,6 +1638,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             if result is None:
                 return
             reply, artifacts = result
+            extra_texts = _extract_extra_texts(result)
 
     # ---- Send reply via iLink ----
     # multi_media_notice was declared before the media branches; the video
@@ -1625,6 +1662,15 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     )
 
     _send_ok = _send_ok_fn(result)
+    for extra_text in extra_texts:
+        extra_res = await _send_to_user(
+            client,
+            extra_text,
+            context_token=context_token,
+            to_user=from_user,
+        )
+        if not _send_ok_fn(extra_res):
+            _send_ok = False
     if rec is not None:
         rec.send_ok = _send_ok
     if _send_ok:

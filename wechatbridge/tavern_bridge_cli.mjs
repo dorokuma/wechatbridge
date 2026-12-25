@@ -23,6 +23,13 @@ const STYLE_OR_SCRIPT_RE = /<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const DETAILS_BLOCK_RE = /<details\b[^>]*>[\s\S]*?<\/details>/gi;
 const UPDATE_BLOCK_RE = /<update(?:variable)?>[\s\S]*?<\/update(?:variable)?>/gi;
 const FENCED_CODE_RE = /(```[\s\S]*?```)/g;
+const STATUS_TAG_RE = /<status(?:_bar)?\b[^>]*>([\s\S]*?)<\/status(?:_bar)?>/gi;
+const WECHAT_RP_LAYOUT_GUIDE = [
+  '[微信端排版提示（仅优化展示格式，不影响剧情与角色卡规则）]',
+  '- 正文适度使用 **加粗**（关键动作、重要物品、剧情转折）、*斜体*（心理独白、低语）、> 引用（旁白提示、信件、告示）、---（场景切换），对话独立成段以方便手机阅读。',
+  '- 严禁使用 #/##/### 标题语法与 Markdown 表格。',
+  '- 完整保留角色卡原有文风、叙事节奏与 <status> 等自定义标签格式不变。',
+].join('\n');
 
 function normalizeWhitespace(input) {
   return String(input || '')
@@ -116,6 +123,129 @@ function cleanProseForWeChat(text, formatter, { stripHtml = true, stripCustom = 
   return normalizeWhitespace(out);
 }
 
+const STATUS_KEY_LABELS = {
+  skill_info: '技能',
+  equipment_info: '装备',
+  body_status: '身体状态',
+  contract_info: '契约',
+};
+
+const EXACT_STATUS_NOISE = new Set([
+  '-', '—', '--', '---', 'n/a', 'na', 'none', 'null', 'undefined',
+  '无', '暂无', '没有', '暂无记录', '无记录', '无变化', '无异状', '无异常',
+  '完好', '完好无异感', '完好无损', '正常', '一切正常', '无特殊状态',
+]);
+
+function extractCustomStatusBlocks(text) {
+  const statusBlocks = [];
+  const stripped = String(text || '').replace(STATUS_TAG_RE, (_full, inner) => {
+    const cleaned = String(inner || '').trim();
+    if (cleaned) statusBlocks.push(cleaned);
+    return '\n\n';
+  });
+  return { statusBlocks, stripped };
+}
+
+function isImagePlaceholder(value) {
+  const s = String(value || '').trim();
+  if (!s) return true;
+  if (/^https?:\/\//i.test(s)) return true;
+  if (/^(?:your_)?image(?:_url)?$/i.test(s)) return true;
+  if (/^(?:avatar|portrait|img)_url$/i.test(s)) return true;
+  if (/^\S+\.(?:png|jpe?g|webp|gif|bmp|svg)(?:\?\S*)?$/i.test(s)) return true;
+  return false;
+}
+
+function isStatusPlaceholderNoise(value, { keepParenthetical = false } = {}) {
+  const s = String(value || '').trim();
+  if (!s) return true;
+  const lower = s.toLowerCase();
+  if (EXACT_STATUS_NOISE.has(lower)) return true;
+  const parenMatch = /^(?:无|暂无|没有)[（(]([^）)]+)[）)]$/.exec(s);
+  if (parenMatch) {
+    const inner = parenMatch[1].trim();
+    if (!inner || /^(?:男性|女性|男|女|无|暂无)$/.test(inner)) return true;
+    return !keepParenthetical;
+  }
+  return false;
+}
+
+function sanitizeStatusFieldText(value) {
+  let out = String(value || '');
+  out = out
+    .replace(FULL_HTML_DOC_RE, '')
+    .replace(HTML_COMMENT_RE, '')
+    .replace(STYLE_OR_SCRIPT_RE, '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '');
+  out = stripHeadingHashes(out);
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function inlineCodeSafe(value) {
+  return String(value || '').replace(/`/g, "'").trim();
+}
+
+function renderCustomStatusCard(rawBlocks) {
+  if (!Array.isArray(rawBlocks) || rawBlocks.length === 0) return '';
+  const merged = rawBlocks.map(b => String(b || '').trim()).filter(Boolean).join('\n');
+  if (!merged) return '';
+
+  const lines = [];
+  const pipeMatches = [...merged.matchAll(/\{([^{}]+)\}/g)]
+    .map(m => m[1])
+    .filter(chunk => chunk.includes('|'));
+
+  if (pipeMatches.length > 0) {
+    for (const chunk of pipeMatches) {
+      const parts = chunk.split('|').map(p => sanitizeStatusFieldText(p));
+      const rawKey = (parts[0] || '').trim();
+      if (!rawKey) continue;
+      const keyLower = rawKey.toLowerCase();
+      const rawValues = parts.slice(1);
+
+      if (keyLower === 'basic_info') {
+        const items = rawValues.filter(v => !isImagePlaceholder(v) && !isStatusPlaceholderNoise(v));
+        if (items.length === 0) continue;
+        const time = items[0] || '';
+        const location = items[1] || '';
+        const identity = items[2] || '';
+        const recent = items.slice(3).join(' · ');
+        const timeLoc = [];
+        if (time) timeLoc.push(`**时间**：\`${inlineCodeSafe(time)}\``);
+        if (location) timeLoc.push(`**地点**：\`${inlineCodeSafe(location)}\``);
+        if (timeLoc.length > 0) lines.push(`- ${timeLoc.join(' · ')}`);
+        if (identity) lines.push(`- **身份**：${identity}`);
+        if (recent) lines.push(`- **近况**：${recent}`);
+        continue;
+      }
+
+      const keepParenthetical = keyLower === 'contract_info';
+      const filtered = rawValues.filter(v => !isStatusPlaceholderNoise(v, { keepParenthetical }));
+      if (filtered.length === 0) continue;
+      const label = STATUS_KEY_LABELS[keyLower] || rawKey;
+      lines.push(`- **${label}**：${filtered.join(' · ')}`);
+    }
+  } else {
+    const cleaned = stripHeadingHashes(
+      merged
+        .replace(FULL_HTML_DOC_RE, '')
+        .replace(HTML_COMMENT_RE, '')
+        .replace(STYLE_OR_SCRIPT_RE, '')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+    );
+    for (const rawLine of cleaned.split(/\r?\n/)) {
+      const item = rawLine.replace(/^\s*[-*•·]+\s*/, '').trim();
+      if (!item || isStatusPlaceholderNoise(item, { keepParenthetical: true })) continue;
+      lines.push(`- ${item}`);
+    }
+  }
+
+  if (lines.length === 0) return '';
+  return `📋 **状态栏**\n\n${lines.join('\n')}`;
+}
+
 function buildBasicStatsLine(turn) {
   const s = turn?.statsSnapshot;
   if (!s || typeof s !== 'object') return '';
@@ -167,7 +297,7 @@ async function loadTurnRenderDeps(ctx) {
   return { formatter, mvuFormatter, types: ctx.types };
 }
 
-function formatWeChatTurnOutput({ turn, charName, userName, format, formatter, mvuFormatter, types }) {
+function formatWeChatTurnMessages({ turn, charName, userName, format, formatter, mvuFormatter, types }) {
   const defaults = typeof types?.createDefaultImOutputFormat === 'function'
     ? types.createDefaultImOutputFormat()
     : {
@@ -194,43 +324,57 @@ function formatWeChatTurnOutput({ turn, charName, userName, format, formatter, m
     ...(extracted.thinking || []),
   ].filter(Boolean);
 
-  const sections = [];
+  const primarySections = [];
   if (fmt.includeHeader !== false) {
     const who = String(charName || '').trim() || '角色';
-    sections.push(`✦ **${who}** · \`#${turn.index}\``);
+    primarySections.push(`✦ **${who}** · \`#${turn.index}\``);
   }
 
+  let customStatusCard = '';
   if (fmt.mode === 'raw') {
     const rawBody = normalizeWhitespace(rawSource);
     if (fmt.includeThinking && turn.thought?.trim() && !rawSource.includes(turn.thought.trim())) {
-      sections.push(quoteLines(turn.thought.trim(), '思考过程'));
+      primarySections.push(quoteLines(turn.thought.trim(), '思考过程'));
     }
-    if (rawBody) sections.push(rawBody);
+    if (rawBody) primarySections.push(rawBody);
   } else if (fmt.mode === 'summary') {
     const summary = turn.memorySummary?.trim();
     if (summary) {
-      sections.push(summary);
+      primarySections.push(summary);
     } else {
-      const fallback = cleanProseForWeChat(extracted.stripped, formatter, {
+      const { stripped: withoutStatus } = extractCustomStatusBlocks(extracted.stripped);
+      const fallback = cleanProseForWeChat(withoutStatus, formatter, {
         stripHtml: fmt.stripHtmlWidgets !== false,
         stripCustom: fmt.stripCustomTags !== false,
       });
       if (fallback) {
-        sections.push(fallback.length > 400 ? `${fallback.slice(0, 400).trim()}…` : fallback);
+        primarySections.push(fallback.length > 400 ? `${fallback.slice(0, 400).trim()}…` : fallback);
       }
     }
   } else {
     if (fmt.includeThinking && allThinking.length > 0) {
-      sections.push(quoteLines(allThinking.join('\n\n'), '思考过程'));
+      primarySections.push(quoteLines(allThinking.join('\n\n'), '思考过程'));
     }
-    let cleanBody = cleanProseForWeChat(extracted.stripped, formatter, {
+    const statusExtracted = extractCustomStatusBlocks(extracted.stripped);
+    let statusBlocks = statusExtracted.statusBlocks;
+    if (statusBlocks.length === 0 && rawSource && rawSource !== extracted.stripped) {
+      statusBlocks = extractCustomStatusBlocks(rawSource).statusBlocks;
+    }
+    customStatusCard = renderCustomStatusCard(statusBlocks);
+
+    let cleanBody = cleanProseForWeChat(statusExtracted.stripped, formatter, {
       stripHtml: fmt.stripHtmlWidgets !== false,
       stripCustom: fmt.stripCustomTags !== false,
     });
-    if (!cleanBody && extracted.stripped) {
-      cleanBody = normalizeWhitespace(extracted.stripped.replace(UPDATE_BLOCK_RE, ''));
+    if (!cleanBody && statusExtracted.stripped) {
+      cleanBody = normalizeWhitespace(statusExtracted.stripped.replace(UPDATE_BLOCK_RE, ''));
     }
-    if (cleanBody) sections.push(cleanBody);
+    if (cleanBody) primarySections.push(cleanBody);
+  }
+
+  const cardSections = [];
+  if (customStatusCard) {
+    cardSections.push(customStatusCard);
   }
 
   if (fmt.includeStats) {
@@ -238,23 +382,31 @@ function formatWeChatTurnOutput({ turn, charName, userName, format, formatter, m
       ? buildWeChatMvuBlock(turn, { userName, charName, mvuFormatter })
       : '';
     if (mvuBlock) {
-      sections.push(`---\n\n${mvuBlock}`);
+      cardSections.push(mvuBlock);
     } else {
       const statsLine = buildBasicStatsLine(turn);
-      if (statsLine) sections.push(`---\n\n${statsLine}`);
+      if (statsLine) cardSections.push(statsLine);
     }
   }
 
   if (fmt.includeOptions !== false) {
     const optBlock = buildWeChatOptionsBlock(turn, formatter);
-    if (optBlock) sections.push(`---\n\n${optBlock}`);
+    if (optBlock) cardSections.push(optBlock);
   }
 
   if (fmt.includeSummary && fmt.mode !== 'summary' && turn.memorySummary?.trim()) {
-    sections.push(quoteLines(turn.memorySummary.trim(), '本轮摘要'));
+    cardSections.push(quoteLines(turn.memorySummary.trim(), '本轮摘要'));
   }
 
-  return normalizeWhitespace(sections.filter(Boolean).join('\n\n'));
+  const primaryText = normalizeWhitespace(primarySections.filter(Boolean).join('\n\n'));
+  const cardText = normalizeWhitespace(cardSections.filter(Boolean).join('\n\n---\n\n'));
+  const messages = [primaryText, cardText].filter(Boolean);
+  const formattedText = normalizeWhitespace(messages.join('\n\n---\n\n'));
+  return { primaryText, cardText, messages, formattedText };
+}
+
+function formatWeChatTurnOutput(opts) {
+  return formatWeChatTurnMessages(opts).formattedText;
 }
 
 function normalizeSlashReply(slashCmd, rawText) {
@@ -711,14 +863,20 @@ async function slash(ctx, text) {
     }
     const card = before.activeCardId ? ctx.storage.getCard(before.activeCardId) : null;
     const deps = await loadTurnRenderDeps(ctx);
-    const replyText = formatWeChatTurnOutput({
+    const rendered = formatWeChatTurnMessages({
       turn: latest,
       charName: card?.name,
       userName: before.userName,
       format: before.imBridge?.outputFormat,
       ...deps,
     });
-    return { ok: true, handled: true, replyText, resetAgySession: false };
+    return {
+      ok: true,
+      handled: true,
+      replyText: rendered.formattedText,
+      formattedMessages: rendered.messages,
+      resetAgySession: false,
+    };
   }
   const beforeRollbackCount = slashCmd === '/rollback'
     ? ctx.log.readTurns(scope(before, ctx.resolveStoryKey).storyKey).length
@@ -813,7 +971,8 @@ async function main() {
     const state = opts['--first-agy-turn'] ? await resetShared(ctx, { sync: true, fork: true }) :
       { card: ctx.storage.getCard(cfg.activeCardId), turns: ctx.log.readTurns(scope(cfg, ctx.resolveStoryKey).storyKey), ...scope(cfg, ctx.resolveStoryKey) };
     return { ok: true, storyKey: state.storyKey, slotId: state.slotId, cardName: state.card.name,
-      beforeCount: state.turns.length, beforeLastTurnId: state.turns.at(-1)?.turnId || '' };
+      beforeCount: state.turns.length, beforeLastTurnId: state.turns.at(-1)?.turnId || '',
+      layoutGuide: WECHAT_RP_LAYOUT_GUIDE };
   }
   if (command === 'post-turn') {
     const count = Number(opts['--before-count']);
@@ -825,14 +984,16 @@ async function main() {
     const cfg = ctx.storage.getConfig();
     const card = cfg.activeCardId ? ctx.storage.getCard(cfg.activeCardId) : null;
     const deps = await loadTurnRenderDeps(ctx);
-    const formattedText = added.map(turn => formatWeChatTurnOutput({
+    const renderedTurns = added.map(turn => formatWeChatTurnMessages({
       turn,
       charName: card?.name,
       userName: cfg.userName,
       format: cfg.imBridge?.outputFormat,
       ...deps,
-    })).filter(Boolean).join('\n\n---\n\n');
-    return { ok: true, hasNewTurn: added.length > 0, floorIndex: added.at(-1)?.index || 0, formattedText };
+    }));
+    const formattedText = renderedTurns.map(r => r.formattedText).filter(Boolean).join('\n\n---\n\n');
+    const formattedMessages = renderedTurns.flatMap(r => r.messages).filter(Boolean);
+    return { ok: true, hasNewTurn: added.length > 0, floorIndex: added.at(-1)?.index || 0, formattedText, formattedMessages };
   }
   return fail('UNKNOWN_COMMAND');
 }
