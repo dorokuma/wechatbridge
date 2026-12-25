@@ -5,6 +5,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.23.3] - 2026-12-25
+
+### Changed
+
+- **酒馆 RP 方案 A（轻小说/剧本分层风）排版与单气泡篇幅控制**：
+  - 升级 `WECHAT_RP_LAYOUT_GUIDE`（`wechatbridge/tavern_rp.py` 与 `wechatbridge/tavern_bridge_cli.mjs` 逐字同步）：明确单轮正文篇幅控制在 1200~1800 字以装入微信 2000 字单气泡；引入 ``▸ `时间 · 地点` `` 切镜胶囊、短段黑字主线（≤ 4 行/~120 字）+ 独立对话 + 适度 `**加粗**`/`*斜体*`/`` `胶囊` ``、`> ` 灰字降噪层与 `---` 分幕线，附 5 行微型示范，继续禁用 `#` 标题/表格/HTML/引用内代码块并保留原卡文风与 `<status>`。
+  - `tavern_bridge_cli.mjs` 新增确定性呼吸感拆段 `enhanceNarrativeBreathing`：保护围栏代码块、`> ` 引用块、列表行、分隔线与 ≤180 字短段不动；对 >180 字且含完整中文引号台词的普通段落，在台词边界与句末安全插入空行，并跟踪粗体/斜体/删除线与行内反引号状态避免撕裂行内 Markdown，内置去空白恒等校验确保 100% 无损。
+  - `tavern_bridge_cli.mjs` 新增 `splitPrimaryBubblesByScene`：在 `formatWeChatTurnMessages` 中，正文超过 1900 字符且代码块外存在 `---` 分幕线时，优先按幕合并拆分至多个 ≤1900 字符气泡；≤1900 字符仍保持单一正文气泡 + 独立状态栏/选项附卡气泡。
+
 ## [1.23.2] - 2026-12-25
 
 ### Changed
