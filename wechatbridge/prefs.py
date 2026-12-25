@@ -19,6 +19,100 @@ KNOWN_BACKENDS = ("agy", "grok", "codex", "dsh", "pig")
 
 BACKEND_SCOPED_KEYS = ("model", "effort", "mode")
 
+KNOWN_RP_PROVIDERS = ("agy", "gemini", "openai")
+RP_DIRECT_PROVIDERS = ("gemini", "openai")
+KNOWN_RP_EFFORTS = ("", "off", "low", "medium", "high")
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_RP_KEY_CMD_RE = re.compile(r"^(\s*/rp\s+api\s+key\s+)(.+)$", re.IGNORECASE | re.DOTALL)
+_RP_KEY_PREFIX_RE = re.compile(r"^\s*/rp\s+api\s+key(?:\s|$)", re.IGNORECASE)
+
+
+def mask_secret(key: str) -> str:
+    """Mask an API key for logs and status cards (e.g. AIza***9x2f, sk-***1234)."""
+    if not isinstance(key, str):
+        return ""
+    cleaned = _CONTROL_CHARS_RE.sub("", key).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 4:
+        return "***"
+    if len(cleaned) <= 8:
+        return f"{cleaned[:2]}***"
+    if cleaned.startswith("sk-"):
+        return f"sk-***{cleaned[-4:]}"
+    if cleaned.startswith("AIza"):
+        return f"AIza***{cleaned[-4:]}"
+    return f"{cleaned[:4]}***{cleaned[-4:]}"
+
+
+def is_rp_api_key_command(text: str) -> bool:
+    """Return True if text is a `/rp api key ...` command (used to keep secrets out of ref_index/logs)."""
+    return isinstance(text, str) and bool(_RP_KEY_PREFIX_RE.match(text))
+
+
+def redact_rp_api_key_command(text: str) -> str:
+    """Redact all trailing arguments of `/rp api key ...` before logging."""
+    if not isinstance(text, str) or not text:
+        return ""
+    m = _RP_KEY_CMD_RE.match(text)
+    if not m:
+        return text
+    prefix, rest = m.group(1), m.group(2)
+    stripped_rest = rest.strip()
+    if stripped_rest.lower() in ("clear", "reset", "off", "none", "unset"):
+        return text
+    return f"{prefix}{mask_secret(stripped_rest)}"
+
+
+def _sanitize_rp_str(value, *, max_len: int = 256, secret: bool = False) -> str:
+    if secret:
+        raw = value if isinstance(value, str) else ""
+    else:
+        raw = _coerce_pref_str(value)
+    cleaned = _CONTROL_CHARS_RE.sub("", raw).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned
+
+
+def _empty_rp_provider_slot() -> dict:
+    return {"base_url": "", "api_key": "", "model": "", "effort": ""}
+
+
+def _normalize_rp_provider_slot(data) -> dict:
+    if not isinstance(data, dict):
+        return _empty_rp_provider_slot()
+    effort = _sanitize_rp_str(data.get("effort"), max_len=16).lower()
+    if effort not in KNOWN_RP_EFFORTS:
+        effort = ""
+    return {
+        "base_url": _sanitize_rp_str(data.get("base_url"), max_len=512),
+        "api_key": _sanitize_rp_str(data.get("api_key"), max_len=512, secret=True),
+        "model": _sanitize_rp_str(data.get("model"), max_len=128),
+        "effort": effort,
+    }
+
+
+def _default_rp_api() -> dict:
+    return {
+        "provider": "",
+        "gemini": _empty_rp_provider_slot(),
+        "openai": _empty_rp_provider_slot(),
+    }
+
+
+def _normalize_rp_api(data) -> dict:
+    if not isinstance(data, dict):
+        return _default_rp_api()
+    raw_provider = _sanitize_rp_str(data.get("provider"), max_len=16).lower()
+    provider = raw_provider if raw_provider in KNOWN_RP_PROVIDERS else ""
+    return {
+        "provider": provider,
+        "gemini": _normalize_rp_provider_slot(data.get("gemini")),
+        "openai": _normalize_rp_provider_slot(data.get("openai")),
+    }
+
 
 def _default_backend() -> str:
     b = getattr(config, "backend", "agy") or "agy"
@@ -66,6 +160,7 @@ def default_prefs() -> dict:
         "add_dirs": [],
         "backend": backend,
         "rp_mode": False,
+        "rp_api": _default_rp_api(),
         "by_backend": {b: _empty_backend_slot() for b in KNOWN_BACKENDS},
     }
 
@@ -115,6 +210,7 @@ def normalize_prefs(data: dict | None) -> dict:
         "add_dirs": add_dirs,
         "backend": backend,
         "rp_mode": bool(data.get("rp_mode", False)),
+        "rp_api": _normalize_rp_api(data.get("rp_api")),
         "by_backend": by_backend,
     }
 
@@ -273,13 +369,24 @@ def save_prefs(prefs: dict) -> None:
                 payload["by_backend"].setdefault(b, _empty_backend_slot())
         if "rp_mode" in prefs:
             payload["rp_mode"] = bool(prefs.get("rp_mode"))
+        if "rp_api" in prefs:
+            payload["rp_api"] = _normalize_rp_api(prefs.get("rp_api"))
         # Current backend slot always mirrors active model/effort/mode
         sync_active_to_memory(payload)
-        # tmp + os.replace 原子写，避免崩溃留下半截 prefs.json
+        # tmp + os.replace 原子写，强制 0600 保护可能存在的 API Key
         tmp_path = prefs_path + ".tmp"
-        with open(tmp_path, "w") as f:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         os.replace(tmp_path, prefs_path)
+        try:
+            os.chmod(prefs_path, 0o600)
+        except OSError:
+            pass
         # Keep caller's dict in sync with what was written
         prefs.update(payload)
     except OSError as e:

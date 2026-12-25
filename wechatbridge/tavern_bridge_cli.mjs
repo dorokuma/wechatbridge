@@ -1931,6 +1931,819 @@ async function slash(ctx, text) {
   return { ok: true, handled, replyText: normalizeSlashReply(slashCmd, captured.join('\n\n')), resetAgySession };
 }
 
+const MAX_STDIN_BYTES = 16 * 1024 * 1024;
+
+async function readStdinJson() {
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of process.stdin) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    totalBytes += buf.length;
+    if (totalBytes > MAX_STDIN_BYTES) {
+      const err = new Error(`stdin payload exceeded ${MAX_STDIN_BYTES} bytes`);
+      err.code = 'PAYLOAD_TOO_LARGE';
+      throw err;
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveSelectedGreeting(card, cfg, storyKey) {
+  if (!card) return '';
+  const allGreetings = [card.firstMessage, ...(Array.isArray(card.alternateGreetings) ? card.alternateGreetings : [])];
+  const rawIdx = cfg?.activeGreetingIndices?.[storyKey] ?? 0;
+  const idx = Number.isInteger(rawIdx)
+    ? Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), rawIdx))
+    : 0;
+  return String(allGreetings[idx] || card.firstMessage || '');
+}
+
+function collectActiveLorebooks(ctx, cfg, card, storyKey) {
+  const books = [];
+  if (card?.embeddedLorebook) books.push(card.embeddedLorebook);
+  for (const id of cfg?.activeLorebookIds || []) {
+    const book = ctx.storage.getLorebook(id);
+    if (book) books.push(book);
+  }
+  if (typeof ctx.storage.getChatAnalysisLorebook === 'function') {
+    const analysisBook = ctx.storage.getChatAnalysisLorebook(storyKey);
+    if (analysisBook) books.push(analysisBook);
+  }
+  return books;
+}
+
+function initMvuStatDataIfEmpty({ session, allBooks, selectedGreeting, userName, charName, mvu }) {
+  let statData = { ...(session?.statData ?? {}) };
+  let initialized = false;
+  if (Object.keys(statData).length === 0) {
+    const initFromBooks = mvu.extractInitVarFromLorebooks(allBooks, userName, charName);
+    const initFromGreeting = selectedGreeting
+      ? mvu.extractInitVarFromText(selectedGreeting, userName, charName)
+      : null;
+    const baseInit = initFromBooks && initFromGreeting
+      ? mvu.mergeInitVarDefaults(initFromBooks, initFromGreeting)
+      : (initFromBooks ?? initFromGreeting);
+    const initial = mvu.applyMvuUpdates(baseInit ?? {}, selectedGreeting || '', { userName, charName });
+    statData = initial.statData;
+    initialized = Boolean(baseInit) || initial.appliedCount > 0;
+  }
+  return { statData, initialized };
+}
+
+function resolveDirectPresetSlot(identifier, slots) {
+  switch (identifier) {
+    case 'worldInfoBefore': return slots.worldInfoBefore;
+    case 'personaDescription': return slots.personaDescription;
+    case 'charDescription': return slots.charDescription;
+    case 'charPersonality': return slots.charPersonality;
+    case 'scenario': return slots.scenario;
+    case 'worldInfoAfter': return slots.worldInfoAfter;
+    case 'dialogueExamples': return slots.dialogueExamples;
+    default: return undefined;
+  }
+}
+
+function compilePresetToMessages(preset, macroCtx, slots, { ejsRender, evaluateMacros, enablePostHistoryInjection = true }) {
+  const beforeHistory = [];
+  const depthBlocks = [];
+  const afterHistory = [];
+  let afterChatHistory = false;
+  let seq = 0;
+
+  const renderBlock = raw => {
+    const afterEjs = ejsRender ? ejsRender(raw) : raw;
+    return evaluateMacros(afterEjs, macroCtx).trim();
+  };
+
+  for (const item of preset.prompts || []) {
+    if (!item || !item.enabled || item.unused) continue;
+    const role = item.role === 'user' || item.role === 'assistant' ? item.role : 'system';
+    if (item.marker) {
+      if (item.identifier === 'chatHistory') {
+        afterChatHistory = true;
+        continue;
+      }
+      const slotValue = resolveDirectPresetSlot(item.identifier, slots);
+      if (slotValue && slotValue.trim().length > 0) {
+        const renderedSlot = renderBlock(slotValue);
+        if (renderedSlot) {
+          if (afterChatHistory) {
+            if (enablePostHistoryInjection) afterHistory.push({ role, content: renderedSlot });
+          } else {
+            beforeHistory.push({ role, content: renderedSlot });
+          }
+        }
+      }
+      continue;
+    }
+    if (item.isSectionHeader) continue;
+    const rendered = renderBlock(item.content || '');
+    if (!rendered) continue;
+    if (item.injectionPosition === 1) {
+      if (enablePostHistoryInjection) {
+        depthBlocks.push({
+          role,
+          content: rendered,
+          depth: typeof item.injectionDepth === 'number' && Number.isFinite(item.injectionDepth) ? item.injectionDepth : 4,
+          order: typeof item.injectionOrder === 'number' && Number.isFinite(item.injectionOrder) ? item.injectionOrder : 100,
+          seq: seq++,
+        });
+      }
+    } else if (afterChatHistory) {
+      if (enablePostHistoryInjection) afterHistory.push({ role, content: rendered });
+    } else {
+      beforeHistory.push({ role, content: rendered });
+    }
+  }
+  return { beforeHistory, depthBlocks, afterHistory };
+}
+
+function extractSamplingParams(preset) {
+  const meta = preset?.samplingMeta;
+  if (!meta || typeof meta !== 'object') return {};
+  const sampling = {};
+  const pickNum = (keys, { positiveOnly = false } = {}) => {
+    for (const k of keys) {
+      const v = meta[k];
+      if (typeof v === 'number' && Number.isFinite(v) && (!positiveOnly || v > 0)) {
+        return v;
+      }
+    }
+    return undefined;
+  };
+  const temperature = pickNum(['temperature', 'temp_openai']);
+  if (temperature !== undefined) sampling.temperature = temperature;
+  const topP = pickNum(['top_p', 'top_p_openai']);
+  if (topP !== undefined) sampling.topP = topP;
+  const topK = pickNum(['top_k', 'top_k_openai'], { positiveOnly: true });
+  if (topK !== undefined) sampling.topK = Math.floor(topK);
+  const maxTokens = pickNum(['openai_max_tokens'], { positiveOnly: true });
+  if (maxTokens !== undefined) sampling.maxTokens = Math.floor(maxTokens);
+  const presencePenalty = pickNum(['presence_penalty', 'pres_pen_openai']);
+  if (presencePenalty !== undefined) sampling.presencePenalty = presencePenalty;
+  const frequencyPenalty = pickNum(['frequency_penalty', 'freq_pen_openai']);
+  if (frequencyPenalty !== undefined) sampling.frequencyPenalty = frequencyPenalty;
+  return sampling;
+}
+
+function sanitizeAiHistoryForDirectPrompt(narrative, regexScripts, depth, macroCtx, { memoryEngine, regexEngine }) {
+  let text = memoryEngine.stripMemorySummaryTags(String(narrative || ''));
+  if (regexScripts.length > 0) {
+    text = regexEngine.applyRegexScripts(text, regexScripts, {
+      placement: 2,
+      target: 'prompt',
+      depth,
+      macroCtx,
+    });
+  }
+  return regexEngine.stripPromptOptionBlocks(text).trim();
+}
+
+async function assembleDirectMessages(ctx, payload) {
+  if (!payload || typeof payload !== 'object') return fail('INVALID_ARGUMENT');
+  const cfg = ctx.storage.getConfig();
+  const card = cfg.activeCardId ? ctx.storage.getCard(cfg.activeCardId) : null;
+  if (!cfg.activeCardId || !card) {
+    return {
+      ok: false,
+      code: 'NO_ACTIVE_CARD',
+      message: '当前未激活角色卡，请先发送角色卡 PNG/JSON 或使用 /cards 切换角色卡。',
+      cardCount: ctx.storage.listCards().length,
+    };
+  }
+
+  const [
+    storyInputMod,
+    loreMod,
+    regexEngine,
+    ejsEngine,
+    macroEngine,
+    mvu,
+    memoryEngine,
+    bopomofoMod,
+    presetParser,
+    promptAssembler,
+    storyLogMod,
+  ] = await Promise.all([
+    load('core/story-input'),
+    load('core/lorebook-engine'),
+    load('core/regex-engine'),
+    load('core/ejs-engine'),
+    load('core/macro-engine'),
+    load('core/mvu-engine'),
+    load('core/memory-engine'),
+    load('core/bopomofo-filter'),
+    load('core/preset-parser'),
+    load('core/prompt-assembler'),
+    load('core/story-log'),
+  ]);
+
+  const { slotId, storyKey } = scope(cfg, ctx.resolveStoryKey);
+  const preset = cfg.activePresetId ? ctx.storage.getPreset(cfg.activePresetId) : null;
+  const allBooks = collectActiveLorebooks(ctx, cfg, card, storyKey);
+  const turns = ctx.log.readTurns(storyKey);
+  const session = ctx.storage.getSession('default');
+  const userName = cfg.userName || 'User';
+  const selectedGreeting = resolveSelectedGreeting(card, cfg, storyKey);
+
+  const { statData, initialized } = initMvuStatDataIfEmpty({
+    session,
+    allBooks,
+    selectedGreeting,
+    userName,
+    charName: card.name,
+    mvu,
+  });
+  if (initialized) {
+    session.statData = statData;
+    ctx.storage.saveSession(session);
+  }
+
+  const rawUserInput = typeof payload.userInput === 'string' ? payload.userInput : '';
+  const { userInput: resolvedUserInput, history, scanMessages } = storyInputMod.buildStoryInput(
+    turns,
+    rawUserInput,
+    cfg,
+    card,
+    storyKey
+  );
+  const trimmedUserInput = resolvedUserInput.trim();
+
+  const needsEjs = (typeof ejsEngine.hasEjsInAssets === 'function' && ejsEngine.hasEjsInAssets(card, preset, allBooks))
+    || (typeof ejsEngine.hasEjsTemplate === 'function' && (
+      ejsEngine.hasEjsTemplate(cfg.userPersona) || ejsEngine.hasEjsTemplate(cfg.authorsNote)
+    ));
+  if (needsEjs && typeof ejsEngine.initEjsSandbox === 'function') {
+    await ejsEngine.initEjsSandbox();
+  }
+
+  const lastTurnNarrative = history.at(-1)?.narrative || selectedGreeting || '';
+  const macroCtx = {
+    char: card.name,
+    user: userName,
+    persona: cfg.userPersona,
+    scenario: card.scenario,
+    vars: { ...(session.variables || {}) },
+    statData,
+    lastUserMessage: trimmedUserInput || undefined,
+    lastCharMessage: lastTurnNarrative || undefined,
+    lastMessage: trimmedUserInput || lastTurnNarrative || undefined,
+    lastMessageId: turns.length + 1,
+    original: card.postHistoryInstructions,
+  };
+  const ejsRender = raw => ejsEngine.renderEjsTemplate(raw, {
+    statData,
+    vars: macroCtx.vars,
+    card,
+    lorebooks: allBooks,
+    userName,
+  });
+  const renderText = raw => macroEngine.evaluateMacros(ejsRender(raw), macroCtx);
+
+  const scan = loreMod.scanLorebooks(allBooks, {
+    recentMessages: scanMessages,
+    currentTurn: Math.max(1, turns.length + 1),
+    cooldownTurns: cfg.cooldownTurns ?? 0,
+    injectedLorebookTurns: {},
+  });
+  const allActiveLore = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
+  const beforeCharLore = allActiveLore
+    .filter(x => x.entry.position === 'before_char')
+    .sort((a, b) => a.entry.order - b.entry.order);
+  const afterCharLore = allActiveLore
+    .filter(x => x.entry.position === 'after_char')
+    .sort((a, b) => a.entry.order - b.entry.order);
+  const inChatLore = allActiveLore.filter(x => x.entry.position === 'in_chat');
+
+  const renderEntryEjs = content => (content.includes('<%') ? ejsRender(content) : content);
+  const rawWiBefore = beforeCharLore.map(x => renderEntryEjs(x.entry.content)).filter(s => s.trim()).join('\n');
+  const rawWiAfter = afterCharLore.map(x => renderEntryEjs(x.entry.content)).filter(s => s.trim()).join('\n');
+  const rawSlots = {
+    worldInfoBefore: rawWiBefore,
+    personaDescription: cfg.userPersona,
+    charDescription: card.description,
+    charPersonality: card.personality,
+    scenario: card.scenario,
+    worldInfoAfter: rawWiAfter,
+    dialogueExamples: card.messageExample,
+  };
+
+  const effectiveRegexScripts = regexEngine.resolveRegexScripts(
+    ctx.storage.getGlobalRegexScripts(),
+    preset,
+    card
+  );
+
+  const enablePostHistoryInjection = cfg.enablePostHistoryInjection !== false;
+  let beforeHistory = [];
+  let afterHistory = [];
+  const allDepthBlocks = [];
+  let depthSeq = 0;
+
+  if (preset) {
+    const compiled = compilePresetToMessages(preset, macroCtx, rawSlots, {
+      ejsRender,
+      evaluateMacros: macroEngine.evaluateMacros,
+      enablePostHistoryInjection,
+    });
+    beforeHistory = compiled.beforeHistory;
+    afterHistory = compiled.afterHistory;
+    for (const blk of compiled.depthBlocks) {
+      allDepthBlocks.push({ ...blk, seq: depthSeq++ });
+    }
+  } else {
+    const pushSys = text => {
+      const cleaned = String(text || '').trim();
+      if (cleaned) beforeHistory.push({ role: 'system', content: cleaned });
+    };
+    const wiBefore = renderText(rawWiBefore).trim();
+    const wiAfter = renderText(rawWiAfter).trim();
+    const charDesc = renderText(card.description || '').trim();
+    const charPers = renderText(card.personality || '').trim();
+    const scen = renderText(card.scenario || '').trim();
+    const ex = renderText(card.messageExample || '').trim();
+    if (wiBefore) pushSys(`[World Info]\n${wiBefore}`);
+    if (card.systemPrompt) pushSys(renderText(card.systemPrompt));
+    if (charDesc) pushSys(`[Character: ${card.name}]\n${charDesc}`);
+    if (charPers) pushSys(`[Personality]\n${charPers}`);
+    if (scen) pushSys(`[Scenario]\n${scen}`);
+    if (cfg.userPersona) pushSys(`[User Persona: ${userName}]\n${renderText(cfg.userPersona).trim()}`);
+    if (wiAfter) pushSys(`[Additional World Info]\n${wiAfter}`);
+    if (ex) pushSys(`[Dialogue Examples]\n${ex}`);
+    if (enablePostHistoryInjection && card.postHistoryInstructions?.trim()) {
+      const postText = renderText(card.postHistoryInstructions).trim();
+      if (postText) afterHistory.push({ role: 'system', content: postText });
+    }
+  }
+
+  for (const item of inChatLore) {
+    const rendered = renderText(item.entry.content).trim();
+    if (!rendered) continue;
+    allDepthBlocks.push({
+      role: item.entry.role === 'user' || item.entry.role === 'assistant' ? item.entry.role : 'system',
+      content: rendered,
+      depth: typeof item.entry.depth === 'number' && Number.isFinite(item.entry.depth) ? item.entry.depth : 0,
+      order: typeof item.entry.order === 'number' && Number.isFinite(item.entry.order) ? item.entry.order : 100,
+      seq: depthSeq++,
+    });
+  }
+
+  // Assemble chatMessages: Turn #0 greeting + history (with optional memoryPlugin) + current userInput
+  const chatMessages = [];
+  const depthOffset = trimmedUserInput ? 1 : 0;
+  const greetingDepth = storyLogMod.countHistoryMessages(history) + depthOffset;
+  if (selectedGreeting) {
+    const renderedGreeting = renderText(selectedGreeting);
+    const cleanedGreetingBase = memoryEngine.stripMemorySummaryTags(
+      regexEngine.stripInitVarBlocks(mvu.splitMvuNarrative(renderedGreeting).cleanedText)
+    );
+    const regexCleanedGreeting = effectiveRegexScripts.length > 0
+      ? regexEngine.applyRegexScripts(cleanedGreetingBase, effectiveRegexScripts, {
+          placement: 2,
+          target: 'prompt',
+          depth: greetingDepth,
+          macroCtx,
+        })
+      : cleanedGreetingBase;
+    const sanitizedGreeting = regexEngine.stripPromptOptionBlocks(regexCleanedGreeting).trim();
+    if (sanitizedGreeting) {
+      chatMessages.push({ role: 'assistant', content: sanitizedGreeting });
+    }
+  }
+
+  const maxContextTokens = 150_000;
+  const maxContextBytes = 480_000;
+  const memCfg = memoryEngine.resolveMemoryPluginConfig(cfg.memoryPlugin);
+  const turnMacroCtx = turn => ({
+    char: card.name,
+    user: turn.userName || userName,
+    persona: '',
+    scenario: '',
+    vars: {},
+  });
+
+  if (history.length > 0) {
+    let usedTokens = 0;
+    let usedBytes = 0;
+    if (memCfg.enabled) {
+      const split = memoryEngine.splitTurnsByRecentFloors(history, memCfg.recentFullFloors);
+      const recentMsgPairs = [];
+      let msgDepth = depthOffset;
+      for (let i = split.fullEntries.length - 1; i >= 0; i--) {
+        const { turn: t, includeUserFull } = split.fullEntries[i];
+        const aiDepth = msgDepth;
+        if (!t.userOnly) msgDepth++;
+        const userDepth = t.userMessage && includeUserFull ? msgDepth++ : aiDepth + 1;
+        const turnMsgs = [];
+        if (t.userMessage && includeUserFull) {
+          const userText = effectiveRegexScripts.length > 0
+            ? regexEngine.applyRegexScripts(t.userMessage, effectiveRegexScripts, {
+                placement: 1,
+                target: 'prompt',
+                depth: userDepth,
+                macroCtx: turnMacroCtx(t),
+              })
+            : t.userMessage;
+          if (userText.trim()) turnMsgs.push({ role: 'user', content: userText.trim() });
+        }
+        if (!t.userOnly) {
+          const aiText = sanitizeAiHistoryForDirectPrompt(
+            t.narrative,
+            effectiveRegexScripts,
+            aiDepth,
+            turnMacroCtx(t),
+            { memoryEngine, regexEngine }
+          );
+          if (aiText) turnMsgs.push({ role: 'assistant', content: aiText });
+        }
+        const combined = turnMsgs.map(m => m.content).join('\n');
+        const tok = storyLogMod.estimateContextTokens(combined);
+        const bytes = Buffer.byteLength(combined, 'utf8');
+        if (recentMsgPairs.length > 0 && (usedTokens + tok > maxContextTokens || usedBytes + bytes > maxContextBytes)) {
+          break;
+        }
+        recentMsgPairs.push(turnMsgs);
+        usedTokens += tok;
+        usedBytes += bytes;
+      }
+      recentMsgPairs.reverse();
+
+      const summaryLines = [];
+      const boundaryEntry = split.fullEntries[0];
+      if (boundaryEntry && !boundaryEntry.includeUserFull && boundaryEntry.turn.userMessage?.trim()) {
+        const line = `- [Turn #${boundaryEntry.turn.index} · ${boundaryEntry.turn.userName || userName}] ${boundaryEntry.turn.userMessage.trim()}`;
+        const tok = storyLogMod.estimateContextTokens(line);
+        const bytes = Buffer.byteLength(line, 'utf8');
+        if (usedTokens + tok <= maxContextTokens && usedBytes + bytes <= maxContextBytes) {
+          summaryLines.push(line);
+          usedTokens += tok;
+          usedBytes += bytes;
+        }
+      }
+      for (let i = split.summarizedTurns.length - 1; i >= 0; i--) {
+        const t = split.summarizedTurns[i];
+        const summary = (t.memorySummary && t.memorySummary.trim())
+          || memoryEngine.extractMemorySummary(t.narrative || '').summary
+          || memoryEngine.buildFallbackSummary(t, Math.max(160, memCfg.summaryLengthHint));
+        const line = `- [Turn #${t.index}${t.userOnly ? ` · ${t.userName || userName}` : ''}] ${summary}`;
+        const tok = storyLogMod.estimateContextTokens(line);
+        const bytes = Buffer.byteLength(line, 'utf8');
+        if (usedTokens + tok > maxContextTokens || usedBytes + bytes > maxContextBytes) break;
+        summaryLines.push(line);
+        usedTokens += tok;
+        usedBytes += bytes;
+      }
+      summaryLines.reverse();
+      if (summaryLines.length > 0) {
+        chatMessages.push({
+          role: 'system',
+          content: `[Earlier Story Summary]\n${summaryLines.join('\n')}`,
+        });
+      }
+      for (const pair of recentMsgPairs) {
+        chatMessages.push(...pair);
+      }
+    } else {
+      const keptTurnMsgs = [];
+      let msgDepth = depthOffset;
+      for (let i = history.length - 1; i >= 0; i--) {
+        const t = history[i];
+        const aiDepth = msgDepth;
+        if (!t.userOnly) msgDepth++;
+        const userDepth = t.userMessage ? msgDepth++ : aiDepth + 1;
+        const turnMsgs = [];
+        if (t.userMessage) {
+          const userText = effectiveRegexScripts.length > 0
+            ? regexEngine.applyRegexScripts(t.userMessage, effectiveRegexScripts, {
+                placement: 1,
+                target: 'prompt',
+                depth: userDepth,
+                macroCtx: turnMacroCtx(t),
+              })
+            : t.userMessage;
+          if (userText.trim()) turnMsgs.push({ role: 'user', content: userText.trim() });
+        }
+        if (!t.userOnly) {
+          const aiText = sanitizeAiHistoryForDirectPrompt(
+            t.narrative,
+            effectiveRegexScripts,
+            aiDepth,
+            turnMacroCtx(t),
+            { memoryEngine, regexEngine }
+          );
+          if (aiText) turnMsgs.push({ role: 'assistant', content: aiText });
+        }
+        const combined = turnMsgs.map(m => m.content).join('\n');
+        const tok = storyLogMod.estimateContextTokens(combined);
+        const bytes = Buffer.byteLength(combined, 'utf8');
+        if (keptTurnMsgs.length > 0 && (usedTokens + tok > maxContextTokens || usedBytes + bytes > maxContextBytes)) {
+          break;
+        }
+        keptTurnMsgs.push(turnMsgs);
+        usedTokens += tok;
+        usedBytes += bytes;
+      }
+      keptTurnMsgs.reverse();
+      for (const pair of keptTurnMsgs) {
+        chatMessages.push(...pair);
+      }
+    }
+  }
+
+  if (trimmedUserInput) {
+    const renderedUserInput = effectiveRegexScripts.length > 0
+      ? regexEngine.applyRegexScripts(trimmedUserInput, effectiveRegexScripts, {
+          placement: 1,
+          target: 'prompt',
+          depth: 0,
+          macroCtx,
+        }).trim()
+      : trimmedUserInput;
+    if (renderedUserInput) {
+      chatMessages.push({ role: 'user', content: renderedUserInput });
+    }
+  }
+
+  // Insert @D depth blocks into chatMessages without index drift
+  allDepthBlocks.sort(presetParser.compareInChatDepthBlocks);
+  const slotMap = new Map();
+  const baseChatLen = chatMessages.length;
+  for (const blk of allDepthBlocks) {
+    const d = Math.max(0, Math.floor(blk.depth ?? 0));
+    const idx = Math.max(0, baseChatLen - d);
+    if (!slotMap.has(idx)) slotMap.set(idx, []);
+    slotMap.get(idx).push({ role: blk.role, content: blk.content });
+  }
+  const chatMessagesWithDepth = [];
+  for (let i = 0; i <= baseChatLen; i++) {
+    const injected = slotMap.get(i);
+    if (injected) chatMessagesWithDepth.push(...injected);
+    if (i < baseChatLen) chatMessagesWithDepth.push(chatMessages[i]);
+  }
+
+  // Split trailing assistant_prefill from afterHistory so layout guide / state / memoryContract sit BEFORE it
+  let prefillStart = afterHistory.length;
+  while (prefillStart > 0 && afterHistory[prefillStart - 1].role === 'assistant') {
+    prefillStart -= 1;
+  }
+  const afterHistoryNonPrefill = afterHistory.slice(0, prefillStart);
+  const trailingPrefills = afterHistory.slice(prefillStart);
+
+  const tailSystemBlocks = [];
+  const compactState = typeof promptAssembler.formatCompactState === 'function'
+    ? promptAssembler.formatCompactState(session.state || ctx.types.createDefaultState(), card.name)
+    : '';
+  if (compactState) tailSystemBlocks.push({ role: 'system', content: compactState });
+  if (cfg.authorsNoteEnabled && cfg.authorsNote?.trim()) {
+    const note = renderText(cfg.authorsNote.trim()).trim();
+    if (note) tailSystemBlocks.push({ role: 'system', content: `[Author's Note]\n${note}` });
+  }
+  const rawMemoryContract = memoryEngine.buildMemoryPromptInstruction(cfg.memoryPlugin);
+  if (rawMemoryContract) {
+    const directMemoryContract = rawMemoryContract.replace(/story_commit_turn\s*的\s*narrative\s*参数正文末尾/g, '回复正文末尾');
+    tailSystemBlocks.push({ role: 'system', content: directMemoryContract });
+  }
+  const outputMode = cfg.imBridge?.outputFormat?.mode || 'clean';
+  if (outputMode !== 'raw' && outputMode !== 'summary') {
+    tailSystemBlocks.push({ role: 'system', content: WECHAT_RP_LAYOUT_GUIDE });
+  }
+
+  let messages = [
+    ...beforeHistory,
+    ...chatMessagesWithDepth,
+    ...afterHistoryNonPrefill,
+    ...tailSystemBlocks,
+    ...trailingPrefills,
+  ].filter(m => typeof m.content === 'string' && m.content.trim().length > 0);
+
+  // Optional sensitive-word bopomofo filter
+  if (cfg.sensitiveWordFilter?.enabled && typeof bopomofoMod.filterSensitiveWordsToBopomofo === 'function') {
+    let totalHits = 0;
+    messages = messages.map(m => {
+      const res = bopomofoMod.filterSensitiveWordsToBopomofo(m.content, cfg.sensitiveWordFilter);
+      totalHits += res.hitCount || 0;
+      return { role: m.role, content: res.text };
+    });
+    if (totalHits > 0 && typeof bopomofoMod.buildBopomofoFilterHint === 'function') {
+      const hint = bopomofoMod.buildBopomofoFilterHint(cfg.sensitiveWordFilter);
+      if (hint && hint.trim()) {
+        const insertAt = Math.max(0, messages.length - trailingPrefills.length);
+        messages.splice(insertAt, 0, { role: 'system', content: hint.trim() });
+      }
+    }
+  }
+
+  const finalTrailingPrefills = [];
+  for (let i = messages.length - 1; i >= 0 && messages[i].role === 'assistant' && finalTrailingPrefills.length < trailingPrefills.length; i--) {
+    finalTrailingPrefills.unshift(messages[i].content);
+  }
+  const prefillText = finalTrailingPrefills.join('\n\n');
+  const sampling = extractSamplingParams(preset);
+
+  return {
+    ok: true,
+    storyKey,
+    cardName: card.name,
+    slotId,
+    resolvedUserInput,
+    messages,
+    prefillText,
+    sampling,
+  };
+}
+
+async function commitDirectTurn(ctx, payload) {
+  if (!payload || typeof payload !== 'object') return fail('INVALID_ARGUMENT');
+  const cfg = ctx.storage.getConfig();
+  const card = cfg.activeCardId ? ctx.storage.getCard(cfg.activeCardId) : null;
+  const scoped = scope(cfg, ctx.resolveStoryKey);
+  const requestedStoryKey = typeof payload.storyKey === 'string' ? payload.storyKey.trim() : '';
+  const expectedCardId = typeof payload.expectedCardId === 'string' ? payload.expectedCardId.trim() : '';
+  if (
+    cfg.enabled !== true ||
+    !requestedStoryKey ||
+    requestedStoryKey !== scoped.storyKey ||
+    (expectedCardId && cfg.activeCardId !== expectedCardId)
+  ) {
+    return {
+      ok: false,
+      code: 'STALE_TURN',
+      message: '本轮生成期间角色卡、存档或 RP 状态已变更，已放弃写入。',
+    };
+  }
+  const storyKey = scoped.storyKey;
+  const rawReply = typeof payload.rawReply === 'string'
+    ? payload.rawReply
+    : (typeof payload.narrative === 'string' ? payload.narrative : '');
+  if (!rawReply.trim()) {
+    return { ok: false, code: 'EMPTY_REPLY', message: '模型未返回有效回复正文。' };
+  }
+
+  const [mvu, regexEngine, storyLogMod, deps] = await Promise.all([
+    load('core/mvu-engine'),
+    load('core/regex-engine'),
+    load('core/story-log'),
+    loadTurnRenderDeps(ctx),
+  ]);
+
+  const userName = cfg.userName || 'User';
+  const session = ctx.storage.getSession('default');
+  if (card) {
+    const allBooks = collectActiveLorebooks(ctx, cfg, card, storyKey);
+    const selectedGreeting = resolveSelectedGreeting(card, cfg, storyKey);
+    const { statData, initialized } = initMvuStatDataIfEmpty({
+      session,
+      allBooks,
+      selectedGreeting,
+      userName,
+      charName: card.name,
+      mvu,
+    });
+    if (initialized) session.statData = statData;
+  }
+
+  const prefillText = typeof payload.prefillText === 'string' ? payload.prefillText : '';
+  let fullReply = rawReply;
+  if (prefillText && !fullReply.startsWith(prefillText)) {
+    const trimmedPrefill = prefillText.trim();
+    if (trimmedPrefill && !fullReply.trimStart().startsWith(trimmedPrefill)) {
+      fullReply = prefillText + fullReply;
+    }
+  }
+
+  const healed = regexEngine.closeDanglingCotTags(fullReply);
+  const externalThought = typeof payload.thought === 'string' ? payload.thought.trim() : '';
+  const extractedThinking = typeof deps.formatter?.extractThinkingBlocks === 'function'
+    ? deps.formatter.extractThinkingBlocks(healed)
+    : { thinking: [], stripped: healed };
+  const thoughtParts = [];
+  const seenThoughts = new Set();
+  for (const part of [externalThought, ...(extractedThinking.thinking || [])]) {
+    const cleaned = String(part || '').trim();
+    if (cleaned && !seenThoughts.has(cleaned)) {
+      seenThoughts.add(cleaned);
+      thoughtParts.push(cleaned);
+    }
+  }
+  const mergedThought = thoughtParts.join('\n\n') || undefined;
+
+  // Run MVU on healed fullReply (matches upstream commit-turn.js; applyMvuUpdates ignores CoT spans natively)
+  const mvuCommands = [];
+  const mvuRes = mvu.applyMvuUpdates(session.statData ?? {}, healed, {
+    userName,
+    charName: card?.name,
+    onCommand: cmd => mvuCommands.push(cmd),
+  });
+  session.statData = mvuRes.statData;
+  session.lastCommittedMvuSignature = `${card?.id ?? 'none'}#${scoped.slotId}|${mvu.computeMvuBlockSignature(healed)}`;
+
+  const splitRes = mvuRes.displayText !== undefined
+    ? { cleanedText: mvuRes.cleanedText, displayText: mvuRes.displayText }
+    : mvu.splitMvuNarrative(mvuRes.cleanedText);
+  // Strip already-extracted thinking blocks from stored narrative so includeThinking never duplicates them
+  const strippedAfterMvu = typeof deps.formatter?.extractThinkingBlocks === 'function'
+    ? deps.formatter.extractThinkingBlocks(splitRes.cleanedText).stripped
+    : splitRes.cleanedText;
+  const narrativeCleaned = (strippedAfterMvu && strippedAfterMvu.trim())
+    ? strippedAfterMvu
+    : splitRes.cleanedText;
+  const text = storyLogMod.storyTurnText(narrativeCleaned, splitRes.displayText);
+
+  // Extract options before display regex mutates or folds custom tags
+  let extractedOptions = typeof deps.formatter?.extractTurnOptions === 'function'
+    ? deps.formatter.extractTurnOptions({ narrative: text.narrative, displayNarrative: text.displayNarrative })
+    : [];
+  if (!Array.isArray(extractedOptions) || extractedOptions.length === 0) {
+    extractedOptions = extractLocalTurnOptions({ narrative: text.narrative, displayNarrative: text.displayNarrative });
+  }
+  const normalizedOptions = (extractedOptions || [])
+    .map((o, idx) => {
+      const optText = String(o?.text ?? o?.label ?? '').trim();
+      const label = String(o?.label ?? o?.category ?? `选项 ${idx + 1}`).trim();
+      const category = String(o?.category ?? label).trim();
+      return { label, category, text: optText };
+    })
+    .filter(o => o.text.length > 0);
+
+  // Apply AI output regex scripts (placement: 2) for display layer
+  const preset = cfg.activePresetId ? ctx.storage.getPreset(cfg.activePresetId) : null;
+  const effectiveRegexScripts = regexEngine.resolveRegexScripts(
+    ctx.storage.getGlobalRegexScripts(),
+    preset,
+    card
+  );
+  let finalDisplayNarrative = text.displayNarrative;
+  if (effectiveRegexScripts.length > 0) {
+    const displaySource = text.displayNarrative ?? text.narrative;
+    const regexApplied = regexEngine.applyRegexScripts(displaySource, effectiveRegexScripts, {
+      placement: 2,
+      target: 'display',
+      depth: 0,
+      macroCtx: {
+        char: card?.name || 'Character',
+        user: userName,
+        persona: cfg.userPersona,
+        scenario: card?.scenario,
+        vars: { ...(session.variables || {}) },
+        statData: session.statData,
+      },
+    });
+    if (regexApplied !== text.narrative) {
+      finalDisplayNarrative = regexApplied;
+    }
+  }
+
+  const userInputRaw = typeof payload.userInput === 'string'
+    ? payload.userInput
+    : (typeof payload.userMessage === 'string' ? payload.userMessage : '');
+  const resolvedUserMessage = userInputRaw.trim() || undefined;
+  const stateSnap = { ...(session.state || ctx.types.createDefaultState()), updatedAt: new Date().toISOString() };
+
+  const turn = ctx.log.appendTurn(storyKey, {
+    userMessage: resolvedUserMessage,
+    userName,
+    narrative: text.narrative,
+    ...(finalDisplayNarrative !== undefined ? { displayNarrative: finalDisplayNarrative } : {}),
+    ...(mvuCommands.length ? { mvuCommands } : {}),
+    thought: mergedThought,
+    memorySummary: text.memorySummary || undefined,
+    statsSnapshot: stateSnap,
+    statData: session.statData,
+    options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
+  });
+
+  session.state = stateSnap;
+  session.turnCount = ctx.log.readTurns(storyKey).length;
+  session.latestOptions = normalizedOptions;
+  session.directorTurnState = 'committed';
+  session.directorCommittedAt = Date.now();
+  ctx.storage.saveSession(session);
+
+  const rendered = formatWeChatTurnMessages({
+    turn,
+    charName: card?.name,
+    userName,
+    format: cfg.imBridge?.outputFormat,
+    ...deps,
+  });
+
+  return {
+    ok: true,
+    hasNewTurn: true,
+    turnIndex: turn.index,
+    formattedText: rendered.formattedText,
+    formattedMessages: rendered.messages,
+  };
+}
+
 async function main() {
   if (!root || !dataDir) return fail('CONFIG_ERROR');
   const opts = options();
@@ -1988,6 +2801,30 @@ async function main() {
     const formattedText = renderedTurns.map(r => r.formattedText).filter(Boolean).join('\n\n---\n\n');
     const formattedMessages = renderedTurns.flatMap(r => r.messages).filter(Boolean);
     return { ok: true, hasNewTurn: added.length > 0, floorIndex: added.at(-1)?.index || 0, formattedText, formattedMessages };
+  }
+  if (command === 'assemble-direct-messages') {
+    let payload;
+    try {
+      payload = await readStdinJson();
+    } catch (err) {
+      if (err && err.code === 'PAYLOAD_TOO_LARGE') {
+        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: '输入数据超过 16MB 上限，已拒绝处理。' };
+      }
+      throw err;
+    }
+    return assembleDirectMessages(ctx, payload);
+  }
+  if (command === 'commit-direct-turn') {
+    let payload;
+    try {
+      payload = await readStdinJson();
+    } catch (err) {
+      if (err && err.code === 'PAYLOAD_TOO_LARGE') {
+        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: '输入数据超过 16MB 上限，已拒绝处理。' };
+      }
+      throw err;
+    }
+    return commitDirectTurn(ctx, payload);
   }
   return fail('UNKNOWN_COMMAND');
 }

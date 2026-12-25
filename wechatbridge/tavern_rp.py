@@ -23,7 +23,15 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from .config import config
 from .formatting import format_error, format_info, _strip_file_links
-from .prefs import load_prefs, update_active_prefs
+from .prefs import (
+    KNOWN_RP_EFFORTS,
+    KNOWN_RP_PROVIDERS,
+    RP_DIRECT_PROVIDERS,
+    load_prefs,
+    mask_secret,
+    save_prefs,
+    update_active_prefs,
+)
 from .proc import terminate_process
 from .result import RunResult, RunStatus
 from .workspace import get_session_dir, clear_initialized
@@ -104,9 +112,30 @@ def _quote_block(text: str) -> str:
     return "\n".join(f"> {line}" if line.strip() else ">" for line in cleaned.split("\n"))
 
 
+def get_rp_provider(prefs: dict | None = None) -> str:
+    p = prefs if isinstance(prefs, dict) else load_prefs()
+    rp_api = p.get("rp_api") if isinstance(p.get("rp_api"), dict) else {}
+    provider = str(rp_api.get("provider") or "").strip().lower()
+    if provider in KNOWN_RP_PROVIDERS:
+        return provider
+    env_prov = os.environ.get("WECHATBRIDGE_RP_PROVIDER", "").strip().lower()
+    return env_prov if env_prov in KNOWN_RP_PROVIDERS else "agy"
+
+
+def is_direct_rp_active(prefs: dict | None = None) -> bool:
+    p = prefs if isinstance(prefs, dict) else load_prefs()
+    if not bool(p.get("rp_mode", False)):
+        return False
+    return get_rp_provider(p) in RP_DIRECT_PROVIDERS
+
+
 def is_rp_mode_active() -> bool:
     prefs = load_prefs()
-    return bool(prefs.get("rp_mode", False)) and prefs.get("backend", config.backend) == "agy"
+    if not bool(prefs.get("rp_mode", False)):
+        return False
+    if get_rp_provider(prefs) in RP_DIRECT_PROVIDERS:
+        return True
+    return prefs.get("backend", config.backend) == "agy"
 
 
 def tavern_data_dir() -> str:
@@ -414,7 +443,12 @@ def with_node_heap_cap(options: str, *, limit_mb: int = 128) -> str:
     return (options.strip() + f" --max-old-space-size={limit_mb}").strip()
 
 
-async def call_tavern(command: str, *args: str, session_dir: str) -> dict:
+async def call_tavern(
+    command: str,
+    *args: str,
+    session_dir: str,
+    stdin_payload: dict | None = None,
+) -> dict:
     """One JSON reply, 15s deadline; discard all external exception/stderr detail."""
     proc = None
     data_dir = Path(tavern_data_dir())
@@ -449,18 +483,39 @@ async def call_tavern(command: str, *args: str, session_dir: str) -> dict:
         try:
             await asyncio.to_thread(_acquire_tracked_lock)
             env = os.environ.copy()
-            env.update(HOME=session_dir, TAVERN_DATA_DIR=str(data_dir),
-                       WECHATBRIDGE_TAVERN_PLUGIN_ROOT=str(Path(session_dir) / ".gemini/config/plugins/tavern-in-agy"))
+            wrapper_root = Path(session_dir) / ".gemini/config/plugins/tavern-in-agy"
+            if (wrapper_root / "dist").is_dir():
+                plugin_root = str(wrapper_root)
+            elif (
+                command in ("assemble-direct-messages", "commit-direct-turn")
+                or get_rp_provider() in RP_DIRECT_PROVIDERS
+            ):
+                plugin_root = tavern_plugin_root()
+            else:
+                plugin_root = str(wrapper_root)
+            env.update(
+                HOME=session_dir,
+                TAVERN_DATA_DIR=str(data_dir),
+                WECHATBRIDGE_TAVERN_PLUGIN_ROOT=plugin_root,
+            )
             # The wrapper owns .runtime-data-dir; never import from the host directly.
-            heap_mb = 256 if command == "import-card" else 128
+            heap_mb = 256 if command in ("import-card", "assemble-direct-messages", "commit-direct-turn") else 128
             env["NODE_OPTIONS"] = with_node_heap_cap(env.get("NODE_OPTIONS", ""), limit_mb=heap_mb)
+            stdin_bytes = (
+                json.dumps(stdin_payload, ensure_ascii=False).encode("utf-8")
+                if stdin_payload is not None
+                else None
+            )
             proc = await asyncio.create_subprocess_exec(
                 resolve_node_bin(), str(Path(__file__).with_name("tavern_bridge_cli.mjs")), command, *args,
-                cwd=session_dir, env=env, stdin=asyncio.subprocess.DEVNULL,
+                cwd=session_dir, env=env,
+                stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            timeout_s = 30.0 if command in ("assemble-direct-messages", "commit-direct-turn") else 15.0
+            coro = proc.communicate(input=stdin_bytes) if stdin_bytes is not None else proc.communicate()
+            stdout, stderr = await asyncio.wait_for(coro, timeout=timeout_s)
             try:
                 reply = json.loads(stdout)
             except ValueError as exc:
@@ -495,18 +550,35 @@ async def call_tavern(command: str, *args: str, session_dir: str) -> dict:
             _release_tracked_lock()
 
 
+def _rp_engine_brief() -> tuple[str, str]:
+    from .rp_direct import resolve_rp_api_config
+
+    cfg = resolve_rp_api_config()
+    if cfg.provider in RP_DIRECT_PROVIDERS:
+        return cfg.provider, cfg.model or "未设置"
+    return "agy", ""
+
+
 def status_detail(reply: dict) -> str:
     card = reply.get("activeCardName") or "未选择"
     slot = reply.get("slotId") or "default"
     turns = reply.get("turnCount", 0)
-    return f"角色: **{card}** · 存档: `{slot}` · `#{turns}` 楼"
+    engine, model = _rp_engine_brief()
+    eng_part = f"引擎: `{engine}`" + (f" ({model})" if model else "")
+    return f"{eng_part} · 角色: **{card}** · 存档: `{slot}` · `#{turns}` 楼"
 
 
 def _status_lines(reply: dict) -> str:
     card = reply.get("activeCardName") or "未选择"
     slot = reply.get("slotId") or "default"
     turns = reply.get("turnCount", 0)
-    return f"- 当前角色：**{card}**\n- 当前存档：`{slot}` · 楼层 `#{turns}`"
+    engine, model = _rp_engine_brief()
+    lines = [
+        f"- RP 引擎：`{engine}`" + (f" · 模型：`{model}`" if model else ""),
+        f"- 当前角色：**{card}**",
+        f"- 当前存档：`{slot}` · 楼层 `#{turns}`",
+    ]
+    return "\n".join(lines)
 
 
 async def disable_rp_mode(session_dir: str) -> dict:
@@ -524,17 +596,241 @@ async def disable_rp_mode(session_dir: str) -> dict:
     return reply
 
 
+_RP_USAGE = (
+    "用法：\n"
+    "- `/rp [on|off|status]` — 开启 / 关闭 / 查看 RP 状态\n"
+    "- `/rp engine [agy|gemini|openai]` — 查看或切换 RP 引擎\n"
+    "- `/rp model [模型名]` — 查看或设置当前直连引擎模型\n"
+    "- `/rp thinking [off|low|medium|high]` — 查看或设置思考强度\n"
+    "- `/rp api status|url|key|model|effort|test` — 管理与测试直连 API"
+)
+
+_CLEAR_TOKENS = frozenset({"clear", "reset", "default", "none", "unset"})
+
+
+def _format_rp_api_status(prefs: dict | None = None) -> str:
+    from .rp_direct import resolve_rp_api_config
+
+    cfg = resolve_rp_api_config(prefs)
+    if cfg.provider == "agy":
+        return format_info(
+            "RP 直连配置",
+            "- 当前 RP 引擎：`agy`（走 Antigravity CLI，不使用直连 API）\n"
+            "- 切换直连：`/rp engine gemini` 或 `/rp engine openai`",
+        )
+    masked_key = mask_secret(cfg.api_key) if cfg.api_key else "未设置"
+    url_val = cfg.base_url or "未设置"
+    model_val = cfg.model or "未设置"
+    effort_val = cfg.effort or "默认"
+    detail = (
+        f"- 当前引擎：`{cfg.provider}`\n"
+        f"- 接口地址：`{url_val}`（来源：{cfg.base_url_source}）\n"
+        f"- 模型：`{model_val}`（来源：{cfg.model_source}）\n"
+        f"- 思考强度：`{effort_val}`（来源：{cfg.effort_source}）\n"
+        f"- API Key：`{masked_key}`（来源：{cfg.api_key_source}）\n\n"
+        "测试连通性：`/rp api test`"
+    )
+    return format_info("RP 直连配置", detail)
+
+
+def _set_rp_slot_field(provider: str, field: str, value: str) -> dict:
+    prefs = load_prefs()
+    rp_api = prefs.setdefault("rp_api", {})
+    slot = rp_api.setdefault(provider, {})
+    slot[field] = value
+    save_prefs(prefs)
+    return prefs
+
+
+def _handle_rp_model_cmd(raw_val: str) -> str:
+    from .rp_direct import resolve_rp_api_config
+
+    prefs = load_prefs()
+    provider = get_rp_provider(prefs)
+    if provider not in RP_DIRECT_PROVIDERS:
+        return format_info(
+            "RP 模型配置",
+            "当前 RP 引擎为 `agy`，请用 `/model` 设置模型，或先用 `/rp engine gemini|openai` 切换到直连引擎。",
+        )
+    val = raw_val.strip()
+    if not val:
+        cfg = resolve_rp_api_config(prefs, provider=provider)
+        return format_info(
+            "RP 模型配置",
+            f"- 引擎：`{provider}`\n- 当前模型：`{cfg.model or '未设置'}`（来源：{cfg.model_source}）\n"
+            "- 设置模型：`/rp model <模型名>` · 恢复默认：`/rp model reset`",
+        )
+    if val.lower() in _CLEAR_TOKENS:
+        prefs = _set_rp_slot_field(provider, "model", "")
+        cfg = resolve_rp_api_config(prefs, provider=provider)
+        return _card_ok(
+            "RP 模型已重置",
+            f"- 引擎：`{provider}`\n- 当前生效：`{cfg.model or '未设置'}`（来源：{cfg.model_source}）",
+        )
+    if len(val) > 128 or any(ch.isspace() for ch in val):
+        return format_error("RP 模型配置无效", "模型名不能包含空白或超过 128 个字符。")
+    prefs = _set_rp_slot_field(provider, "model", val)
+    cfg = resolve_rp_api_config(prefs, provider=provider)
+    return _card_ok("RP 模型已更新", f"- 引擎：`{provider}`\n- 模型：`{cfg.model}`")
+
+
+def _handle_rp_effort_cmd(raw_val: str) -> str:
+    from .rp_direct import resolve_rp_api_config
+
+    prefs = load_prefs()
+    provider = get_rp_provider(prefs)
+    if provider not in RP_DIRECT_PROVIDERS:
+        return format_info(
+            "RP 思考强度",
+            "当前 RP 引擎为 `agy`，思考档位随 `/model` 管理；直连模式请先用 `/rp engine gemini|openai` 切换。",
+        )
+    val = raw_val.strip().lower()
+    if not val:
+        cfg = resolve_rp_api_config(prefs, provider=provider)
+        return format_info(
+            "RP 思考强度",
+            f"- 引擎：`{provider}`\n- 当前思考强度：`{cfg.effort or '默认'}`（来源：{cfg.effort_source}）\n"
+            "- 可选：`off` / `low` / `medium` / `high` / `reset`",
+        )
+    if val in ("clear", "reset", "default"):
+        prefs = _set_rp_slot_field(provider, "effort", "")
+        cfg = resolve_rp_api_config(prefs, provider=provider)
+        return _card_ok(
+            "RP 思考强度已重置",
+            f"- 引擎：`{provider}`\n- 当前生效：`{cfg.effort or '默认'}`（来源：{cfg.effort_source}）",
+        )
+    if val not in ("off", "low", "medium", "high"):
+        return format_error("RP 思考强度无效", "可选值：`off` / `low` / `medium` / `high` / `reset`")
+    prefs = _set_rp_slot_field(provider, "effort", val)
+    return _card_ok("RP 思考强度已更新", f"- 引擎：`{provider}`\n- 思考强度：`{val}`")
+
+
+async def _handle_rp_engine_cmd(raw_val: str, session_dir: str) -> str:
+    from .rp_direct import resolve_rp_api_config
+
+    prefs = load_prefs()
+    current = get_rp_provider(prefs)
+    target = raw_val.strip().lower()
+    if not target:
+        gem = resolve_rp_api_config(prefs, provider="gemini")
+        oai = resolve_rp_api_config(prefs, provider="openai")
+        detail = (
+            f"- 当前 RP 引擎：`{current}`\n"
+            f"- `agy`：走本地 Antigravity CLI\n"
+            f"- `gemini`：模型 `{gem.model or '未设置'}` · Key `{mask_secret(gem.api_key) if gem.api_key else '未设置'}`\n"
+            f"- `openai`：模型 `{oai.model or '未设置'}` · URL `{oai.base_url or '未设置'}` · Key `{mask_secret(oai.api_key) if oai.api_key else '未设置'}`\n\n"
+            "切换引擎：`/rp engine agy|gemini|openai`"
+        )
+        return format_info("RP 引擎", detail)
+    if target not in KNOWN_RP_PROVIDERS:
+        return format_error("RP 引擎无效", "可选引擎：`agy` / `gemini` / `openai`")
+
+    prefs.setdefault("rp_api", {})["provider"] = target
+    save_prefs(prefs)
+
+    if target == "agy":
+        note = ""
+        if bool(prefs.get("rp_mode", False)):
+            if prefs.get("backend", config.backend) != "agy":
+                note = "\n- 提示：当前日常助手非 `agy`，请先用 `/backend agy` 切换后端再继续 `agy` RP。"
+            else:
+                try:
+                    await ensure_tavern_runtime_async(session_dir, True)
+                except (OSError, ValueError) as exc:
+                    logger.warning("Tavern runtime mount failed: %s", _sanitize_error_snippet(str(exc)))
+                    note = "\n- 提示：酒馆运行环境挂载未完成，请检查插件配置。"
+        return _card_ok("RP 引擎已切换", f"- 引擎：`{current}` → `agy`{note}")
+
+    cfg = resolve_rp_api_config(prefs, provider=target)
+    key_disp = mask_secret(cfg.api_key) if cfg.api_key else "未设置"
+    detail = (
+        f"- 引擎：`{current}` → `{target}`\n"
+        f"- 接口地址：`{cfg.base_url or '未设置'}`\n"
+        f"- 模型：`{cfg.model or '未设置'}`\n"
+        f"- API Key：`{key_disp}`\n\n"
+        "查看完整配置：`/rp api status` · 测试连通性：`/rp api test`"
+    )
+    return _card_ok("RP 引擎已切换", detail)
+
+
+async def _handle_rp_api_cmd(raw_args: str) -> str:
+    from .rp_direct import test_direct_rp_connection, validate_api_url
+
+    tokens = raw_args.strip().split(maxsplit=1)
+    sub = tokens[0].lower() if tokens else "status"
+    val = tokens[1].strip() if len(tokens) > 1 else ""
+
+    if sub == "status":
+        return _format_rp_api_status()
+    if sub == "test":
+        return await test_direct_rp_connection()
+    if sub == "model":
+        return _handle_rp_model_cmd(val)
+    if sub in ("effort", "thinking"):
+        return _handle_rp_effort_cmd(val)
+
+    prefs = load_prefs()
+    provider = get_rp_provider(prefs)
+    if provider not in RP_DIRECT_PROVIDERS:
+        return format_info(
+            "RP 直连配置",
+            "当前 RP 引擎为 `agy`，请先用 `/rp engine gemini` 或 `/rp engine openai` 切换到直连引擎后再配置。",
+        )
+
+    if sub == "url":
+        if not val:
+            return format_info("RP 接口地址", "用法：`/rp api url <URL>` 或 `/rp api url reset`")
+        if val.lower() in _CLEAR_TOKENS:
+            _set_rp_slot_field(provider, "base_url", "")
+            return _card_ok("RP 接口地址已重置", f"- 引擎：`{provider}`\n- 已清空手动配置，回退环境变量或默认值")
+        try:
+            cleaned = validate_api_url(val)
+        except ValueError as exc:
+            return format_error("RP 接口地址无效", str(exc))
+        _set_rp_slot_field(provider, "base_url", cleaned)
+        return _card_ok("RP 接口地址已更新", f"- 引擎：`{provider}`\n- 接口地址：`{cleaned}`")
+
+    if sub == "key":
+        if not val:
+            return format_info("RP API Key", "用法：`/rp api key <KEY>` 或 `/rp api key clear`")
+        if val.lower() in _CLEAR_TOKENS:
+            _set_rp_slot_field(provider, "api_key", "")
+            return _card_ok("RP API Key 已清除", f"- 引擎：`{provider}`\n- 已清除手动配置的 Key（若环境变量有值仍会回退）")
+        if any(ch.isspace() for ch in val):
+            return format_error("RP API Key 无效", "API Key 不能包含空白字符。")
+        _set_rp_slot_field(provider, "api_key", val)
+        return _card_ok("RP API Key 已保存", f"- 引擎：`{provider}`\n- Key：`{mask_secret(val)}`")
+
+    return format_info("RP 直连配置", _RP_USAGE)
+
+
 async def handle_rp_command(args: str, session_dir: str) -> str:
     from .postrun import current_turn
-    action = args.strip().lower() or "on"
-    if action not in ("on", "off", "stop", "exit", "close", "status"):
-        return format_info("酒馆 RP", "用法：`/rp [on|off|status]`")
+
+    tokens = args.strip().split(maxsplit=1)
+    action = tokens[0].lower() if tokens else "on"
+    rest = tokens[1] if len(tokens) > 1 else ""
+
     rec = current_turn.get()
     if rec is not None:
         rec.rp_turn = True
+
+    if action == "engine":
+        return await _handle_rp_engine_cmd(rest, session_dir)
+    if action == "model":
+        return _handle_rp_model_cmd(rest)
+    if action in ("thinking", "effort"):
+        return _handle_rp_effort_cmd(rest)
+    if action == "api":
+        return await _handle_rp_api_cmd(rest)
+    if action not in ("on", "off", "stop", "exit", "close", "status") or rest.strip():
+        return format_info("酒馆 RP", _RP_USAGE)
+
     if action == "status":
         if not is_rp_mode_active():
-            return format_info("酒馆 RP", "- 状态：`关闭`\n- 发送 `/rp on` 开启角色扮演模式")
+            engine, model = _rp_engine_brief()
+            eng_line = f"- RP 引擎：`{engine}`" + (f" · 模型：`{model}`" if model else "")
+            return format_info("酒馆 RP", f"- 状态：`关闭`\n{eng_line}\n- 发送 `/rp on` 开启角色扮演模式")
         reply = await call_tavern("status", session_dir=session_dir)
         return format_info("酒馆 RP 状态", "- 状态：`开启`\n" + _status_lines(reply)) if reply.get("ok") else format_error("酒馆 RP", _FAILURE)
     if action in ("off", "stop", "exit", "close"):
@@ -544,20 +840,31 @@ async def handle_rp_command(args: str, session_dir: str) -> str:
         if not reply.get("ok"):
             return format_info("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；酒馆清理未完成，请检查插件配置。")
         return _card_ok("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；角色卡和剧情存档仍保留。")
-    if load_prefs().get("backend", config.backend) != "agy":
-        return format_info("酒馆 RP", "请先用 `/backend agy` 切换引擎。")
+
+    prefs = load_prefs()
+    provider = get_rp_provider(prefs)
+    if provider == "agy" and prefs.get("backend", config.backend) != "agy":
+        return format_info("酒馆 RP", "当前 RP 引擎为 `agy`，请先用 `/backend agy` 切换后端，或用 `/rp engine gemini|openai` 切换直连引擎。")
     try:
-        await ensure_tavern_runtime_async(session_dir, True)
+        if provider == "agy":
+            await ensure_tavern_runtime_async(session_dir, True)
+        else:
+            root = Path(tavern_plugin_root()).resolve()
+            if not (root / "dist").is_dir():
+                raise ValueError("plugin unavailable")
+            _private_dir(Path(tavern_data_dir()))
         reply = await call_tavern("rp-on", session_dir=session_dir)
         if not reply.get("ok"):
-            await ensure_tavern_runtime_async(session_dir, False)
+            if provider == "agy":
+                await ensure_tavern_runtime_async(session_dir, False)
             return format_error("酒馆 RP", _FAILURE)
         update_active_prefs(rp_mode=True)
-        clear_initialized(session_dir, backend="agy")
+        if provider == "agy":
+            clear_initialized(session_dir, backend="agy")
         detail = (
             f"{_status_lines(reply)}\n\n"
             f"> {_GUIDE}\n\n"
-            "常用指令：`/cards` · `/slots` · `/mvu` · `/last` · `/rollback` · `/format`"
+            "常用指令：`/cards` · `/slots` · `/mvu` · `/last` · `/rollback` · `/format` · `/rp api status`"
         )
         return _card_ok("酒馆 RP 已开启", detail)
     except (OSError, ValueError) as exc:
@@ -582,7 +889,7 @@ async def handle_rp_slash_command(text: str, session_dir: str) -> str | RunResul
                 text=msgs[0],
                 extra_texts=tuple(msgs[1:]),
                 status=RunStatus.OK,
-                backend="agy",
+                backend=f"rp-{get_rp_provider()}" if is_direct_rp_active() else "agy",
             )
         if len(msgs) == 1:
             return msgs[0]
@@ -719,3 +1026,14 @@ async def finalize_rp_turn(session_dir: str, story_key: str, before_count: int,
 
 def no_active_card_text() -> str:
     return format_info("尚未选择角色卡", _GUIDE)
+
+
+async def run_direct_rp_turn(prompt: str, session_dir: str) -> RunResult:
+    from . import rp_direct
+
+    return await rp_direct.run_direct_rp_turn(
+        prompt,
+        session_dir=session_dir,
+        call_tavern_fn=call_tavern,
+        no_active_card_text_fn=no_active_card_text,
+    )

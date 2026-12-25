@@ -338,6 +338,14 @@ async def _run_llm_with_guard(
     # [可能相关的历史 ...] block is never written back into next turn's memory.
     if rec is not None:
         rec.pre_assembly_user_text = prompt
+    from . import tavern_rp
+    if tavern_rp.is_direct_rp_active():
+        res = await tavern_rp.run_direct_rp_turn(prompt, session_dir=get_session_dir())
+        if rec is not None:
+            rec.run_result = res
+            rec.backend = res.backend or _get_backend()
+            rec.user_text = prompt
+        return res
     # Seam 1: assemble prompt ONCE at the guard entry, before the retry loop.
     # Runs after is_dangerous (gate_and_run / confirm branch), so injected
     # context never participates in the dangerous-command gate.  Zero providers
