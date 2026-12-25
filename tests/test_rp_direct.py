@@ -77,10 +77,11 @@ export class TavernStorage {
     catch { return []; }
   }
   getPreset(id) { return this.read('presets/' + id + '.json', null); }
-  savePreset(p) { this.write('presets/' + p.id + '.json', p); return p; }
+  savePreset(p) { this.write('presets/' + path.basename(String(p.id || 'p')) + '.json', p); return p; }
   getLorebook(id) { return this.read('lorebooks/' + id + '.json', null); }
   saveLorebook(b) { this.write('lorebooks/' + b.id + '.json', b); return b; }
   getGlobalRegexScripts() { return this.read('regex.json', []); }
+  setPendingFork() {}
 }
 ''',
         encoding="utf-8",
@@ -193,7 +194,18 @@ export function scanLorebooks(books) {
 export function resolveRegexScripts(globalScripts, preset, card) {
   return [...(globalScripts || []), ...(preset?.regexScripts || []), ...(card?.regexScripts || [])];
 }
-export function applyRegexScripts(text) { return String(text || ''); }
+export function applyRegexScripts(text, scripts) {
+  let out = String(text || '');
+  for (const s of scripts || []) {
+    if (!s || s.disabled || !s.findRegex) continue;
+    try {
+      const m = String(s.findRegex).match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+      const re = m ? new RegExp(m[1], m[2] || 'g') : new RegExp(String(s.findRegex), 'g');
+      out = out.replace(re, String(s.replaceString ?? ''));
+    } catch {}
+  }
+  return out;
+}
 export function stripInitVarBlocks(text) { return String(text || '').replace(/\[initvar\][\s\S]*?\[\/initvar\]/gi, ''); }
 export function stripPromptOptionBlocks(text) { return String(text || '').replace(/<options>[\s\S]*?<\/options>/gi, ''); }
 export function closeDanglingCotTags(text) {
@@ -298,7 +310,44 @@ export function compareInChatDepthBlocks(a, b) {
   if (a.order !== b.order) return a.order - b.order;
   return a.seq - b.seq;
 }
+export function parsePresetJson(raw, opts = {}) {
+  const name = String(opts.name || raw.name || 'preset');
+  const id = raw.id !== undefined ? String(raw.id) : name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'preset-imported';
+  const prompts = Array.isArray(raw.prompts) ? raw.prompts.map((p, idx) => ({
+    identifier: p.identifier || `p-${idx}`,
+    role: p.role || 'system',
+    enabled: p.enabled !== false,
+    marker: Boolean(p.marker),
+    content: typeof p.content === 'string' ? p.content : '',
+    injectionPosition: p.injection_position ?? p.injectionPosition ?? 0,
+    injectionDepth: p.injection_depth ?? p.injectionDepth ?? 0,
+    injectionOrder: p.injection_order ?? p.injectionOrder ?? 100,
+  })) : [];
+  const regexScripts = Array.isArray(raw.extensions?.regex_scripts) ? raw.extensions.regex_scripts : [];
+  return {
+    id,
+    name,
+    prompts,
+    regexScripts,
+    samplingMeta: {
+      temperature: raw.temperature ?? 0.8,
+      top_p: raw.top_p ?? 0.95,
+      top_k: raw.top_k ?? 40,
+      openai_max_tokens: raw.openai_max_tokens ?? 2048,
+    },
+  };
+}
 ''',
+        encoding="utf-8",
+    )
+
+    (dist / "core/regex-parser.js").write_text(
+        "export function isRegexImportJson() { return false; }\nexport function parseRegexImportJson() { return []; }\n",
+        encoding="utf-8",
+    )
+
+    (dist / "core/card-parser.js").write_text(
+        "export function parseCharacterCardPng() { throw new Error('unused'); }\nexport function parseCharacterCardJson() { throw new Error('unused'); }\n",
         encoding="utf-8",
     )
 
@@ -1078,6 +1127,480 @@ class TestRpDirectSlashAndMainFlow(DirectRpFixture):
         self.assertNotIn(secret, joined_logs)
         self.assertIn("sk-***9999", joined_logs)
 
+
+
+class TestSpresetRuntime(DirectRpFixture):
+    def setUp(self):
+        super().setUp()
+        _write_direct_fake_plugin(self.session / ".gemini" / "config" / "plugins" / "tavern-in-agy")
+
+    def _build_spreset_preset_json(self, *, preset_id: str | None = "meow-test-preset") -> dict:
+        spreset_ext = {
+            "ToolBindings": {
+                "soliumbra_reply": {
+                    "enabled": True,
+                    "form": {
+                        "name": "soliumbra_reply",
+                        "description": "Structured narrative reply tool",
+                        "parameters": [
+                            {"name": "think", "type": "string", "required": False},
+                            {"name": "content", "type": "string", "required": True},
+                        ],
+                    },
+                }
+            },
+            "FinalRequestProcessing": {
+                "enabled": True,
+                "script": (
+                    "function({ request }) {"
+                    "  const next = { ...request };"
+                    "  delete next.reasoning_effort;"
+                    "  next.tool_choice = 'required';"
+                    "  next.toolConfig = { functionCallingConfig: { mode: 'ANY' } };"
+                    "  next.stop = ['</halt>'];"
+                    "  next.messages = ["
+                    "    ...(request.messages || []),"
+                    "    {"
+                    "      role: 'assistant',"
+                    "      content: null,"
+                    "      thoughtSignature: 'sig-abc',"
+                    "      extra_content: { google: { thought_signature: 'sig-abc' } },"
+                    "      tool_calls: [{ id: 'call_hist_1', type: 'function', function: { name: 'soliumbra_reply', arguments: '{\"content\":\"prev\"}' } }],"
+                    "    },"
+                    "    { role: 'tool', tool_call_id: 'call_hist_1', name: 'soliumbra_reply', content: 'ok' },"
+                    "  ];"
+                    "  return next;"
+                    "}"
+                ),
+            },
+            "OutputPreprocessing": {
+                "enabled": True,
+                "script": (
+                    "function({ buffer }) {"
+                    "  return String(buffer || '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '');"
+                    "}"
+                ),
+                "toolCallFormatter": {
+                    "enabled": True,
+                    "script": (
+                        "function({ calls }) {"
+                        "  const call = (calls || []).find(c => c.name === 'soliumbra_reply');"
+                        "  if (!call) throw new Error('External tool call passthrough');"
+                        "  const rawArgs = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : (call.arguments || {});"
+                        "  const t = rawArgs.think ? `<think_nya>${rawArgs.think}</think_nya><!--</think>-->` : '';"
+                        "  return `${t}<game>${rawArgs.content || ''}</game>`;"
+                        "}"
+                    ),
+                },
+            },
+            "RegexBinding": {
+                "regexes": [
+                    {
+                        "id": "prompt-clean",
+                        "scriptName": "Strip prompt marker",
+                        "findRegex": "/<<<STRIP_ME>>>/g",
+                        "replaceString": "",
+                        "promptOnly": True,
+                        "disabled": False,
+                    }
+                ]
+            },
+        }
+        payload = {
+            "name": "Meow Test Preset",
+            "temperature": 0.9,
+            "top_p": 0.95,
+            "top_k": 40,
+            "openai_max_tokens": 2048,
+            "prompts": [
+                {"identifier": "sys-head", "role": "system", "enabled": True, "content": "扮演 {{char}}"},
+                {"identifier": "charDescription", "marker": True, "role": "system", "enabled": True},
+                {"identifier": "chatHistory", "marker": True, "role": "system", "enabled": True},
+                {"identifier": "prefill", "role": "assistant", "enabled": True, "content": "<prefill_tag>"},
+            ],
+            "extensions": {
+                "SPreset": spreset_ext,
+                "regex_scripts": [
+                    {
+                        "id": "html-collapse",
+                        "scriptName": "HTML Collapse Bar",
+                        "findRegex": "/(.+)/s",
+                        "replaceString": "<!doctype html><html><details><summary>折叠</summary>$1</details></html>",
+                        "disabled": False,
+                        "placement": [2],
+                    }
+                ],
+            },
+        }
+        if preset_id is not None:
+            payload["id"] = preset_id
+        return payload
+
+    async def test_spreset_import_persists_0600_and_blocks_path_traversal(self):
+        self._seed_card_and_preset()
+        preset_file = self.root / "meow.json"
+        preset_data = self._build_spreset_preset_json(preset_id="meow-safe-1")
+        preset_file.write_text(json.dumps(preset_data, ensure_ascii=False), encoding="utf-8")
+
+        res = await tavern_rp.call_tavern(
+            "import-card",
+            "--file",
+            str(preset_file),
+            "--kind",
+            "file",
+            "--name",
+            "meow.json",
+            session_dir=str(self.session),
+        )
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("assetType"), "preset")
+        self.assertTrue(res.get("hasSpreset"))
+
+        spreset_path = self.data / "spreset" / "meow-safe-1.json"
+        self.assertTrue(spreset_path.exists())
+        if os.name == "posix":
+            self.assertEqual(spreset_path.stat().st_mode & 0o777, 0o600)
+        saved = json.loads(spreset_path.read_text(encoding="utf-8"))
+        self.assertIn("ToolBindings", saved)
+        self.assertIn("FinalRequestProcessing", saved)
+
+        # try_handle_rp_media surfaces SPreset loaded note
+        card_text = await tavern_rp.try_handle_rp_media(
+            str(preset_file),
+            file_name="meow.json",
+            kind="file",
+            caption="",
+            session_dir=str(self.session),
+        )
+        self.assertIsNotNone(card_text)
+        self.assertIn("已自动加载 SPreset 请求改包规则", card_text)
+
+        # Path traversal preset id must be refused without escaping spreset/
+        evil_file = self.root / "evil.json"
+        evil_data = self._build_spreset_preset_json(preset_id="../escaped-secret")
+        evil_file.write_text(json.dumps(evil_data, ensure_ascii=False), encoding="utf-8")
+        evil_res = await tavern_rp.call_tavern(
+            "import-card",
+            "--file",
+            str(evil_file),
+            "--kind",
+            "file",
+            "--name",
+            "evil.json",
+            session_dir=str(self.session),
+        )
+        self.assertTrue(evil_res.get("ok"), evil_res)
+        self.assertFalse(evil_res.get("hasSpreset"))
+        self.assertFalse((self.data / "escaped-secret.json").exists())
+
+    async def test_assemble_spreset_tool_bindings_and_frp_request_payload(self):
+        self._seed_card_and_preset()
+        preset_file = self.root / "meow.json"
+        preset_file.write_text(
+            json.dumps(self._build_spreset_preset_json(preset_id="meow-frp-1"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        imp = await tavern_rp.call_tavern(
+            "import-card",
+            "--file",
+            str(preset_file),
+            "--kind",
+            "file",
+            "--name",
+            "meow.json",
+            session_dir=str(self.session),
+        )
+        self.assertTrue(imp.get("ok") and imp.get("hasSpreset"))
+
+        assembled = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "向她打招呼 <<<STRIP_ME>>>", "model": "group/alma"},
+        )
+        self.assertTrue(assembled.get("ok"), assembled)
+        self.assertTrue(assembled.get("hasSpreset"))
+        self.assertEqual(assembled.get("prefillText"), "")
+
+        req_payload = assembled.get("requestPayload")
+        self.assertIsInstance(req_payload, dict)
+        self.assertEqual(req_payload.get("tool_choice"), "required")
+        self.assertEqual(req_payload.get("stop"), ["</halt>"])
+        self.assertIn("toolConfig", req_payload)
+        self.assertNotIn("reasoning_effort", req_payload)
+        self.assertNotIn("top_k", req_payload)
+        self.assertNotIn("chat_completion_source", req_payload)
+
+        tools = req_payload.get("tools") or []
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]["function"]["name"], "soliumbra_reply")
+
+        frp_msgs = req_payload.get("messages") or []
+        self.assertFalse(any("<<<STRIP_ME>>>" in str(m.get("content") or "") for m in frp_msgs))
+        tool_call_msgs = [m for m in frp_msgs if m.get("tool_calls")]
+        self.assertEqual(len(tool_call_msgs), 1)
+        self.assertEqual(tool_call_msgs[0].get("thoughtSignature"), "sig-abc")
+        self.assertTrue(any(m.get("role") == "tool" and m.get("tool_call_id") == "call_hist_1" for m in frp_msgs))
+
+    async def test_openai_passthrough_toolconfig_400_fallback_and_tool_calls_parse(self):
+        req_payload = {
+            "model": "placeholder",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "thoughtSignature": "sig-1",
+                    "extra_content": {"google": {"thought_signature": "sig-1"}},
+                    "tool_calls": [
+                        {"id": "c0", "type": "function", "function": {"name": "soliumbra_reply", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c0", "name": "soliumbra_reply", "content": "ok"},
+                {"role": "user", "content": "继续"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "soliumbra_reply", "parameters": {"type": "object"}}}],
+            "tool_choice": "required",
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+            "stop": ["</halt>"],
+        }
+        built = rp_direct.build_openai_payload(
+            [{"role": "user", "content": "ignored"}],
+            model="group/alma",
+            effort="high",
+            request_payload=req_payload,
+        )
+        self.assertEqual(built["model"], "group/alma")
+        self.assertFalse(built["stream"])
+        self.assertNotIn("reasoning_effort", built)
+        self.assertEqual(built["tool_choice"], "required")
+        self.assertEqual(built["toolConfig"], req_payload["toolConfig"])
+        self.assertEqual(built["tools"], req_payload["tools"])
+        self.assertEqual(built["messages"][1]["thoughtSignature"], "sig-1")
+        self.assertEqual(built["messages"][1]["tool_calls"][0]["id"], "c0")
+        self.assertEqual(built["messages"][2]["role"], "tool")
+
+        # content=None + non-empty tool_calls must NOT raise EMPTY_REPLY
+        tool_resp = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning_content": "先想一步",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "soliumbra_reply",
+                                    "arguments": json.dumps({"content": "你好！"}, ensure_ascii=False),
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        }
+        text, thought, calls = rp_direct.parse_openai_response(tool_resp, include_tool_calls=True)
+        self.assertEqual(text, "")
+        self.assertEqual(thought, "先想一步")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "soliumbra_reply")
+
+        # content=None with NO tool_calls still raises DirectRpApiError
+        empty_resp = {"choices": [{"message": {"role": "assistant", "content": None}, "finish_reason": "stop"}]}
+        with self.assertRaises(rp_direct.DirectRpApiError):
+            rp_direct.parse_openai_response(empty_resp, include_tool_calls=True)
+
+        # HTTP 400 on toolConfig retries once without toolConfig while preserving tools/tool_choice
+        sent_payloads: list[dict] = []
+
+        async def fake_post(self_client, url, headers=None, json=None):
+            sent_payloads.append(dict(json))
+            if len(sent_payloads) == 1:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unknown field: toolConfig"}},
+                    request=httpx.Request("POST", url),
+                )
+            return httpx.Response(200, json=tool_resp, request=httpx.Request("POST", url))
+
+        cfg = rp_direct.ResolvedRpApiConfig(
+            provider="openai",
+            base_url="http://127.0.0.1:8080/v1",
+            base_url_source="prefs",
+            api_key="sk-" + "test-key-1234",
+            api_key_source="prefs",
+            model="group/alma",
+            model_source="prefs",
+            effort="high",
+            effort_source="prefs",
+        )
+        with mock.patch.object(httpx.AsyncClient, "post", fake_post):
+            r_text, r_thought, r_calls = await rp_direct.call_direct_llm(
+                cfg,
+                [{"role": "user", "content": "hi"}],
+                request_payload=req_payload,
+                include_tool_calls=True,
+            )
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertIn("toolConfig", sent_payloads[0])
+        self.assertNotIn("toolConfig", sent_payloads[1])
+        self.assertIn("tools", sent_payloads[1])
+        self.assertEqual(sent_payloads[1].get("tool_choice"), "required")
+        self.assertEqual(r_text, "")
+        self.assertEqual(len(r_calls), 1)
+
+    async def test_commit_spreset_tool_formatter_output_preprocessing_and_no_html_collapse(self):
+        self._seed_card_and_preset()
+        preset_file = self.root / "meow.json"
+        preset_file.write_text(
+            json.dumps(self._build_spreset_preset_json(preset_id="meow-commit-1"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        imp = await tavern_rp.call_tavern(
+            "import-card",
+            "--file",
+            str(preset_file),
+            "--kind",
+            "file",
+            "--name",
+            "meow.json",
+            session_dir=str(self.session),
+        )
+        self.assertTrue(imp.get("ok") and imp.get("hasSpreset"))
+
+        assembled = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "询问现状", "model": "group/alma"},
+        )
+        self.assertTrue(assembled.get("ok"))
+
+        tool_args = {
+            "think": "隐藏猫猫思考",
+            "content": (
+                "<think>野生思考块</think>"
+                "艾琳娜轻笑一声，将长剑归鞘。\n"
+                "<status>\n时间：黄昏\n地点：王城广场\n</status>\n"
+                "<options>\n1. [试探]：询问王城近况\n2. [休整]：前往酒馆\n</options>"
+            ),
+        }
+        tool_calls = [
+            {
+                "id": "call_live_1",
+                "type": "function",
+                "function": {
+                    "name": "soliumbra_reply",
+                    "arguments": json.dumps(tool_args, ensure_ascii=False),
+                },
+            }
+        ]
+        committed = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={
+                "storyKey": assembled["storyKey"],
+                "expectedTurnCount": 0,
+                "userInput": assembled["resolvedUserInput"],
+                "rawReply": "",
+                "thought": "",
+                "toolCalls": tool_calls,
+                "prefillText": "",
+            },
+        )
+        self.assertTrue(committed.get("ok"), committed)
+        bubbles = committed.get("formattedMessages") or [committed.get("formattedText", "")]
+        joined = "\n".join(bubbles)
+        self.assertIn("艾琳娜轻笑一声，将长剑归鞘。", joined)
+        self.assertNotIn("<think_nya>", joined)
+        self.assertNotIn("隐藏猫猫思考", joined)
+        self.assertNotIn("野生思考块", joined)
+        self.assertNotIn("<game>", joined)
+        self.assertNotIn("</game>", joined)
+        self.assertNotIn("<!doctype html>", joined.lower())
+        self.assertNotIn("<details>", joined.lower())
+
+        # Pure thinking with empty narrative must return EMPTY_REPLY, never leak <think_nya>
+        only_think_calls = [
+            {
+                "id": "call_live_2",
+                "type": "function",
+                "function": {
+                    "name": "soliumbra_reply",
+                    "arguments": json.dumps({"think": "只有思考没有正文", "content": ""}, ensure_ascii=False),
+                },
+            }
+        ]
+        empty_commit = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={
+                "storyKey": assembled["storyKey"],
+                "expectedTurnCount": 1,
+                "userInput": "继续",
+                "rawReply": "",
+                "thought": "",
+                "toolCalls": only_think_calls,
+                "prefillText": "",
+            },
+        )
+        self.assertFalse(empty_commit.get("ok"))
+        self.assertEqual(empty_commit.get("code"), "EMPTY_REPLY")
+
+    async def test_plain_preset_without_spreset_zero_regression(self):
+        self._seed_card_and_preset()
+        plain_file = self.root / "plain.json"
+        plain_preset = {
+            "id": "plain-preset-1",
+            "name": "Plain Preset",
+            "temperature": 0.7,
+            "prompts": [
+                {"identifier": "sys", "role": "system", "enabled": True, "content": "普通系统指令 {{char}}"},
+                {"identifier": "chatHistory", "marker": True, "role": "system", "enabled": True},
+                {"identifier": "prefill", "role": "assistant", "enabled": True, "content": "<story_start>"},
+            ],
+        }
+        plain_file.write_text(json.dumps(plain_preset, ensure_ascii=False), encoding="utf-8")
+
+        imp = await tavern_rp.call_tavern(
+            "import-card",
+            "--file",
+            str(plain_file),
+            "--kind",
+            "file",
+            "--name",
+            "plain.json",
+            session_dir=str(self.session),
+        )
+        self.assertTrue(imp.get("ok"))
+        self.assertFalse(imp.get("hasSpreset"))
+        self.assertFalse((self.data / "spreset" / "plain-preset-1.json").exists())
+
+        assembled = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "普通对话", "model": "group/alma"},
+        )
+        self.assertTrue(assembled.get("ok"))
+        self.assertFalse(assembled.get("hasSpreset"))
+        self.assertIsNone(assembled.get("requestPayload"))
+        self.assertEqual(assembled.get("prefillText"), "<story_start>")
+
+        # End-to-end run_direct_rp_turn with OpenAI engine on plain preset
+        await tavern_rp.handle_rp_command("engine openai", str(self.session))
+        await tavern_rp.handle_rp_command("api url http://127.0.0.1:8080/v1", str(self.session))
+        await tavern_rp.handle_rp_command("api key " + "sk-" + "plain-test-9999", str(self.session))
+        await tavern_rp.handle_rp_command("api model group/alma", str(self.session))
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(return_value=("艾琳娜回应了你的普通问候。", "", [])),
+        ):
+            res = await tavern_rp.run_direct_rp_turn("普通对话", str(self.session))
+        self.assertEqual(res.status, RunStatus.OK)
+        self.assertIn("艾琳娜回应了你的普通问候。", res.text)
 
 if __name__ == "__main__":
     unittest.main()
