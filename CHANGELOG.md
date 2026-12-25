@@ -5,6 +5,16 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.23.5] - 2026-12-25
+
+### Changed
+
+- **酒馆 RP 精简状态速览、`/state` 完整状态栏与快捷数字选项**：
+  - `tavern_bridge_cli.mjs` 新增 `parseCustomStatusToMarkdown(rawBlocks, { compact = true })`：默认用于 `post-turn` 与 `/last` 的附卡渲染为 `📋 **状态速览**`，时间/地点合并单行胶囊，近况/关键持有/契约自动剥除冗长括号并压短截断，默认隐藏 `body_status` 与 `skill_info`，有隐藏或精简内容时底部提示 `> 发送 \`/state\` 查看完整状态`。
+  - `slash()` 拦截 `/state`：最新楼层含 `<status>` 时输出 `📋 **完整状态栏**`（保留完整身体状态、技能、装备、契约与括号说明，同时附带 MVU 或基础状态），无 `<status>` 时透传上游 `/state`。
+  - `WECHAT_RP_LAYOUT_GUIDE`（Python 与 Node 逐字同步）新增 `<status>` 精炼约束与末尾 `<options>...</options>` 3 项行动引导（`1. [标签]：具体行动`，每条 ≤ 28 字）；`formatWeChatTurnMessages` 从正文剥离 `<options>` 块不重复展示，附卡通过 `buildWeChatOptionsBlock` 渲染为 `**可选行动**（回复数字或直接输入）`（支持无冒号标签兜底清洗与本地提取回退）。
+  - `pre-turn` 返回对齐上游 `Tavern-In-AGY` `story-input.ts` 的 `latestOptions`，`tavern_rp.py` 在 `wrap_rp_prompt` 追加排版提示前通过 `_resolve_selected_action` 展开 `1`/`选2`/`第3个` 等快捷回复为 `【已选行动】`，自由输入与越界数字不受影响。
+
 ## [1.23.4] - 2026-12-25
 
 ### Fixed

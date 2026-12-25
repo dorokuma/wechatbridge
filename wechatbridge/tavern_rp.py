@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -59,13 +60,21 @@ WECHAT_RP_LAYOUT_GUIDE = (
     "  3. 环境氛围、内心独白与旁白（降噪灰字层）：放入 `> ` 引用块。\n"
     "  4. 场景或节奏大转折用 `---` 分幕。\n"
     "- 严格约束：严禁使用 #/##/### 标题语法、禁用 Markdown 表格、禁用 HTML 标签、引用块内不嵌围栏代码块；"
-    "完整保留角色卡原有文风与 <status> 等自定义标签输出格式。\n"
+    "完整保留角色卡原有文风与 <status> 等自定义标签输出格式，但 <status> 字段尽量精炼，减少冗长括号解释与重复废话。\n"
+    "- 行动选项：每轮剧情与 <status> 之后，务必在末尾附带一个 <options>...</options> 块，"
+    "给出 3 个不同方向的简短具体可选行动（每条 ≤ 28 字，格式 `1. [标签]：具体行动`，标签 2~4 字），"
+    "供用户直接回复数字 1/2/3 或自由输入。\n"
     "- 排版示范：\n"
     "▸ `深秋清晨 · 橡木镇酒馆`\n"
     "> 炉火劈啪作响，松木与麦芽酒的暖意混在晨雾里，门外的霜还没化透。\n"
     "她推开木门，随手把 `半旧皮甲` 扣紧，目光**骤然停在**柜台后的黑匣上。\n"
     "“老板，这东西你从哪儿收来的？”\n"
-    "> *看来昨晚那场风波，比预想中来得更快。*"
+    "> *看来昨晚那场风波，比预想中来得更快。*\n"
+    "<options>\n"
+    "1. [追问]：按住柜台逼问老板黑匣来历\n"
+    "2. [试探]：装作闲聊套出卖家的去向\n"
+    "3. [观察]：先退到角落留意酒馆里的生面孔\n"
+    "</options>"
 )
 _FAILURE = "酒馆操作未完成，请检查插件配置后重试。"
 _MEDIA_ERRORS = {
@@ -636,17 +645,70 @@ async def try_handle_rp_media(save_path: str, *, file_name: str, kind: str,
     return format_info(title, _MEDIA_ERRORS.get(code, _FAILURE) + "\n\n" + _GUIDE)
 
 
+_LAST_PRE_TURN_OPTIONS: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "tavern_last_pre_turn_options", default=()
+)
+_CHOICE_DIGITS_RE = re.compile(r"^[1-9]\d?$")
+_CHOICE_PHRASE_RE = re.compile(
+    r"^(?:(?:我)?(?:选择?|选项)\s*(?:第\s*)?|第\s*)([1-9]\d?|[一二三四五六七八九十两])\s*(?:个|项|条|种)?[。.!！]?$"
+)
+_CN_NUMERALS = "一二三四五六七八九十"
+
+
+def _parse_choice_number(text: str) -> int | None:
+    """Mirror Tavern-In-AGY story-input.ts choiceNumber()."""
+    trimmed = text.strip()
+    if _CHOICE_DIGITS_RE.match(trimmed):
+        return int(trimmed)
+    match = _CHOICE_PHRASE_RE.match(trimmed)
+    if not match:
+        return None
+    token = match.group(1)
+    if token == "两":
+        return 2
+    if token.isdigit():
+        return int(token)
+    idx = _CN_NUMERALS.find(token)
+    return idx + 1 if idx >= 0 else None
+
+
+def _resolve_selected_action(prompt: str, options: tuple[str, ...]) -> str:
+    """Expand a standalone choice reply (e.g. '1') before layoutGuide is appended."""
+    if not options:
+        return prompt
+    trimmed = prompt.strip()
+    num = _parse_choice_number(trimmed)
+    if num is None:
+        return prompt
+    if trimmed.isdigit() and len(options) < 2:
+        return prompt
+    if 1 <= num <= len(options):
+        action = options[num - 1].strip()
+        if action:
+            return f"{trimmed}\n【已选行动】{action}"
+    return prompt
+
+
 def wrap_rp_prompt(prompt: str, layout_guide: str = "") -> str:
     """Append compact WeChat Markdown layout guidance to an RP prompt."""
+    resolved = _resolve_selected_action(prompt, _LAST_PRE_TURN_OPTIONS.get())
     guide = (layout_guide or WECHAT_RP_LAYOUT_GUIDE).strip()
-    if not guide or guide in prompt:
-        return prompt
-    return f"{prompt}\n\n{guide}"
+    if not guide or guide in resolved:
+        return resolved
+    return f"{resolved}\n\n{guide}"
 
 
 async def prepare_rp_turn(session_dir: str, *, first_agy_turn: bool) -> dict:
     args = ("--first-agy-turn",) if first_agy_turn else ()
-    return await call_tavern("pre-turn", *args, session_dir=session_dir)
+    reply = await call_tavern("pre-turn", *args, session_dir=session_dir)
+    raw_opts = reply.get("latestOptions") if isinstance(reply, dict) else None
+    opts = (
+        tuple(o.strip() for o in raw_opts if isinstance(o, str) and o.strip())
+        if isinstance(raw_opts, list)
+        else ()
+    )
+    _LAST_PRE_TURN_OPTIONS.set(opts)
+    return reply
 
 
 async def finalize_rp_turn(session_dir: str, story_key: str, before_count: int,

@@ -1667,17 +1667,31 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertNotIn("<status>", b1)
         self.assertNotIn("basic_info", b1)
 
-        self.assertTrue(b2.startswith("📋 **状态栏**"))
-        self.assertIn("- **时间**：`深秋清晨 07:50` · **地点**：`野猪旅馆大堂`", b2)
+        self.assertTrue(b2.startswith("📋 **状态速览**"))
+        self.assertIn("- `深秋清晨 07:50` · `野猪旅馆大堂`", b2)
         self.assertIn("- **身份**：退伍边防军官", b2)
         self.assertIn("- **近况**：初到橡木镇", b2)
-        self.assertIn("- **技能**：基础剑术 · 手弩射击", b2)
-        self.assertIn("- **装备**：半旧皮甲 · 骑兵宽剑", b2)
-        self.assertIn("- **身体状态**：呼吸略显急促", b2)
-        self.assertIn("- **契约**：无（仅有野猪旅馆口头周租约定）", b2)
+        self.assertIn("- **关键持有**：半旧皮甲 · 骑兵宽剑", b2)
         self.assertIn("- **custom_mood**：警觉 · 冷静", b2)
+        self.assertIn("> 发送 `/state` 查看完整状态", b2)
+        for hidden in ("基础剑术", "手弩射击", "呼吸略显急促", "野猪旅馆口头周租约定"):
+            self.assertNotIn(hidden, b2)
         for noise in ("YOUR_IMAGE_URL", "cdn.example.com", "portrait.webp", "无（男性）", "无异状", "完好无异感", "empty_section"):
             self.assertNotIn(noise, b2)
+
+        # /state returns full status card with hidden fields restored.
+        full_state = await self.cli("slash", "--text", "/state")
+        self.assertTrue(full_state["handled"])
+        st_text = full_state["replyText"]
+        self.assertTrue(st_text.startswith("📋 **完整状态栏**"))
+        self.assertIn("- **时间**：`深秋清晨 07:50` · **地点**：`野猪旅馆大堂`", st_text)
+        self.assertIn("- **身份**：退伍边防军官", st_text)
+        self.assertIn("- **近况**：初到橡木镇", st_text)
+        self.assertIn("- **技能**：基础剑术 · 手弩射击", st_text)
+        self.assertIn("- **装备**：半旧皮甲 · 骑兵宽剑", st_text)
+        self.assertIn("- **身体状态**：呼吸略显急促", st_text)
+        self.assertIn("- **契约**：无（仅有野猪旅馆口头周租约定）", st_text)
+        self.assertIn("- **custom_mood**：警觉 · 冷静", st_text)
         for bubble in msgs:
             self.assertIsNone(re.search(r"(?m)^#{1,6}\s", bubble))
             self.assertIsNone(re.search(r"(?m)^\|.*\|$", bubble))
@@ -1722,7 +1736,7 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         b1, b2 = msgs
         self.assertIn("雾气漫过石阶", b1)
         self.assertNotIn("status_bar", b1)
-        self.assertTrue(b2.startswith("📋 **状态栏**"))
+        self.assertTrue(b2.startswith("📋 **状态速览**"))
         self.assertIn("- 当前状态", b2)
         self.assertIn("- 体力：80/100", b2)
         self.assertIn("- 理智：稳定", b2)
@@ -1861,7 +1875,7 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertIn("橡木镇酒馆", msgs1[0])
         self.assertIn("镇口石桥", msgs1[0])
         self.assertIn("---", msgs1[0])
-        self.assertTrue(msgs1[1].startswith("📋 **状态栏**"))
+        self.assertTrue(msgs1[1].startswith("📋 **状态速览**"))
 
         # Case 2: primary prose > 1900 chars with --- splits by scene into multiple primary bubbles + tail status bubble,
         # while a --- inside a fenced code block is never treated as a scene divider.
@@ -1887,7 +1901,7 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertIn("第二幕 · 密道机关", msgs2[1])
         self.assertIn("```text\n密文上段\n---\n密文下段\n```", msgs2[1])
         self.assertIn("第三幕 · 镇外松林", msgs2[2])
-        self.assertTrue(msgs2[3].startswith("📋 **状态栏**"))
+        self.assertTrue(msgs2[3].startswith("📋 **状态速览**"))
         for primary_bubble in msgs2[:-1]:
             self.assertLessEqual(len(primary_bubble), 1900)
 
@@ -1929,10 +1943,13 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         # ~~~ fenced block completely preserved
         self.assertIn("~~~markdown\n# 围栏内标题\n<b>保留标签</b>\n<status>{basic_info|假的|假的}</status>\n---\n~~~", body1)
         # basic_info empty slot does not shift location into time or recent into identity
-        self.assertIn("**地点**：`橡木镇酒馆`", card1)
-        self.assertNotIn("**时间**：`橡木镇酒馆`", card1)
+        self.assertTrue(card1.startswith("📋 **状态速览**"))
+        self.assertIn("- `橡木镇酒馆`", card1)
         self.assertIn("**近况**：准备出发", card1)
         self.assertNotIn("**身份**：准备出发", card1)
+        full_state_1 = await self.cli("slash", "--text", "/state")
+        self.assertIn("**地点**：`橡木镇酒馆`", full_state_1["replyText"])
+        self.assertNotIn("**时间**：`橡木镇酒馆`", full_state_1["replyText"])
         # nested braces & angle brackets & mixed plain lines preserved
         self.assertIn("{红药水}x2", card1)
         self.assertIn("生命 < 50 且 魔力 > 10", card1)
@@ -1964,6 +1981,7 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         post3 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
         self.assertEqual(len(post3["formattedMessages"]), 1)
         self.assertNotIn("泄露地点", post3["formattedText"])
+        self.assertNotIn("📋 **状态速览**", post3["formattedText"])
         self.assertNotIn("📋 **状态栏**", post3["formattedText"])
 
         # Explicit includeStats: false hides custom status card
@@ -1974,6 +1992,7 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         story_file.write_text(json.dumps(t2, ensure_ascii=False) + "\n", encoding="utf-8")
         post_no_stats = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
         self.assertEqual(len(post_no_stats["formattedMessages"]), 1)
+        self.assertNotIn("📋 **状态速览**", post_no_stats["formattedText"])
         self.assertNotIn("📋 **状态栏**", post_no_stats["formattedText"])
 
         # Restore includeStats: true
@@ -2045,6 +2064,185 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
                 self.assertEqual(pre.get("layoutGuide"), "", msg=f"mode={mode} should return empty layoutGuide")
             else:
                 self.assertEqual(pre.get("layoutGuide"), tavern_rp.WECHAT_RP_LAYOUT_GUIDE)
+
+
+    async def test_v1235_compact_status_vs_full_state_command(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p["storyKey"])
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        long_recent = (
+            "刚刚在橡木镇酒馆后院拦截了灰袍信使（对方自称来自北境商团，但袖口带有王室暗纹），"
+            "目前正准备连夜审问密信来源、核对镇外巡逻队的换防时刻表、确认北门暗道钥匙下落并提前规划好黎明前的安全撤离路线"
+        )
+        turn = {
+            "turnId": "cmp-1",
+            "index": 1,
+            "narrative": (
+                "雨点敲打在酒馆木窗上，你合上密信。\n\n"
+                "<status>"
+                "{basic_info|深秋夜 22:15（大雨）|橡木镇酒馆二楼（靠窗雅间）|北境斥候队长（化名行商）|" + long_recent + "}"
+                "{skill_info|潜行追踪 Lv.4|近身格斗 Lv.3|北境古语破译}"
+                "{equipment_info|身穿：黑鸦轻型皮甲（内衬防刺铁片）|随身：霜纹精钢短剑（剑鞘微损）|持有：王室火漆密信与印章（未拆封）|佩戴：北境铜制联络哨笛（紧急用）|随身：防风火折子与三日干粮水囊|持有：橡木镇地下暗道手绘草图|随身：银币三十枚与旧怀表}"
+                "{body_status|左肩轻微擦伤（已简单包扎）|体力 82/100|精神紧绷}"
+                "{contract_info|与酒馆老板的保密协议（明晨日出前不得向卫兵透露住客行踪，违约需赔付二十枚银币与全部寄放行李）}"
+                "</status>"
+            ),
+        }
+        story_file.write_text(json.dumps(turn, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        msgs = post["formattedMessages"]
+        self.assertEqual(len(msgs), 2)
+        body, card = msgs
+
+        self.assertNotIn("<status>", body)
+        self.assertTrue(card.startswith("📋 **状态速览**"))
+        self.assertIn("- `深秋夜 22:15` · `橡木镇酒馆二楼`", card)
+        self.assertIn("- **身份**：北境斥候队长", card)
+        self.assertIn("- **近况**：", card)
+        self.assertIn("- **关键持有**：", card)
+        self.assertIn("- **契约**：", card)
+        self.assertIn("> 发送 `/state` 查看完整状态", card)
+        for hidden in ("潜行追踪", "近身格斗", "左肩轻微擦伤", "体力 82/100", "内衬防刺铁片", "化名行商", "身穿：", "随身："):
+            self.assertNotIn(hidden, card)
+        for line in card.splitlines():
+            if line.startswith("- **近况**："):
+                val = line.split("：", 1)[1]
+                self.assertLessEqual(len(val), 60)
+                self.assertTrue(val.endswith("…"))
+            elif line.startswith("- **关键持有**："):
+                val = line.split("：", 1)[1]
+                self.assertLessEqual(len(val), 70)
+                self.assertTrue(val.endswith("…"))
+            elif line.startswith("- **契约**："):
+                val = line.split("：", 1)[1]
+                self.assertLessEqual(len(val), 60)
+
+        last = await self.cli("slash", "--text", "/last")
+        self.assertEqual(last["formattedMessages"], msgs)
+
+        full = await self.cli("slash", "--text", "/state")
+        self.assertTrue(full["handled"])
+        full_text = full["replyText"]
+        self.assertTrue(full_text.startswith("📋 **完整状态栏**"))
+        self.assertIn("**时间**：`深秋夜 22:15（大雨）` · **地点**：`橡木镇酒馆二楼（靠窗雅间）`", full_text)
+        self.assertIn("- **身份**：北境斥候队长（化名行商）", full_text)
+        self.assertIn(long_recent, full_text)
+        self.assertIn("- **技能**：潜行追踪 Lv.4 · 近身格斗 Lv.3 · 北境古语破译", full_text)
+        self.assertIn("内衬防刺铁片", full_text)
+        self.assertIn("- **身体状态**：左肩轻微擦伤（已简单包扎） · 体力 82/100 · 精神紧绷", full_text)
+        self.assertIn("违约需赔付二十枚银币与全部寄放行李", full_text)
+        self.assertNotIn("> 发送 `/state` 查看完整状态", full_text)
+
+        plain_turn = {"turnId": "cmp-2", "index": 2, "narrative": "窗外雨声渐歇，楼道里一片寂静。"}
+        story_file.write_text(json.dumps(plain_turn, ensure_ascii=False) + "\n", encoding="utf-8")
+        passthrough = await self.cli("slash", "--text", "/state")
+        self.assertNotIn("📋 **完整状态栏**", passthrough.get("replyText", ""))
+
+    async def test_v1235_options_guide_card_rendering_and_choice_expansion(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p0 = await self.cli("pre-turn", "--first-agy-turn")
+        self.assertEqual(p0["layoutGuide"], tavern_rp.WECHAT_RP_LAYOUT_GUIDE)
+        for token in ("<options>", "</options>", "1. [标签]：具体行动", "3 个不同方向", "1/2/3"):
+            self.assertIn(token, p0["layoutGuide"])
+
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p0["storyKey"])
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        turn1 = {
+            "turnId": "opt-1",
+            "index": 1,
+            "narrative": (
+                "她轻轻推开柜台旁的暗门，烛火随之摇曳。\n\n"
+                "<status>{basic_info|子夜|酒馆暗室|斥候|发现密道}{skill_info|潜行}</status>\n\n"
+                "<options>\n"
+                "1. [追问]：按住柜台逼问老板黑匣来历\n"
+                "2. [试探]：装作闲聊套出卖家的去向\n"
+                "3. [观察]：先退到角落留意酒馆里的生面孔\n"
+                "</options>"
+            ),
+        }
+        story_file.write_text(json.dumps(turn1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        post = await self.cli("post-turn", "--story-key", p0["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        msgs = post["formattedMessages"]
+        self.assertEqual(len(msgs), 2)
+        body, card = msgs
+
+        self.assertIn("她轻轻推开柜台旁的暗门", body)
+        for leaked in ("<options>", "</options>", "按住柜台逼问老板黑匣来历", "装作闲聊套出卖家的去向", "可选行动"):
+            self.assertNotIn(leaked, body)
+
+        self.assertIn("📋 **状态速览**", card)
+        self.assertIn("**可选行动**（回复数字或直接输入）", card)
+        self.assertIn("1. **[追问]** 按住柜台逼问老板黑匣来历", card)
+        self.assertIn("2. **[试探]** 装作闲聊套出卖家的去向", card)
+        self.assertIn("3. **[观察]** 先退到角落留意酒馆里的生面孔", card)
+
+        last = await self.cli("slash", "--text", "/last")
+        self.assertEqual(last["formattedMessages"], msgs)
+
+        p1 = await self.cli("pre-turn")
+        self.assertEqual(
+            p1.get("latestOptions"),
+            [
+                "[追问]：按住柜台逼问老板黑匣来历",
+                "[试探]：装作闲聊套出卖家的去向",
+                "[观察]：先退到角落留意酒馆里的生面孔",
+            ],
+        )
+
+        turn_colonless = {
+            "turnId": "opt-2",
+            "index": 2,
+            "narrative": (
+                "走廊尽头传来靴底落地的闷响。\n\n"
+                "<options>\n"
+                "1. **[埋伏]** 贴墙藏进阴影等待来人经过\n"
+                "2. 【撤离】 从后窗翻身跃入雪地\n"
+                "3. [试探] 轻敲木门试探对方口风\n"
+                "</options>"
+            ),
+        }
+        story_file.write_text(json.dumps(turn_colonless, ensure_ascii=False) + "\n", encoding="utf-8")
+        post_c = await self.cli("post-turn", "--story-key", p0["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        self.assertEqual(len(post_c["formattedMessages"]), 2)
+        card_c = post_c["formattedMessages"][1]
+        self.assertIn("1. **[埋伏]** 贴墙藏进阴影等待来人经过", card_c)
+        self.assertIn("2. **[撤离]** 从后窗翻身跃入雪地", card_c)
+        self.assertIn("3. **[试探]** 轻敲木门试探对方口风", card_c)
+        self.assertNotIn("**[选项 1]**", card_c)
+
+        with mock.patch.object(tavern_rp, "call_tavern", mock.AsyncMock(return_value=p1)):
+            pre_py = await tavern_rp.prepare_rp_turn(str(self.session), first_agy_turn=False)
+        self.assertEqual(len(pre_py.get("latestOptions", [])), 3)
+
+        w1 = tavern_rp.wrap_rp_prompt("1", pre_py["layoutGuide"])
+        self.assertTrue(w1.startswith("1\n【已选行动】[追问]：按住柜台逼问老板黑匣来历\n\n"))
+        self.assertIn(tavern_rp.WECHAT_RP_LAYOUT_GUIDE, w1)
+
+        w2 = tavern_rp.wrap_rp_prompt("选2", pre_py["layoutGuide"])
+        self.assertTrue(w2.startswith("选2\n【已选行动】[试探]：装作闲聊套出卖家的去向\n\n"))
+
+        w3 = tavern_rp.wrap_rp_prompt("第3个", pre_py["layoutGuide"])
+        self.assertTrue(w3.startswith("第3个\n【已选行动】[观察]：先退到角落留意酒馆里的生面孔\n\n"))
+
+        w_cn = tavern_rp.wrap_rp_prompt("选择第二项", pre_py["layoutGuide"])
+        self.assertTrue(w_cn.startswith("选择第二项\n【已选行动】[试探]：装作闲聊套出卖家的去向\n\n"))
+
+        w_free = tavern_rp.wrap_rp_prompt("我转身推门离开酒馆", pre_py["layoutGuide"])
+        self.assertNotIn("【已选行动】", w_free)
+        self.assertTrue(w_free.startswith("我转身推门离开酒馆\n\n"))
+
+        w_oob = tavern_rp.wrap_rp_prompt("9", pre_py["layoutGuide"])
+        self.assertNotIn("【已选行动】", w_oob)
+
+        self.assertEqual(tavern_rp._resolve_selected_action("1", ("唯一行动",)), "1")
+        self.assertEqual(tavern_rp._resolve_selected_action("选1", ("唯一行动",)), "选1\n【已选行动】唯一行动")
 
 if __name__ == "__main__":
     unittest.main()
