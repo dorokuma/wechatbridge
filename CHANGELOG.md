@@ -5,6 +5,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.25.0] - 2026-12-25
+
+### Added
+
+- **酒馆 RP 通用无头 `SPreset` 运行时（支持 `Meowssiah` 小猫之神等复杂改包预设）**：
+  - `wechatbridge/tavern_bridge_cli.mjs`：导入带 `extensions.SPreset` 的预设时自动校验并持久化至 `<dataDir>/spreset/<id>.json`（`0600` 权限、路径穿越防御、8MB 上限）；新增安全隔离的 `node:vm` 无头运行器（全沙箱 Realm 构造、零宿主原型泄露、5s 同步/异步双超时、2MB 输出上限）；`assemble-direct-messages` 接入 `RegexBinding` / `ToolBindings` / `ChatSquash` / `FinalRequestProcessing` 产出完整 `requestPayload`；`commit-direct-turn` 接入 `toolCallFormatter`（自动提升 `function.arguments` 并支持异常透传回退）与 `OutputPreprocessing`，剥离 `<think_nya>`/`<report_nya>`/`<game>` 并过滤前端 HTML 折叠栏正则，纯思考无正文直接拒收返回 `EMPTY_REPLY`。
+  - `wechatbridge/rp_direct.py`：OpenAI 直连通道支持完整透传 `requestPayload`（含 `tools`/`tool_choice`/`toolConfig`/`stop` 与历史 `tool_calls`/`role:"tool"`/`thoughtSignature`/`extra_content`，不补回被删除的 `reasoning_effort`），新增 `toolConfig` HTTP 400 自动降级重试（与 `reasoning_effort` 降级共存且各最多 1 次）；`parse_openai_response` 支持 `content=None` 且 `tool_calls` 非空不误报空回复。
+  - `wechatbridge/tavern_rp.py` & `tests/test_rp_direct.py`：导入含 `SPreset` 的预设时展示加载提示；补齐 `SPreset` 导入、路径穿越防御、FRP 请求改包、`toolConfig` 400 降级、`tool_calls` 解包与无 HTML 折叠栏、普通预设零回归等完整单测。
+
 ## [1.24.0] - 2026-12-25
 
 ### Added
