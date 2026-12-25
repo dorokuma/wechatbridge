@@ -506,14 +506,43 @@ def parse_gemini_response(data: dict[str, Any]) -> tuple[str, str]:
     return reply_text, thought_text
 
 
+_GENERIC_UNSUPPORTED_FIELD_TOKENS = (
+    "unknown",
+    "unexpected",
+    "unrecognized",
+    "unsupported",
+    "extra_forbidden",
+    "extra field",
+    "extra_field",
+    "extra inputs",
+    "additional properties",
+    "not permitted",
+)
+
+
 def build_openai_payload(
     messages: list[dict[str, Any]],
     *,
     model: str,
     effort: str = "",
     sampling: dict[str, Any] | None = None,
+    request_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build OpenAI Chat Completions payload (compatible with magpie / proxies)."""
+    if isinstance(request_payload, dict) and request_payload:
+        # Preserve SPreset-rewritten payload intact (messages with tool_calls /
+        # tool_call_id / role=tool / thoughtSignature / extra_content, tools,
+        # tool_choice, toolConfig, stop, etc.) without re-injecting stripped fields
+        # such as reasoning_effort.
+        payload = dict(request_payload)
+        payload["model"] = model
+        payload["stream"] = False
+        existing_msgs = payload.get("messages")
+        if not isinstance(existing_msgs, list) or not existing_msgs:
+            fallback_msgs = [dict(m) for m in messages if isinstance(m, dict)]
+            payload["messages"] = fallback_msgs or [{"role": "user", "content": "继续"}]
+        return payload
+
     sampling = sampling if isinstance(sampling, dict) else {}
     clean_msgs = [
         {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
@@ -560,8 +589,25 @@ def build_openai_payload(
     return payload
 
 
-def parse_openai_response(data: dict[str, Any]) -> tuple[str, str]:
-    """Extract (text, thought) from OpenAI Chat Completions response."""
+def _normalize_openai_tool_calls(raw_tool_calls: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_tool_calls, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in raw_tool_calls:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        fn = entry.get("function")
+        if isinstance(fn, dict):
+            entry["function"] = dict(fn)
+        normalized.append(entry)
+    return normalized
+
+
+def parse_openai_response_with_tools(
+    data: dict[str, Any],
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Extract (text, thought, tool_calls) from OpenAI Chat Completions response."""
     if not isinstance(data, dict):
         raise DirectRpApiError("OpenAI 接口返回了无效的响应格式。", category=ErrorCategory.UNKNOWN)
 
@@ -599,13 +645,26 @@ def parse_openai_response(data: dict[str, Any]) -> tuple[str, str]:
                 else:
                     text_parts.append(text_val)
 
+    tool_calls = _normalize_openai_tool_calls(msg.get("tool_calls"))
     reply_text = "".join(text_parts).strip()
     thought_text = "\n".join(thought_parts).strip()
-    if not reply_text:
+    if not reply_text and not tool_calls:
         finish_reason = str(choice.get("finish_reason") or "").strip()
         if finish_reason:
             raise DirectRpApiError(f"接口未返回有效正文（finish_reason={finish_reason}）。")
         raise DirectRpApiError("接口返回了空回复。")
+    return reply_text, thought_text, tool_calls
+
+
+def parse_openai_response(
+    data: dict[str, Any],
+    *,
+    include_tool_calls: bool = False,
+) -> tuple[str, str] | tuple[str, str, list[dict[str, Any]]]:
+    """Extract (text, thought) or (text, thought, tool_calls) from OpenAI response."""
+    reply_text, thought_text, tool_calls = parse_openai_response_with_tools(data)
+    if include_tool_calls:
+        return reply_text, thought_text, tool_calls
     return reply_text, thought_text
 
 
@@ -777,14 +836,35 @@ async def _post_json_with_retry(
     raise DirectRpApiError(f"直连 {provider} 请求失败。")
 
 
+def _select_openai_400_drop_field(
+    exc: DirectRpApiError,
+    payload: dict[str, Any],
+) -> str | None:
+    if exc.http_status != 400:
+        return None
+    msg_low = (exc.message or "").lower()
+    if "toolConfig" in payload and ("toolconfig" in msg_low or "tool_config" in msg_low):
+        return "toolConfig"
+    if "reasoning_effort" in payload and ("reasoning_effort" in msg_low or "reasoning" in msg_low):
+        return "reasoning_effort"
+    if any(tok in msg_low for tok in _GENERIC_UNSUPPORTED_FIELD_TOKENS):
+        if "toolConfig" in payload:
+            return "toolConfig"
+        if "reasoning_effort" in payload:
+            return "reasoning_effort"
+    return None
+
+
 async def call_direct_llm(
     cfg: ResolvedRpApiConfig,
     messages: list[dict[str, Any]],
     *,
     sampling: dict[str, Any] | None = None,
+    request_payload: dict[str, Any] | None = None,
+    include_tool_calls: bool = False,
     timeout: httpx.Timeout = _HTTP_TIMEOUT,
     max_retries: int = _MAX_RETRIES,
-) -> tuple[str, str]:
+) -> tuple[str, str] | tuple[str, str, list[dict[str, Any]]]:
     """Call Gemini official REST or OpenAI-compatible Chat Completions."""
     if cfg.provider == "gemini":
         endpoint = build_gemini_endpoint(cfg.base_url, cfg.model)
@@ -807,7 +887,10 @@ async def call_direct_llm(
             timeout=timeout,
             max_retries=max_retries,
         )
-        return parse_gemini_response(data)
+        reply_text, thought_text = parse_gemini_response(data)
+        if include_tool_calls:
+            return reply_text, thought_text, []
+        return reply_text, thought_text
 
     if cfg.provider == "openai":
         endpoint = normalize_openai_completions_url(cfg.base_url)
@@ -815,47 +898,39 @@ async def call_direct_llm(
             "Content-Type": "application/json",
             "Authorization": f"Bearer {cfg.api_key}",
         }
-        payload = build_openai_payload(
+        cur_payload = build_openai_payload(
             messages,
             model=cfg.model,
             effort=cfg.effort,
             sampling=sampling,
+            request_payload=request_payload,
         )
-        try:
-            data = await _post_json_with_retry(
-                endpoint,
-                headers=headers,
-                payload=payload,
-                provider="openai",
-                secret=cfg.api_key,
-                timeout=timeout,
-                max_retries=max_retries,
-            )
-        except DirectRpApiError as exc:
-            msg_low = (exc.message or "").lower()
-            if (
-                exc.http_status == 400
-                and "reasoning_effort" in payload
-                and any(
-                    tok in msg_low
-                    for tok in ("reasoning_effort", "reasoning", "unknown", "unrecognized", "unsupported", "extra_forbidden")
-                )
-            ):
-                logger.warning("rp_direct openai 400 on reasoning_effort; retrying once without it")
-                fallback_payload = dict(payload)
-                fallback_payload.pop("reasoning_effort", None)
+        dropped: set[str] = set()
+        while True:
+            try:
                 data = await _post_json_with_retry(
                     endpoint,
                     headers=headers,
-                    payload=fallback_payload,
+                    payload=cur_payload,
                     provider="openai",
                     secret=cfg.api_key,
                     timeout=timeout,
                     max_retries=max_retries,
                 )
-            else:
+                break
+            except DirectRpApiError as exc:
+                drop_field = _select_openai_400_drop_field(exc, cur_payload)
+                if drop_field and drop_field not in dropped:
+                    logger.warning(
+                        "rp_direct openai 400 on %s; retrying once without it",
+                        drop_field,
+                    )
+                    dropped.add(drop_field)
+                    cur_payload = dict(cur_payload)
+                    cur_payload.pop(drop_field, None)
+                    continue
                 raise
-        return parse_openai_response(data)
+        return parse_openai_response(data, include_tool_calls=include_tool_calls)
 
     raise DirectRpApiError(f"不支持的直连引擎：{cfg.provider}")
 
@@ -885,7 +960,7 @@ async def run_direct_rp_turn(
     assembled = await call_tavern_fn(
         "assemble-direct-messages",
         session_dir=session_dir,
-        stdin_payload={"userInput": prompt},
+        stdin_payload={"userInput": prompt, "model": cfg.model},
     )
     if not assembled.get("ok"):
         if assembled.get("code") == "NO_ACTIVE_CARD":
@@ -912,15 +987,26 @@ async def run_direct_rp_turn(
             model=cfg.model,
         )
 
+    raw_req_payload = assembled.get("requestPayload")
+    request_payload = (
+        raw_req_payload
+        if isinstance(raw_req_payload, dict) and raw_req_payload
+        else None
+    )
+
     messages = assembled.get("messages")
     if not isinstance(messages, list) or not messages:
-        return RunResult(
-            text=format_error("酒馆 RP 组装失败", "未生成有效的对话上下文。"),
-            status=RunStatus.ERROR,
-            error_category=ErrorCategory.ENV_INIT,
-            backend=backend_tag,
-            model=cfg.model,
-        )
+        rp_msgs = request_payload.get("messages") if isinstance(request_payload, dict) else None
+        if isinstance(rp_msgs, list) and rp_msgs:
+            messages = rp_msgs
+        else:
+            return RunResult(
+                text=format_error("酒馆 RP 组装失败", "未生成有效的对话上下文。"),
+                status=RunStatus.ERROR,
+                error_category=ErrorCategory.ENV_INIT,
+                backend=backend_tag,
+                model=cfg.model,
+            )
 
     story_key = str(assembled.get("storyKey") or "")
     resolved_user_input = str(assembled.get("resolvedUserInput") or prompt)
@@ -930,7 +1016,20 @@ async def run_direct_rp_turn(
         sampling = assembled.get("samplingMeta") if isinstance(assembled.get("samplingMeta"), dict) else {}
 
     try:
-        raw_reply, thought = await call_direct_llm(cfg, messages, sampling=sampling)
+        llm_result = await call_direct_llm(
+            cfg,
+            messages,
+            sampling=sampling,
+            request_payload=request_payload if cfg.provider == "openai" else None,
+            include_tool_calls=True,
+        )
+        if isinstance(llm_result, tuple) and len(llm_result) >= 3:
+            raw_reply, thought, tool_calls = llm_result[0], llm_result[1], llm_result[2]
+        else:
+            raw_reply, thought = llm_result[0], llm_result[1]
+            tool_calls = []
+        if not isinstance(tool_calls, list):
+            tool_calls = []
     except DirectRpApiError as exc:
         safe_msg = redact_secrets(exc.message, (cfg.api_key,))
         return RunResult(
@@ -963,6 +1062,7 @@ async def run_direct_rp_turn(
             "userInput": resolved_user_input,
             "rawReply": raw_reply,
             "thought": thought,
+            "toolCalls": tool_calls,
             "prefillText": "" if cfg.provider == "gemini" else prefill_text,
         },
     )

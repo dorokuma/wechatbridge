@@ -2,6 +2,7 @@
 // Local JSON protocol. Tavern supplies the parser/storage/formatter; no network here.
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 
 // Reserve stdout exclusively for the final single-line JSON protocol reply.
@@ -1673,10 +1674,13 @@ async function importJsonAsset(ctx, raw, fallbackName) {
       return { ...fail('INVALID_PRESET'), message: '预设 JSON 格式无效，请发送有效的 SillyTavern 预设文件。' };
     }
     ctx.storage.savePreset(preset);
+    const hasSpreset = (raw.extensions?.SPreset && typeof raw.extensions.SPreset === 'object' && !Array.isArray(raw.extensions.SPreset))
+      ? saveSpresetExtension(dataDir, preset.id, raw.extensions.SPreset)
+      : false;
     ctx.storage.saveConfig({ activePresetId: preset.id });
     await resetShared(ctx, { sync: true, fork: true });
     return { ok: true, assetType: 'preset', presetId: preset.id, presetName: preset.name,
-      promptCount: preset.prompts?.length || 0 };
+      promptCount: preset.prompts?.length || 0, ...(hasSpreset ? { hasSpreset: true } : {}) };
   }
   const entries = object && raw.entries;
   if (entries && typeof entries === 'object' && Object.values(entries).some(entry =>
@@ -2094,6 +2098,414 @@ function extractSamplingParams(preset) {
   return sampling;
 }
 
+const SPRESET_MAX_BYTES = 8 * 1024 * 1024;
+const SPRESET_VM_TIMEOUT_MS = 5000;
+const SPRESET_MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
+const SPRESET_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const FRONTEND_HTML_WIDGET_REPLACE_RE = /<!doctype\s+html|<html\b|<style\b|<script\b|<iframe\b|<details\b/i;
+const SPRESET_THINKING_TAG_RE = /<(think_nya|report_nya)(~?)(?:\s[^>]*)?>([\s\S]*?)<\/\1\2>(?:\s*<!--\s*<\/think>\s*-->)?/gi;
+const SPRESET_GAME_WRAPPER_RE = /<\/?game(?:\s[^>]*)?>/gi;
+const SPRESET_THINK_END_COMMENT_RE = /<!--\s*<\/think>\s*-->/gi;
+
+function sanitizeSpresetId(presetId) {
+  if (typeof presetId !== 'string') return null;
+  const trimmed = presetId.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    return null;
+  }
+  if (!SPRESET_SAFE_ID_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function resolveSpresetFilePath(baseDataDir, presetId) {
+  if (!baseDataDir || typeof baseDataDir !== 'string') return null;
+  const safeId = sanitizeSpresetId(presetId);
+  if (!safeId) return null;
+  const spresetDir = path.resolve(baseDataDir, 'spreset');
+  const filePath = path.resolve(spresetDir, `${safeId}.json`);
+  if (!filePath.startsWith(spresetDir + path.sep)) return null;
+  return { spresetDir, filePath, safeId };
+}
+
+function saveSpresetExtension(baseDataDir, presetId, spresetObj) {
+  if (!spresetObj || typeof spresetObj !== 'object' || Array.isArray(spresetObj)) return false;
+  const target = resolveSpresetFilePath(baseDataDir, presetId);
+  if (!target) {
+    console.error('[tavern-bridge-cli] refused to save SPreset with unsafe presetId');
+    return false;
+  }
+  let serialized;
+  try {
+    serialized = JSON.stringify(spresetObj);
+  } catch (err) {
+    console.error('[tavern-bridge-cli] failed to serialize SPreset:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > SPRESET_MAX_BYTES) {
+    console.error('[tavern-bridge-cli] SPreset payload exceeds size limit, skipping save');
+    return false;
+  }
+  try {
+    fs.mkdirSync(target.spresetDir, { recursive: true });
+    fs.writeFileSync(target.filePath, serialized, { encoding: 'utf8', mode: 0o600 });
+    return true;
+  } catch (err) {
+    console.error('[tavern-bridge-cli] failed to write SPreset file:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+function loadActiveSpreset(baseDataDir, presetId) {
+  const target = resolveSpresetFilePath(baseDataDir, presetId);
+  if (!target) return null;
+  try {
+    if (!fs.existsSync(target.filePath)) return null;
+    const stat = fs.statSync(target.filePath);
+    if (!stat.isFile() || stat.size > SPRESET_MAX_BYTES) {
+      console.error('[tavern-bridge-cli] SPreset file invalid or exceeds size limit, ignoring');
+      return null;
+    }
+    const parsed = JSON.parse(fs.readFileSync(target.filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch (err) {
+    console.error('[tavern-bridge-cli] failed to load SPreset:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+function createSpresetVmContext({ chatId = 'default', chat = [], chatMetadata = {}, substituteParams } = {}) {
+  const vmCtx = vm.createContext(Object.create(null), {
+    name: 'spreset-sandbox',
+    codeGeneration: { strings: false, wasm: false },
+  });
+  const initPayload = {
+    chatId: String(chatId || 'default'),
+    chat: Array.isArray(chat) ? chat : [],
+    chatMetadata: (chatMetadata && typeof chatMetadata === 'object' && !Array.isArray(chatMetadata))
+      ? chatMetadata
+      : {},
+  };
+  vmCtx.__spresetInitJson = JSON.stringify(initPayload);
+  if (typeof substituteParams === 'function') {
+    const hostSub = s => {
+      try {
+        return String(substituteParams(String(s ?? '')) ?? '');
+      } catch {
+        return String(s ?? '');
+      }
+    };
+    Object.setPrototypeOf(hostSub, null);
+    vmCtx.__spresetHostSub = hostSub;
+  }
+  try {
+    const shimBootstrap = `(function() {
+      const __init = JSON.parse(this.__spresetInitJson);
+      delete this.__spresetInitJson;
+      const __hostSub = typeof this.__spresetHostSub === 'function' ? this.__spresetHostSub : null;
+      delete this.__spresetHostSub;
+
+      const storageMap = new Map();
+      const localStorage = {
+        getItem(key) { const k = String(key); return storageMap.has(k) ? storageMap.get(k) : null; },
+        setItem(key, val) { storageMap.set(String(key), String(val)); },
+        removeItem(key) { storageMap.delete(String(key)); },
+        clear() { storageMap.clear(); },
+        key(idx) { return Array.from(storageMap.keys())[Number(idx)] ?? null; },
+        get length() { return storageMap.size; },
+      };
+
+      const safeChatId = String(__init.chatId || 'default');
+      const stContext = {
+        chatId: safeChatId,
+        getCurrentChatId() { return safeChatId; },
+        chat: Array.isArray(__init.chat) ? __init.chat : [],
+        chatMetadata: (__init.chatMetadata && typeof __init.chatMetadata === 'object') ? __init.chatMetadata : {},
+        characterId: 0,
+        extensionSettings: {},
+        extensionPrompts: {},
+        powerUserSettings: {},
+        chatCompletionSettings: {},
+        substituteParams(s) {
+          const str = String(s ?? '');
+          return __hostSub ? String(__hostSub(str) ?? '') : str;
+        },
+        saveMetadataDebounced() {},
+      };
+
+      class CustomEvent {
+        constructor(type, init = {}) {
+          this.type = String(type ?? '');
+          this.detail = (init && typeof init === 'object') ? (init.detail ?? null) : null;
+        }
+      }
+      function dispatchEvent() { return true; }
+
+      const __logs = [];
+      const pushLog = (level, args) => {
+        if (__logs.length >= 50) return;
+        try {
+          const line = args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ').slice(0, 500);
+          __logs.push('[' + level + '] ' + line);
+        } catch { /* ignore unserializable log args */ }
+      };
+      const safeConsole = {
+        log(...args) { pushLog('log', args); },
+        info(...args) { pushLog('info', args); },
+        warn(...args) { pushLog('warn', args); },
+        error(...args) { pushLog('error', args); },
+        debug(...args) { pushLog('debug', args); },
+      };
+
+      const SillyTavern = { getContext() { return stContext; } };
+      const win = Object.create(null);
+      win.localStorage = localStorage;
+      win.SillyTavern = SillyTavern;
+      win.CustomEvent = CustomEvent;
+      win.dispatchEvent = dispatchEvent;
+      win.console = safeConsole;
+      win.window = win;
+      win.top = win;
+      win.parent = win;
+      win.self = win;
+
+      this.window = win;
+      this.self = win;
+      this.top = win;
+      this.parent = win;
+      this.localStorage = localStorage;
+      this.SillyTavern = SillyTavern;
+      this.CustomEvent = CustomEvent;
+      this.dispatchEvent = dispatchEvent;
+      this.console = safeConsole;
+    }).call(globalThis);`;
+    vm.runInContext(shimBootstrap, vmCtx, {
+      filename: 'spreset-shim-init.js',
+      timeout: SPRESET_VM_TIMEOUT_MS,
+      breakOnSigint: true,
+    });
+  } finally {
+    delete vmCtx.__spresetInitJson;
+    delete vmCtx.__spresetHostSub;
+  }
+  return vmCtx;
+}
+
+async function runSpresetAsyncWithTimeout(valueOrPromise, timeoutMs = SPRESET_VM_TIMEOUT_MS) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      Promise.resolve(valueOrPromise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('SPRESET_VM_TIMEOUT')), timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function invokeSpresetScript(scriptSource, inputArg, vmOpts, filename) {
+  const src = String(scriptSource || '').trim().replace(/;+\s*$/, '');
+  if (!src) return { ok: false, error: 'EMPTY_SCRIPT' };
+  const vmCtx = createSpresetVmContext(vmOpts);
+  vmCtx.__spresetInputJson = JSON.stringify(inputArg);
+  try {
+    const runnerCode = `(function() {
+      const __input = JSON.parse(globalThis.__spresetInputJson);
+      delete globalThis.__spresetInputJson;
+      const __fn = (\n${src}\n);
+      if (typeof __fn !== 'function') throw new TypeError('SPreset script did not evaluate to a function');
+      return __fn(__input);
+    })()`;
+    const rawResult = vm.runInContext(runnerCode, vmCtx, {
+      filename,
+      timeout: SPRESET_VM_TIMEOUT_MS,
+      breakOnSigint: true,
+    });
+    const resolved = await runSpresetAsyncWithTimeout(rawResult, SPRESET_VM_TIMEOUT_MS);
+    if (resolved === undefined) return { ok: true, value: undefined };
+    const outJson = JSON.stringify(resolved);
+    if (typeof outJson === 'string' && outJson.length > SPRESET_MAX_OUTPUT_CHARS) {
+      throw new Error('SPRESET_OUTPUT_TOO_LARGE');
+    }
+    return { ok: true, value: outJson !== undefined ? JSON.parse(outJson) : undefined };
+  } finally {
+    delete vmCtx.__spresetInputJson;
+  }
+}
+
+function collectSpresetPromptRegexScripts(spreset, existingScripts = []) {
+  const rawList = spreset?.RegexBinding?.regexes;
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const seen = new Set(
+    (existingScripts || []).map(r => `${r?.findRegex ?? ''}\0${r?.replaceString ?? ''}\0${r?.minDepth ?? ''}\0${r?.maxDepth ?? ''}`)
+  );
+  const out = [];
+  for (const r of rawList) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+    if (r.disabled || r.promptOnly !== true) continue;
+    if (typeof r.findRegex !== 'string' || !r.findRegex.trim()) continue;
+    const key = `${r.findRegex}\0${r.replaceString ?? ''}\0${r.minDepth ?? ''}\0${r.maxDepth ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id: r.id || r.scriptName || `spreset-rx-${out.length}`,
+      scriptName: String(r.scriptName || ''),
+      findRegex: r.findRegex,
+      replaceString: String(r.replaceString ?? ''),
+      trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings : [],
+      placement: Array.isArray(r.placement) ? r.placement : [2],
+      disabled: false,
+      markdownOnly: false,
+      promptOnly: true,
+      substituteRegex: typeof r.substituteRegex === 'number' ? r.substituteRegex : 0,
+      minDepth: typeof r.minDepth === 'number' ? r.minDepth : null,
+      maxDepth: typeof r.maxDepth === 'number' ? r.maxDepth : null,
+    });
+  }
+  return out;
+}
+
+function resolveSpresetTools(spreset, vmOpts) {
+  const bindings = spreset?.ToolBindings;
+  if (!bindings || typeof bindings !== 'object') return [];
+  const entries = Array.isArray(bindings) ? bindings : Object.values(bindings);
+  const tools = [];
+  const seenNames = new Set();
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || entry.enabled === false) continue;
+    let def = null;
+    if (typeof entry.code === 'string' && entry.code.trim()) {
+      try {
+        const vmCtx = createSpresetVmContext(vmOpts);
+        const toolCode = `(function() {\n${entry.code}\n})()`;
+        const evaluated = vm.runInContext(toolCode, vmCtx, {
+          filename: 'spreset-tool-binding.js',
+          timeout: SPRESET_VM_TIMEOUT_MS,
+          breakOnSigint: true,
+        });
+        if (evaluated && typeof evaluated === 'object') {
+          const outJson = JSON.stringify(evaluated);
+          if (typeof outJson === 'string' && outJson.length <= SPRESET_MAX_OUTPUT_CHARS) {
+            def = JSON.parse(outJson);
+          } else {
+            console.error('[tavern-bridge-cli] SPreset ToolBinding output exceeds size limit, ignoring');
+          }
+        }
+      } catch (err) {
+        console.error('[tavern-bridge-cli] SPreset ToolBinding eval error:', err instanceof Error ? err.message : String(err));
+      }
+    } else if (entry.form && typeof entry.form === 'object' && typeof entry.form.name === 'string') {
+      const properties = {};
+      const required = [];
+      for (const param of Array.isArray(entry.form.parameters) ? entry.form.parameters : []) {
+        if (!param || typeof param.name !== 'string' || !param.name.trim()) continue;
+        properties[param.name] = {
+          type: typeof param.type === 'string' ? param.type : 'string',
+          ...(typeof param.description === 'string' ? { description: param.description } : {}),
+        };
+        if (param.required) required.push(param.name);
+      }
+      def = {
+        name: entry.form.name,
+        description: typeof entry.form.description === 'string' ? entry.form.description : '',
+        parameters: { type: 'object', properties, ...(required.length ? { required } : {}) },
+      };
+    }
+    const name = typeof def?.name === 'string' ? def.name.trim() : '';
+    if (!name || seenNames.has(name)) continue;
+    seenNames.add(name);
+    const parameters = (def.parameters && typeof def.parameters === 'object' && !Array.isArray(def.parameters))
+      ? def.parameters
+      : { type: 'object', properties: {} };
+    tools.push({
+      type: 'function',
+      function: {
+        name,
+        description: typeof def.description === 'string' ? def.description : '',
+        parameters,
+      },
+    });
+  }
+  return tools;
+}
+
+function applySpresetChatSquash(messages, squashCfg) {
+  if (!Array.isArray(messages) || messages.length === 0 || !squashCfg || squashCfg.enabled !== true) {
+    return { messages, stop: undefined };
+  }
+  const wrapMsg = m => {
+    const content = typeof m.content === 'string' ? m.content : '';
+    if (m.role === 'user') {
+      return `${squashCfg.user_prefix || ''}${content}${squashCfg.user_suffix || ''}`;
+    }
+    if (m.role === 'assistant') {
+      return `${squashCfg.char_prefix || ''}${content}${squashCfg.char_suffix || ''}`;
+    }
+    return `${squashCfg.prefix_system || ''}${content}${squashCfg.suffix_system || ''}`;
+  };
+  const targetRole = squashCfg.role === 'user' || squashCfg.role === 'assistant' ? squashCfg.role : 'system';
+  const separator = squashCfg.enable_squashed_separator && typeof squashCfg.squashed_separator_string === 'string'
+    ? `\n${squashCfg.squashed_separator_string}\n`
+    : '\n\n';
+  let squashedMessages;
+  if (squashCfg.separate_chat_history) {
+    const sysParts = [];
+    const chatParts = [];
+    for (const m of messages) {
+      if (m.role === 'system') sysParts.push(wrapMsg(m));
+      else chatParts.push(wrapMsg(m));
+    }
+    squashedMessages = [];
+    if (sysParts.length > 0) squashedMessages.push({ role: 'system', content: sysParts.join('\n\n') });
+    if (chatParts.length > 0) squashedMessages.push({ role: targetRole, content: chatParts.join(separator) });
+  } else {
+    const merged = messages.map(wrapMsg).filter(Boolean).join(separator);
+    squashedMessages = merged ? [{ role: targetRole, content: merged }] : [];
+  }
+  let stop;
+  if (squashCfg.enable_stop_string && typeof squashCfg.stop_string === 'string' && squashCfg.stop_string.trim()) {
+    try {
+      const parsed = JSON.parse(squashCfg.stop_string);
+      if (Array.isArray(parsed)) {
+        const list = parsed.filter(x => typeof x === 'string' && x.length > 0);
+        if (list.length > 0) stop = list;
+      }
+    } catch { /* ignore invalid stop_string JSON */ }
+  }
+  return { messages: squashedMessages, stop };
+}
+
+function samplingToOpenAiFields(sampling) {
+  if (!sampling || typeof sampling !== 'object') return {};
+  const out = {};
+  if (sampling.temperature !== undefined) out.temperature = sampling.temperature;
+  if (sampling.topP !== undefined) out.top_p = sampling.topP;
+  if (sampling.maxTokens !== undefined) out.max_tokens = sampling.maxTokens;
+  if (sampling.presencePenalty !== undefined) out.presence_penalty = sampling.presencePenalty;
+  if (sampling.frequencyPenalty !== undefined) out.frequency_penalty = sampling.frequencyPenalty;
+  return out;
+}
+
+function extractSpresetThinkingAndUnwrapGame(input) {
+  if (!input || typeof input !== 'string') return { thinking: [], cleaned: '' };
+  const thinking = [];
+  SPRESET_THINKING_TAG_RE.lastIndex = 0;
+  let cleaned = input.replace(SPRESET_THINKING_TAG_RE, (_full, _tag, _tilde, inner) => {
+    const decoded = String(inner ?? '')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .trim();
+    if (decoded) thinking.push(decoded);
+    return '';
+  });
+  cleaned = cleaned.replace(SPRESET_THINK_END_COMMENT_RE, '');
+  cleaned = cleaned.replace(SPRESET_GAME_WRAPPER_RE, '');
+  return { thinking, cleaned: normalizeWhitespace(cleaned) };
+}
+
 function sanitizeAiHistoryForDirectPrompt(narrative, regexScripts, depth, macroCtx, { memoryEngine, regexEngine }) {
   let text = memoryEngine.stripMemorySummaryTags(String(narrative || ''));
   if (regexScripts.length > 0) {
@@ -2236,11 +2648,19 @@ async function assembleDirectMessages(ctx, payload) {
     dialogueExamples: card.messageExample,
   };
 
-  const effectiveRegexScripts = regexEngine.resolveRegexScripts(
+  const spreset = preset ? loadActiveSpreset(dataDir, preset.id) : null;
+  const hasSpreset = Boolean(spreset);
+  const baseRegexScripts = regexEngine.resolveRegexScripts(
     ctx.storage.getGlobalRegexScripts(),
     preset,
     card
   );
+  const spresetPromptRegexScripts = spreset
+    ? collectSpresetPromptRegexScripts(spreset, baseRegexScripts)
+    : [];
+  const effectiveRegexScripts = spresetPromptRegexScripts.length > 0
+    ? [...baseRegexScripts, ...spresetPromptRegexScripts]
+    : baseRegexScripts;
 
   const enablePostHistoryInjection = cfg.enablePostHistoryInjection !== false;
   let beforeHistory = [];
@@ -2545,8 +2965,65 @@ async function assembleDirectMessages(ctx, payload) {
   for (let i = messages.length - 1; i >= 0 && messages[i].role === 'assistant' && finalTrailingPrefills.length < trailingPrefills.length; i--) {
     finalTrailingPrefills.unshift(messages[i].content);
   }
-  const prefillText = finalTrailingPrefills.join('\n\n');
+  let prefillText = finalTrailingPrefills.join('\n\n');
   const sampling = extractSamplingParams(preset);
+  let requestPayload = null;
+
+  if (spreset) {
+    const vmOpts = {
+      chatId: storyKey,
+      chat: [],
+      chatMetadata: {},
+      substituteParams: s => macroEngine.evaluateMacros(String(s ?? ''), macroCtx),
+    };
+    const spresetTools = resolveSpresetTools(spreset, vmOpts);
+    let workingMessages = messages.map(m => ({ role: m.role, content: m.content }));
+    let squashStop;
+    if (spreset.ChatSquash?.enabled === true) {
+      const squashed = applySpresetChatSquash(workingMessages, spreset.ChatSquash);
+      workingMessages = squashed.messages;
+      squashStop = squashed.stop;
+    }
+    const modelName = typeof payload.model === 'string' && payload.model.trim()
+      ? payload.model.trim()
+      : '';
+    const chatCompletionSource = typeof payload.chatCompletionSource === 'string' && payload.chatCompletionSource.trim()
+      ? payload.chatCompletionSource.trim()
+      : '';
+    const baseRequest = {
+      ...(modelName ? { model: modelName } : {}),
+      ...(chatCompletionSource ? { chat_completion_source: chatCompletionSource } : {}),
+      messages: workingMessages,
+      ...(spresetTools.length > 0 ? { tools: spresetTools } : {}),
+      ...samplingToOpenAiFields(sampling),
+      ...(squashStop ? { stop: squashStop } : {}),
+    };
+
+    const frpCfg = spreset.FinalRequestProcessing;
+    if (frpCfg?.enabled && typeof frpCfg.script === 'string' && frpCfg.script.trim()) {
+      try {
+        const frpRes = await invokeSpresetScript(
+          frpCfg.script,
+          { request: baseRequest },
+          vmOpts,
+          'spreset-frp.js'
+        );
+        const candidate = (frpRes.ok && frpRes.value && typeof frpRes.value === 'object' && !Array.isArray(frpRes.value))
+          ? frpRes.value
+          : null;
+        if (candidate && Array.isArray(candidate.messages)) {
+          delete candidate.chat_completion_source;
+          requestPayload = candidate;
+          prefillText = '';
+        }
+      } catch (err) {
+        console.error('[tavern-bridge-cli] SPreset FinalRequestProcessing error:', err instanceof Error ? err.message : String(err));
+      }
+    } else if (spresetTools.length > 0 || spreset.ChatSquash?.enabled === true) {
+      delete baseRequest.chat_completion_source;
+      requestPayload = baseRequest;
+    }
+  }
 
   return {
     ok: true,
@@ -2557,6 +3034,8 @@ async function assembleDirectMessages(ctx, payload) {
     messages,
     prefillText,
     sampling,
+    requestPayload,
+    hasSpreset,
   };
 }
 
@@ -2583,7 +3062,65 @@ async function commitDirectTurn(ctx, payload) {
   const rawReply = typeof payload.rawReply === 'string'
     ? payload.rawReply
     : (typeof payload.narrative === 'string' ? payload.narrative : '');
-  if (!rawReply.trim()) {
+  const toolCalls = Array.isArray(payload.toolCalls) ? payload.toolCalls : [];
+  const preset = cfg.activePresetId ? ctx.storage.getPreset(cfg.activePresetId) : null;
+  const spreset = preset ? loadActiveSpreset(dataDir, preset.id) : null;
+
+  let processedReply = rawReply;
+  if (spreset) {
+    const vmOpts = { chatId: storyKey, chat: [], chatMetadata: {} };
+    const tcfCfg = spreset.OutputPreprocessing?.toolCallFormatter;
+    if (toolCalls.length > 0 && tcfCfg?.enabled && typeof tcfCfg.script === 'string' && tcfCfg.script.trim()) {
+      const normalizedCalls = toolCalls.map(c => {
+        if (!c || typeof c !== 'object') return c;
+        const fn = c.function && typeof c.function === 'object' ? c.function : null;
+        const name = c.name ?? fn?.name ?? '';
+        const args = c.arguments !== undefined ? c.arguments : (fn?.arguments ?? '');
+        return {
+          ...c,
+          name,
+          arguments: args,
+          ...(fn ? { function: { ...fn, name: fn.name ?? name, arguments: fn.arguments ?? args } } : {}),
+        };
+      });
+      try {
+        const fmtRes = await invokeSpresetScript(
+          tcfCfg.script,
+          { calls: normalizedCalls, defaultText: processedReply },
+          vmOpts,
+          'spreset-tool-call-formatter.js'
+        );
+        if (fmtRes.ok && typeof fmtRes.value === 'string' && fmtRes.value.trim()) {
+          processedReply = fmtRes.value;
+        }
+      } catch (err) {
+        console.error('[tavern-bridge-cli] SPreset toolCallFormatter passthrough/error:', err instanceof Error ? err.message : String(err));
+        processedReply = rawReply;
+      }
+    }
+    const opCfg = spreset.OutputPreprocessing;
+    if (opCfg?.enabled && typeof opCfg.script === 'string' && opCfg.script.trim() && processedReply) {
+      try {
+        const opRes = await invokeSpresetScript(
+          opCfg.script,
+          { buffer: processedReply, final: true, state: {} },
+          vmOpts,
+          'spreset-output-preprocessing.js'
+        );
+        if (opRes.ok) {
+          if (typeof opRes.value === 'string') {
+            processedReply = opRes.value;
+          } else if (opRes.value && typeof opRes.value === 'object' && typeof opRes.value.output === 'string') {
+            processedReply = opRes.value.output;
+          }
+        }
+      } catch (err) {
+        console.error('[tavern-bridge-cli] SPreset OutputPreprocessing error:', err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  if (!processedReply.trim()) {
     return { ok: false, code: 'EMPTY_REPLY', message: '模型未返回有效回复正文。' };
   }
 
@@ -2611,7 +3148,7 @@ async function commitDirectTurn(ctx, payload) {
   }
 
   const prefillText = typeof payload.prefillText === 'string' ? payload.prefillText : '';
-  let fullReply = rawReply;
+  let fullReply = processedReply;
   if (prefillText && !fullReply.startsWith(prefillText)) {
     const trimmedPrefill = prefillText.trim();
     if (trimmedPrefill && !fullReply.trimStart().startsWith(trimmedPrefill)) {
@@ -2620,13 +3157,20 @@ async function commitDirectTurn(ctx, payload) {
   }
 
   const healed = regexEngine.closeDanglingCotTags(fullReply);
+  const spresetClean = spreset
+    ? extractSpresetThinkingAndUnwrapGame(healed)
+    : { thinking: [], cleaned: healed };
+  if (spreset && !spresetClean.cleaned.trim()) {
+    return { ok: false, code: 'EMPTY_REPLY', message: '模型未返回有效回复正文。' };
+  }
+  const cleanedReplyForCommit = spreset ? spresetClean.cleaned : healed;
   const externalThought = typeof payload.thought === 'string' ? payload.thought.trim() : '';
   const extractedThinking = typeof deps.formatter?.extractThinkingBlocks === 'function'
-    ? deps.formatter.extractThinkingBlocks(healed)
-    : { thinking: [], stripped: healed };
+    ? deps.formatter.extractThinkingBlocks(cleanedReplyForCommit)
+    : { thinking: [], stripped: cleanedReplyForCommit };
   const thoughtParts = [];
   const seenThoughts = new Set();
-  for (const part of [externalThought, ...(extractedThinking.thinking || [])]) {
+  for (const part of [externalThought, ...spresetClean.thinking, ...(extractedThinking.thinking || [])]) {
     const cleaned = String(part || '').trim();
     if (cleaned && !seenThoughts.has(cleaned)) {
       seenThoughts.add(cleaned);
@@ -2635,15 +3179,15 @@ async function commitDirectTurn(ctx, payload) {
   }
   const mergedThought = thoughtParts.join('\n\n') || undefined;
 
-  // Run MVU on healed fullReply (matches upstream commit-turn.js; applyMvuUpdates ignores CoT spans natively)
+  // Run MVU on cleanedReplyForCommit (matches upstream commit-turn.js; applyMvuUpdates ignores CoT spans natively)
   const mvuCommands = [];
-  const mvuRes = mvu.applyMvuUpdates(session.statData ?? {}, healed, {
+  const mvuRes = mvu.applyMvuUpdates(session.statData ?? {}, cleanedReplyForCommit, {
     userName,
     charName: card?.name,
     onCommand: cmd => mvuCommands.push(cmd),
   });
   session.statData = mvuRes.statData;
-  session.lastCommittedMvuSignature = `${card?.id ?? 'none'}#${scoped.slotId}|${mvu.computeMvuBlockSignature(healed)}`;
+  session.lastCommittedMvuSignature = `${card?.id ?? 'none'}#${scoped.slotId}|${mvu.computeMvuBlockSignature(cleanedReplyForCommit)}`;
 
   const splitRes = mvuRes.displayText !== undefined
     ? { cleanedText: mvuRes.cleanedText, displayText: mvuRes.displayText }
@@ -2674,16 +3218,18 @@ async function commitDirectTurn(ctx, payload) {
     .filter(o => o.text.length > 0);
 
   // Apply AI output regex scripts (placement: 2) for display layer
-  const preset = cfg.activePresetId ? ctx.storage.getPreset(cfg.activePresetId) : null;
   const effectiveRegexScripts = regexEngine.resolveRegexScripts(
     ctx.storage.getGlobalRegexScripts(),
     preset,
     card
   );
+  const displayRegexScripts = spreset
+    ? effectiveRegexScripts.filter(r => !FRONTEND_HTML_WIDGET_REPLACE_RE.test(String(r?.replaceString ?? '')))
+    : effectiveRegexScripts;
   let finalDisplayNarrative = text.displayNarrative;
-  if (effectiveRegexScripts.length > 0) {
+  if (displayRegexScripts.length > 0) {
     const displaySource = text.displayNarrative ?? text.narrative;
-    const regexApplied = regexEngine.applyRegexScripts(displaySource, effectiveRegexScripts, {
+    const regexApplied = regexEngine.applyRegexScripts(displaySource, displayRegexScripts, {
       placement: 2,
       target: 'display',
       depth: 0,

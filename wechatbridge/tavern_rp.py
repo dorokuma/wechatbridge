@@ -918,10 +918,15 @@ async def try_handle_rp_media(save_path: str, *, file_name: str, kind: str,
         clear_initialized(session_dir, backend="agy")
         asset_type = reply.get("assetType", "card")
         if asset_type == "preset":
+            spreset_note = (
+                "\n- 高级引擎：已自动加载 SPreset 请求改包规则"
+                if reply.get("hasSpreset")
+                else ""
+            )
             return _card_ok(
                 "预设已导入并激活",
                 f"- 名称：**{reply.get('presetName', '预设')}**\n"
-                f"- 提示词：`{reply.get('promptCount', 0)}` 段\n\n"
+                f"- 提示词：`{reply.get('promptCount', 0)}` 段{spreset_note}\n\n"
                 "使用 `/presets` 查看 · `/preset off` 关闭",
             )
         if asset_type == "lorebook":
