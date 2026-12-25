@@ -5,6 +5,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.23.2] - 2026-12-25
+
+### Changed
+
+- **酒馆 RP 自定义状态栏卡片解析与多气泡拆分**：
+  - `tavern_bridge_cli.mjs` 在正文净化前提取角色卡自定义的 `<status>` / `<status_bar>` 块，解析 `{key|v1|v2|...}` 管道字段与非管道文本为微信安全的 `📋 **状态栏**` 卡片（过滤图片 URL 占位与“无/无异状/完好无异感”等噪音，零 `#` 标题、零表格、零裸 HTML），并从剧情正文中干净剥离。
+  - 新增 `formatWeChatTurnMessages`，`post-turn` 与 `/last` 保持 `formattedText`/`replyText` 向后兼容的同时输出 `formattedMessages` 数组，将剧情正文与状态栏/可选行动/本轮摘要拆分为独立气泡；`RunResult` 新增 `extra_texts`（保留 2 元解包兼容），`agy.py`、`tavern_rp.py` 与 `message_flow.py` 全链路按序发送独立附卡气泡（非 RP 模式零影响）。
+  - `pre-turn` 与 `agy.py` 在 RP 回合向模型注入轻量微信 Markdown 排版引导（适度使用加粗、斜体、引用与分隔线，禁用 `#` 标题与表格，保留原角色卡文风与 `<status>` 格式）。
+
 ## [1.23.1] - 2026-12-25
 
 ### Changed
