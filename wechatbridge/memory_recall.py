@@ -1065,6 +1065,10 @@ def memory_context_provider(ctx: PromptContext) -> ContextBlock | None:
     INFO logs never contain user content; only counters are recorded.
     """
     global _last_recall
+    from .tavern_rp import is_rp_mode_active
+    if getattr(ctx, "rp_mode", False) or is_rp_mode_active():
+        _last_recall = {"ts": _now(), "injected": False, "reason": "rp_mode", "candidates": []}
+        return None
     # v1.19.0: vector path gets a longer per-provider deadline; the default
     # "none" path keeps EXACTLY 1.5s so v1.18.1 scores stay byte-identical.
     vector_on = getattr(config, "embed_provider", "none") != "none"

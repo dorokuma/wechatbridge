@@ -1,0 +1,464 @@
+"""Lightweight, local-only Tavern integration; no model calls in management paths."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import weakref
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+
+from .config import config
+from .formatting import format_error, format_info, format_ok
+from .prefs import load_prefs, update_active_prefs
+from .proc import terminate_process
+from .workspace import get_session_dir, clear_initialized
+
+logger = logging.getLogger("wechatbridge.tavern_rp")
+
+PLUGIN_ITEMS = (
+    "plugin.json", "hooks.json", "mcp_config.json", "package.json",
+    "node_modules", "dist", "agents", "skills", "assets",
+)
+RP_SLASH_COMMANDS = frozenset({
+    "/cards", "/card", "/slots", "/slot", "/mvu", "/state", "/last",
+    "/rollback", "/format", "/ping", "/presets", "/preset", "/lorebooks", "/lorebook", "/regex",
+})
+_MAX_PNG_BYTES = 10 * 1024 * 1024
+_MAX_JSON_BYTES = 5 * 1024 * 1024
+_MAX_SLASH_TEXT_BYTES = 64 * 1024
+_SHIM_MARKERS = ("/mise/shims/", "/.nvm/", "/.asdf/shims/", "/.volta/bin/", "/shims/node")
+_SHIM_BASENAMES = frozenset({"mise", "rtx", "asdf", "volta-shim", "anyenv"})
+_RUNTIME_THREAD_LOCK = threading.RLock()
+_ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+_GUIDE = "请用微信「＋ → 文件」发送原版 .png 或 .json 角色卡，再用 /cards 或 /card 选择角色。"
+_FAILURE = "酒馆操作未完成，请检查插件配置后重试。"
+_MEDIA_ERRORS = {
+    "WECHAT_IMAGE_COMPRESSED": "微信发图会压缩图片并丢失角色卡元数据。",
+    "WECHAT_PNG_STRIPPED": "这张图片没有角色卡元数据，可能已被微信清除。",
+    "PNG_NO_CARD_METADATA": "PNG 文件不含角色卡元数据。",
+    "INVALID_CARD": "这不是有效的角色卡，请发送包含角色设定的 PNG / JSON 文件。",
+    "INVALID_JSON": "JSON 文件格式无效，请发送原版角色卡。",
+    "INVALID_PRESET": "预设 JSON 格式无效，请发送有效的 SillyTavern 预设文件。",
+    "INVALID_LOREBOOK": "世界书 JSON 格式无效，请发送有效的 SillyTavern 世界书文件。",
+    "UNSUPPORTED_JSON": "未能识别为角色卡、预设、世界书或正则脚本，暂不支持导入第三方 ST 插件配置。",
+    "INVALID_REGEX": "正则脚本为空或格式无效，未导入任何脚本。",
+    "FILE_TOO_LARGE_PNG": "PNG 文件过大（上限 10MB），请压缩尺寸或导出精简角色卡后重试。",
+    "FILE_TOO_LARGE_JSON": "JSON 文件过大（上限 5MB），请精简后重试。",
+}
+
+
+def is_rp_mode_active() -> bool:
+    prefs = load_prefs()
+    return bool(prefs.get("rp_mode", False)) and prefs.get("backend", config.backend) == "agy"
+
+
+def tavern_data_dir() -> str:
+    return os.path.abspath(os.environ.get("WECHATBRIDGE_TAVERN_DATA_DIR") or
+                           os.path.join(config.instance_path("data"), "tavern_data"))
+
+
+def tavern_plugin_root() -> str:
+    explicit = os.environ.get("WECHATBRIDGE_TAVERN_PLUGIN_ROOT")
+    if explicit:
+        return explicit
+    host_home = os.environ.get("WECHATBRIDGE_HOST_HOME") or str(Path.home())
+    return str(Path(host_home) / ".gemini" / "config" / "plugins" / "tavern-in-agy")
+
+
+def _is_shim_node(path_str: str) -> bool:
+    candidates = [path_str]
+    try:
+        if os.path.islink(path_str):
+            candidates.append(os.readlink(path_str))
+    except OSError:
+        pass
+    real = os.path.realpath(path_str)
+    candidates.append(real)
+    if os.path.basename(real) in _SHIM_BASENAMES:
+        return True
+    return any(marker in item for item in candidates for marker in _SHIM_MARKERS)
+
+
+def resolve_node_bin() -> str:
+    explicit = os.environ.get("WECHATBRIDGE_NODE_BIN")
+    if explicit:
+        return explicit
+    found = shutil.which("node")
+    if found and not _is_shim_node(found):
+        return found
+    for candidate in ("/usr/local/bin/node", "/usr/bin/node", "/opt/homebrew/bin/node"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK) and not _is_shim_node(candidate):
+            return candidate
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = os.path.join(directory, "node")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK) and not _is_shim_node(candidate):
+            return candidate
+    return found or "node"
+
+
+def _get_async_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _ASYNC_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ASYNC_LOCKS[loop] = lock
+    return lock
+
+
+def _acquire_file_lock(data_dir: Path, *, create: bool = False) -> int | None:
+    if fcntl is None:
+        return None
+    if data_dir.is_symlink() or any(parent.is_symlink() for parent in data_dir.parents):
+        return None
+    if not data_dir.exists():
+        if not create:
+            return None
+        try:
+            _private_dir(data_dir)
+        except (OSError, ValueError):
+            return None
+    if not data_dir.is_dir():
+        return None
+    lock_path = data_dir / ".bridge.lock"
+    if lock_path.is_symlink():
+        return None
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_file_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _bridge_file_lock(data_dir: Path, *, create: bool = False):
+    fd = _acquire_file_lock(data_dir, create=create)
+    try:
+        yield
+    finally:
+        _release_file_lock(fd)
+
+
+def _sanitize_error_snippet(raw: bytes | str, limit: int = 240) -> str:
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    text = re.sub(r"/bot[^/\s?]+", "/bot***", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _private_dir(path: Path) -> None:
+    # Refuse linked ancestors: only the final plugin_data entry is a link.
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+        raise ValueError("unsafe runtime directory")
+    if not path.exists():
+        _private_dir(path.parent)
+        path.mkdir(mode=0o700)
+    if not path.is_dir():
+        raise ValueError("unsafe runtime directory")
+
+
+def _align_link(link: Path, target: Path) -> None:
+    if link.is_symlink():
+        if os.path.realpath(link) == os.path.realpath(target):
+            return
+        link.unlink()
+    elif link.exists():
+        raise ValueError("runtime entry is not a symlink")
+    link.symlink_to(target)
+
+
+def _update_plugin_config(path: Path, enabled: bool) -> None:
+    if path.is_symlink():
+        raise ValueError("unsafe plugin config")
+    if not enabled and not path.exists():
+        return
+    data = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(data, dict) or not isinstance(data.get("plugins", {}), dict):
+        raise ValueError("invalid plugin config")
+    plugins = data.get("plugins", {})
+    if not enabled and "tavern-in-agy" not in plugins:
+        return
+    plugins = data.setdefault("plugins", {})
+    old = plugins.get("tavern-in-agy", {})
+    old = old if isinstance(old, dict) else {}
+    if old.get("enabled") is enabled:
+        return
+    plugins["tavern-in-agy"] = {**old, "enabled": enabled}
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tavern-config-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out, ensure_ascii=False, indent=2)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def ensure_tavern_runtime(session_dir: str, rp_enabled: bool) -> str:
+    """Mount only shallow links; never traverse/delete the host plugin tree."""
+    session = Path(session_dir)
+    gemini = session / ".gemini"
+    cfg_dir = gemini / "config"
+    wrapper = cfg_dir / "plugins" / "tavern-in-agy"
+    cfg_file = cfg_dir / "config.json"
+    data = Path(tavern_data_dir())
+    with _RUNTIME_THREAD_LOCK:
+        # Validate existing ancestors even when disabling.
+        for p in (session, gemini, cfg_dir, wrapper.parent):
+            if p.is_symlink():
+                raise ValueError("unsafe runtime directory")
+        if rp_enabled:
+            root = Path(tavern_plugin_root()).resolve()
+            if not (root / "dist").is_dir() or not (root / "plugin.json").is_file():
+                raise ValueError("plugin unavailable")
+            _private_dir(data)
+        with _bridge_file_lock(data, create=False):
+            if wrapper.is_symlink():
+                # A legacy whole-plugin link may be removed but never followed.
+                wrapper.unlink()
+            if rp_enabled:
+                _private_dir(wrapper)
+                data.chmod(0o700)
+                wrapper.chmod(0o700)
+                for item in PLUGIN_ITEMS:
+                    target = root / item
+                    if target.exists():
+                        _align_link(wrapper / item, target)
+                sidecars = wrapper / "sidecars"
+                if sidecars.is_symlink():
+                    sidecars.unlink()
+                elif sidecars.exists():
+                    raise ValueError("unexpected sidecars directory")
+                plugin_data = gemini / "antigravity-cli" / "plugin_data"
+                _private_dir(plugin_data)
+                plugin_data.chmod(0o700)
+                _align_link(plugin_data / "tavern-in-agy", data)
+                _update_plugin_config(cfg_file, True)
+            else:
+                if wrapper.exists():
+                    for item in PLUGIN_ITEMS:
+                        link = wrapper / item
+                        if link.is_symlink():
+                            link.unlink()
+                    pointer = wrapper / ".runtime-data-dir"
+                    if pointer.is_symlink() or (pointer.exists() and stat.S_ISREG(pointer.lstat().st_mode)):
+                        pointer.unlink()
+                    # Unknown files belong to the host/user; leave them untouched.
+                    if not any(wrapper.iterdir()):
+                        wrapper.rmdir()
+                if cfg_dir.exists() and cfg_file.exists():
+                    _update_plugin_config(cfg_file, False)
+    return str(data)
+
+
+def with_node_heap_cap(options: str, *, limit_mb: int = 128) -> str:
+    options = re.sub(r"(?:^|\s)--max[-_]old[-_]space[-_]size(?:=|\s+)\d+", "", options)
+    return (options.strip() + f" --max-old-space-size={limit_mb}").strip()
+
+
+async def call_tavern(command: str, *args: str, session_dir: str) -> dict:
+    """One JSON reply, 15s deadline; discard all external exception/stderr detail."""
+    proc = None
+    lock_fd = None
+    data_dir = Path(tavern_data_dir())
+    async with _get_async_lock():
+        try:
+            lock_fd = await asyncio.to_thread(_acquire_file_lock, data_dir, create=(command != "status"))
+            env = os.environ.copy()
+            env.update(HOME=session_dir, TAVERN_DATA_DIR=str(data_dir),
+                       WECHATBRIDGE_TAVERN_PLUGIN_ROOT=str(Path(session_dir) / ".gemini/config/plugins/tavern-in-agy"))
+            # The wrapper owns .runtime-data-dir; never import from the host directly.
+            heap_mb = 256 if command == "import-card" else 128
+            env["NODE_OPTIONS"] = with_node_heap_cap(env.get("NODE_OPTIONS", ""), limit_mb=heap_mb)
+            proc = await asyncio.create_subprocess_exec(
+                resolve_node_bin(), str(Path(__file__).with_name("tavern_bridge_cli.mjs")), command, *args,
+                cwd=session_dir, env=env, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            try:
+                reply = json.loads(stdout)
+            except ValueError as exc:
+                logger.warning(
+                    "Tavern CLI %s invalid JSON (rc=%s, err=%s, stderr=%s)",
+                    command, proc.returncode, exc.__class__.__name__, _sanitize_error_snippet(stderr),
+                )
+                raise
+            if proc.returncode != 0 or not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+                logger.warning(
+                    "Tavern CLI %s protocol error (rc=%s, stderr=%s)",
+                    command, proc.returncode, _sanitize_error_snippet(stderr),
+                )
+                raise ValueError("invalid protocol")
+            if not reply.get("ok") and stderr:
+                logger.warning(
+                    "Tavern CLI %s returned error code=%s (stderr=%s)",
+                    command, reply.get("code", ""), _sanitize_error_snippet(stderr),
+                )
+            return reply
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                await terminate_process(proc, graceful=False, pgid=proc.pid)
+            raise
+        except Exception as exc:
+            if proc is not None and proc.returncode is None:
+                await terminate_process(proc, graceful=False, pgid=proc.pid)
+            if not isinstance(exc, ValueError) or str(exc) != "invalid protocol":
+                logger.warning("Tavern CLI %s failed: %s", command, _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
+            return {"ok": False, "code": "BRIDGE_ERROR", "message": _FAILURE}
+        finally:
+            _release_file_lock(lock_fd)
+
+
+def status_detail(reply: dict) -> str:
+    return (f"角色: {reply.get('activeCardName') or '未选择'} · "
+            f"存档: {reply.get('slotId') or 'default'} · #{reply.get('turnCount', 0)} 楼")
+
+
+async def disable_rp_mode(session_dir: str) -> dict:
+    # Isolation is retained by the turn snapshot even after persisting OFF.
+    update_active_prefs(rp_mode=False)
+    try:
+        reply = await call_tavern("rp-off", session_dir=session_dir)
+    finally:
+        try:
+            ensure_tavern_runtime(session_dir, False)
+        except (OSError, ValueError) as exc:
+            logger.warning("Tavern runtime cleanup failed: %s", _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
+            reply = {"ok": False, "code": "BRIDGE_ERROR"}
+        clear_initialized(session_dir, backend="agy")
+    return reply
+
+
+async def handle_rp_command(args: str, session_dir: str) -> str:
+    from .postrun import current_turn
+    action = args.strip().lower() or "on"
+    if action not in ("on", "off", "stop", "exit", "close", "status"):
+        return format_info("酒馆 RP", "用法：/rp [on|off|status]")
+    rec = current_turn.get()
+    if rec is not None:
+        rec.rp_turn = True
+    if action == "status":
+        if not is_rp_mode_active():
+            return format_info("酒馆 RP", "RP 模式: 关闭")
+        reply = await call_tavern("status", session_dir=session_dir)
+        return format_info("酒馆 RP", "RP 模式: 开启\n" + status_detail(reply)) if reply.get("ok") else format_error("酒馆 RP", _FAILURE)
+    if action in ("off", "stop", "exit", "close"):
+        if not bool(load_prefs().get("rp_mode", False)):
+            return format_info("酒馆 RP 已关闭", "当前已处于普通模式，无需重复关闭；角色卡和剧情存档仍保留。")
+        reply = await disable_rp_mode(session_dir)
+        if not reply.get("ok"):
+            return format_info("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；酒馆清理未完成，请检查插件配置。")
+        return format_ok("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；角色卡和剧情存档仍保留。")
+    if load_prefs().get("backend", config.backend) != "agy":
+        return format_info("酒馆 RP", "请先用 /backend agy 切换引擎。")
+    try:
+        ensure_tavern_runtime(session_dir, True)
+        reply = await call_tavern("rp-on", session_dir=session_dir)
+        if not reply.get("ok"):
+            ensure_tavern_runtime(session_dir, False)
+            return format_error("酒馆 RP", _FAILURE)
+        update_active_prefs(rp_mode=True)
+        clear_initialized(session_dir, backend="agy")
+        return format_ok("酒馆 RP 已开启", status_detail(reply) + "\n" + _GUIDE + "\n/cards /slots /mvu /last /rollback /format")
+    except (OSError, ValueError) as exc:
+        logger.warning("Tavern RP enable failed: %s", _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
+        return format_error("酒馆 RP", _FAILURE)
+
+
+async def handle_rp_slash_command(text: str, session_dir: str) -> str:
+    if len(text.encode("utf-8", errors="replace")) > _MAX_SLASH_TEXT_BYTES:
+        return format_error("酒馆 RP", "指令内容过长（超过 64KB），请精简后重试。")
+    reply = await call_tavern("slash", "--text", text, session_dir=session_dir)
+    if not reply.get("ok") or not reply.get("handled"):
+        return format_error("酒馆 RP", _FAILURE)
+    if reply.get("resetAgySession"):
+        clear_initialized(session_dir, backend="agy")
+    return reply.get("replyText") or format_info("酒馆 RP", "操作已完成。")
+
+
+async def try_handle_rp_media(save_path: str, *, file_name: str, kind: str,
+                              caption: str, session_dir: str) -> str | None:
+    suffix = Path(file_name or save_path).suffix.lower()
+    if kind == "file" and suffix not in (".png", ".json"):
+        return None
+    try:
+        size = os.path.getsize(save_path)
+    except OSError:
+        size = 0
+    if suffix == ".json" and size > _MAX_JSON_BYTES:
+        return format_info("JSON 导入提示", _MEDIA_ERRORS["FILE_TOO_LARGE_JSON"] + "\n" + _GUIDE)
+    if (suffix == ".png" or (kind == "image" and not caption)) and size > _MAX_PNG_BYTES:
+        return format_info("角色卡导入提示", _MEDIA_ERRORS["FILE_TOO_LARGE_PNG"] + "\n" + _GUIDE)
+    reply = await call_tavern("import-card", "--file", save_path, "--name", file_name,
+                              "--kind", kind, session_dir=session_dir)
+    if reply.get("ok"):
+        clear_initialized(session_dir, backend="agy")
+        asset_type = reply.get("assetType", "card")
+        if asset_type == "preset":
+            return format_ok("预设已导入并激活", f"{reply.get('presetName', '预设')}\n"
+                             f"提示词: {reply.get('promptCount', 0)} 段\n/presets 查看 · /preset off 关闭")
+        if asset_type == "lorebook":
+            return format_ok("世界书已导入并启用", f"{reply.get('lorebookName', '世界书')}\n"
+                             f"词条: {reply.get('entryCount', 0)} 条 · 已启用: {reply.get('activeCount', 0)} 本\n"
+                             "/lorebooks 查看 · /lorebook <序号> 切换启用/停用")
+        if asset_type == "regex":
+            names = "、".join(reply.get("names", [])[:20])
+            return format_ok("正则脚本已导入", f"{names}\n导入: {reply.get('importedCount', 0)} 个 · "
+                             f"全局共: {reply.get('totalCount', 0)} 个脚本\n/regex 查看全局脚本")
+        return format_ok("角色卡已导入并激活", f"{reply.get('cardName', '角色')}\n{reply.get('greetingPreview', '')}\n/slots /mvu /last")
+    code = reply.get("code", "")
+    if kind == "image" and caption and Path(save_path).suffix.lower() != ".png" and code == "WECHAT_IMAGE_COMPRESSED":
+        return None
+    title = "JSON 导入提示" if code in ("UNSUPPORTED_JSON", "INVALID_REGEX", "INVALID_PRESET", "INVALID_LOREBOOK", "FILE_TOO_LARGE_JSON") else "角色卡导入提示"
+    return format_info(title, _MEDIA_ERRORS.get(code, _FAILURE) + "\n" + _GUIDE)
+
+
+async def prepare_rp_turn(session_dir: str, *, first_agy_turn: bool) -> dict:
+    args = ("--first-agy-turn",) if first_agy_turn else ()
+    return await call_tavern("pre-turn", *args, session_dir=session_dir)
+
+
+async def finalize_rp_turn(session_dir: str, story_key: str, before_count: int,
+                           before_turn_id: str = "") -> dict:
+    return await call_tavern("post-turn", "--story-key", story_key, "--before-count", str(before_count),
+                              "--before-turn-id", before_turn_id, session_dir=session_dir)
+
+
+def no_active_card_text() -> str:
+    return format_info("尚未选择角色卡", _GUIDE)

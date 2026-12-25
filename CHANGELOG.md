@@ -5,6 +5,16 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-25
+
+### Added
+
+- **Tavern-In-AGY 酒馆角色扮演（RP）模式集成（仅 `agy` 引擎）**：
+  - 新增本地零模型调用管理桥 `wechatbridge/tavern_rp.py` 与 `wechatbridge/tavern_bridge_cli.mjs`（随 wheel `package-data` 一并打包），通过浅层符号链接挂载 `tavern-in-agy` 插件运行时并屏蔽 `sidecars/`，默认关闭且对非 RP 用户零回归。
+  - 新增 `/rp [on|off|status]` 开关与 15 个零 Token 酒馆管理斜杠命令（`/cards`、`/card`、`/slots`、`/slot`、`/presets`、`/preset`、`/lorebooks`、`/lorebook`、`/regex`、`/mvu`、`/state`、`/last`、`/rollback`、`/format`、`/ping`），支持微信直接发送 PNG/JSON 角色卡及 SillyTavern 预设、世界书、正则脚本自动识别导入（PNG ≤ 10MB、JSON ≤ 5MB）。
+  - 全链路状态隔离：RP 模式下彻底隔离日常持久记忆（`prompting` / `memory_recall` / `memory` / `postrun` / `/recall` / `/memory`）与全局引用索引（`ref_index`），拦截不适用于 RP 的 `/agent`、`/planning`、`/persona` 并精简 `/help`；切换模式或引擎时自动清理挂起的危险确认槽 `pending_confirm` 及残留 `rp_mode`，退出 RP 自动还原租约配置。
+  - 运行时与安全加固：`run_agy` 仅在 `RunStatus.OK` 时执行 `finalize_rp_turn` 并保留配额降级/新会话重试提示、清空 RP 回合 `artifacts`、无新楼层时不透传原始 stdout、脱敏 RP 审计日志并注入 `NODE_OPTIONS=--max-old-space-size=192`；`call_tavern` 支持跨进程文件锁、自动绕过 `mise`/`nvm` shim 直连真实 `node` 二进制、抗 `console.log` stdout 污染及 `telegram.apiBaseUrl` 隔离；单条/批量 RP 媒体导入统一 `in_reply_phase` 防重放与带附言续发语义。
+
 ## [1.22.7] - 2026-12-20
 
 ### Fixed

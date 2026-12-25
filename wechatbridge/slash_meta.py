@@ -16,7 +16,7 @@ import re
 import sys
 import time
 
-from . import __version__
+from . import __version__, tavern_rp
 from .config import config
 from .formatting import (
     format_error,
@@ -61,6 +61,18 @@ def _get_main_mod():
     return mod
 
 
+def _resolve_session_dir() -> str:
+    from .workspace import get_session_dir
+    fn = _facade("get_session_dir", get_session_dir)
+    return fn()
+
+
+def _clear_pending_confirm() -> None:
+    mod = sys.modules.get("wechatbridge.main")
+    if mod is not None:
+        setattr(mod, "pending_confirm", None)
+
+
 async def _handle_slash(
     client,
     text: str,
@@ -84,6 +96,28 @@ async def _handle_slash(
     cmd = parts[0].lower() if parts else ""
     args = parts[1] if len(parts) > 1 else ""
 
+    if cmd == "/rp":
+        action = args.strip().lower() or "on"
+        session_dir = _resolve_session_dir()
+        if action in ("on", "off", "stop", "exit", "close"):
+            _clear_pending_confirm()
+        if (
+            action in ("off", "stop", "exit", "close")
+            and not tavern_rp.is_rp_mode_active()
+            and load_prefs().get("rp_mode", False)
+        ):
+            rec = _current_rec()
+            if rec is not None:
+                rec.rp_turn = True
+            reply = await tavern_rp.disable_rp_mode(session_dir)
+            if not reply.get("ok"):
+                return format_info("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；酒馆清理未完成，请检查插件配置。")
+            return format_ok("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；角色卡和剧情存档仍保留。")
+        return await tavern_rp.handle_rp_command(args, session_dir)
+
+    if tavern_rp.is_rp_mode_active() and cmd in tavern_rp.RP_SLASH_COMMANDS:
+        return await tavern_rp.handle_rp_slash_command(text, _resolve_session_dir())
+
     if cmd == "/stop":
         if stopped:
             return format_info("已停止当前任务")
@@ -92,10 +126,35 @@ async def _handle_slash(
         return format_info("当前没有正在执行的任务")
 
     if cmd == "/status":
-        return _cmd_status()
+        res = _cmd_status()
+        if tavern_rp.is_rp_mode_active():
+            state = await tavern_rp.call_tavern("status", session_dir=_resolve_session_dir())
+            detail = tavern_rp.status_detail(state) if state.get("ok") else "状态暂不可用"
+            res += "\n- RP 模式: 开启（" + detail + "）"
+        return res
 
     if cmd == "/backend":
-        return _cmd_backend(args)
+        was_rp_active = tavern_rp.is_rp_mode_active()
+        had_rp_flag = was_rp_active or bool(load_prefs().get("rp_mode", False))
+        target_backend = args.strip().lower()
+        res = _cmd_backend(args)
+        if _is_success_card(res):
+            _clear_pending_confirm()
+            switched_away = (
+                (target_backend in KNOWN_BACKENDS and target_backend != "agy")
+                or load_prefs().get("backend") != "agy"
+            )
+            if had_rp_flag and switched_away:
+                await tavern_rp.disable_rp_mode(_resolve_session_dir())
+                if was_rp_active:
+                    res += "\n\n（新引擎不支持酒馆插件，已自动关闭 RP 模式。）"
+        return res
+
+    if cmd in ("/agent", "/planning", "/persona") and tavern_rp.is_rp_mode_active():
+        return format_info(
+            "RP 模式",
+            f"角色扮演模式下不可使用 `{cmd}`，发送 `/rp off` 退出后再使用。",
+        )
 
     if cmd == "/agent":
         return await _cmd_agent(client, args, context_token)
@@ -109,6 +168,14 @@ async def _handle_slash(
                 f'当前版本: `{__version__}`\n实例: `{cfg.instance}`  引擎: `{backend}`',
             )
         ) + format_update_hint()
+
+    # RP mode isolates daily memory completely: block slash entry points too
+    # so they never touch memory.db while RP is active.
+    if cmd in ("/recall", "/memory") and tavern_rp.is_rp_mode_active():
+        return format_info(
+            "RP 模式",
+            "RP 模式下日常记忆已隔离，发送 `/rp off` 退出后再使用 `/recall` 或 `/memory`。",
+        )
 
     # v1.18.0: persistent-memory commands are handled here (before any backend
     # dispatch) so all five backends get identical behaviour with zero backend
@@ -143,12 +210,25 @@ async def _handle_slash(
     # successful (non-error) backend card.  Error cards (🔴) must not advance it.
     if cmd in ("/new", "/clear") and _is_success_card(res):
         rec = _current_rec()
-        if rec is not None:
+        if tavern_rp.is_rp_mode_active():
+            res += "\n\n角色卡与剧情楼层仍保留；新开周目请用 /slot new。"
+        elif rec is not None:
             rec.epoch_boundary = True
     # v1.18.0: enrich /help with the memory command block only when memory is
     # enabled; OFF state is byte-for-byte unchanged.
     if cmd == "/help":
         res = _inject_memory_help(res)
+        if tavern_rp.is_rp_mode_active() and isinstance(res, str):
+            res = re.sub(r"\n- `/planning`[^\n]*", "", res)
+            res = re.sub(r"\n\*\*工具\*\*\n.*?(?=\n\*\*其他\*\*\n)", "\n", res, flags=re.S)
+            block = ("\n**酒馆角色扮演 (RP 模式)**\n"
+                     "- `/rp off|status` — 退出 / 查看 RP 状态\n"
+                     "- `/cards` / `/card` / `/slots` / `/slot` — 角色与周目\n"
+                     "- `/presets` / `/preset` — 预设列表与切换（off 关闭）\n"
+                     "- `/lorebooks` / `/lorebook` — 外部世界书列表与开关（off 全关）\n"
+                     "- `/mvu` / `/state` / `/last` / `/rollback` / `/format` / `/ping` / `/regex` — 零 Token 管理\n"
+                     "- 直接发文件支持角色卡/预设/世界书/正则 JSON（PNG 角色卡也可）\n\n")
+            res = res.replace("\n**其他**\n", block + "**其他**\n", 1)
     return res
 
 

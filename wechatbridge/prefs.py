@@ -65,6 +65,7 @@ def default_prefs() -> dict:
         "mode": "",
         "add_dirs": [],
         "backend": backend,
+        "rp_mode": False,
         "by_backend": {b: _empty_backend_slot() for b in KNOWN_BACKENDS},
     }
 
@@ -113,6 +114,7 @@ def normalize_prefs(data: dict | None) -> dict:
         "mode": mode or "",
         "add_dirs": add_dirs,
         "backend": backend,
+        "rp_mode": bool(data.get("rp_mode", False)),
         "by_backend": by_backend,
     }
 
@@ -269,6 +271,8 @@ def save_prefs(prefs: dict) -> None:
                 payload["by_backend"][b] = _slot_from(slot)
             for b in KNOWN_BACKENDS:
                 payload["by_backend"].setdefault(b, _empty_backend_slot())
+        if "rp_mode" in prefs:
+            payload["rp_mode"] = bool(prefs.get("rp_mode"))
         # Current backend slot always mirrors active model/effort/mode
         sync_active_to_memory(payload)
         # tmp + os.replace 原子写，避免崩溃留下半截 prefs.json

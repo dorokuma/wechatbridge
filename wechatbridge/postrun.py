@@ -40,6 +40,7 @@ class TurnRecord:
     # cancelled mid-flight (/stop or relogin drain). Post-run hooks that
     # persist state (memory ingest) MUST skip such turns.
     cancelled: bool = False
+    rp_turn: bool = False
 
 
 current_turn: ContextVar[TurnRecord | None] = ContextVar(

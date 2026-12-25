@@ -15,6 +15,7 @@ import time
 from urllib.parse import unquote
 
 from .config import config
+from . import tavern_rp
 from .security import _write_persona_atomic
 from .runner_common import (
     MAX_ADD_DIRS,
@@ -282,6 +283,7 @@ async def _run_agy_fresh_session_retry(
     model: str,
     extract_and_filter,
     extra_notice: str = "",
+    out_notices: list[str] | None = None,
 ) -> RunResult:
     """Retry ONCE in a brand-new agy session after an inline-media-budget error.
 
@@ -368,6 +370,8 @@ async def _run_agy_fresh_session_retry(
     r_display = _strip_file_links(r_cleaned)
     mark_initialized(session_dir, backend="agy")
     prefixes = [p for p in (extra_notice, notice) if p]
+    if out_notices is not None and prefixes:
+        out_notices.extend(prefixes)
     return RunResult(
         text="\n\n".join(prefixes) + "\n\n" + r_display, artifacts=r_artifacts,
         status=RunStatus.OK, backend="agy", model=model, continued=False,
@@ -437,6 +441,10 @@ def ensure_gemini_dir() -> str:
         except OSError as e:
             logger.warning("Failed to copy default GEMINI.md: %s", e)
 
+    try:
+        tavern_rp.ensure_tavern_runtime(session_dir, rp_enabled=tavern_rp.is_rp_mode_active())
+    except (OSError, ValueError) as e:
+        logger.warning("Tavern runtime sync skipped: %s", e)
     return session_dir
 
 
@@ -444,7 +452,80 @@ def ensure_gemini_dir() -> str:
 # agy CLI execution
 # ---------------------------------------------------------------------------
 
+def _rp_prepare_failure_result(prepared: dict) -> RunResult:
+    if prepared.get("code") == "NO_ACTIVE_CARD":
+        return RunResult(text=tavern_rp.no_active_card_text(), status=RunStatus.OK, backend="agy")
+    return RunResult(
+        text=format_error("酒馆 RP", "酒馆准备未完成，请检查插件配置后重试。"),
+        status=RunStatus.ERROR, backend="agy",
+    )
+
+
 async def run_agy(prompt: str, timeout: int = None) -> RunResult:
+    """RP wrapper; the default runner and all its error paths remain unchanged."""
+    if not tavern_rp.is_rp_mode_active():
+        return await _run_agy_impl(prompt, timeout)
+    try:
+        session_dir = ensure_gemini_dir()
+        first = is_first_message(session_dir, backend="agy")
+        pre = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=first)
+        if not pre.get("ok"):
+            return _rp_prepare_failure_result(pre)
+        rp_pre_state = dict(pre)
+        rp_notices: list[str] = []
+        result = await _run_agy_impl(
+            prompt,
+            timeout,
+            rp_data_dir=tavern_rp.tavern_data_dir(),
+            session_dir=session_dir,
+            rp_pre_state=rp_pre_state,
+            rp_notices=rp_notices,
+        )
+        if not result.ok:
+            return replace(result, artifacts=[])
+        post = await tavern_rp.finalize_rp_turn(
+            session_dir,
+            rp_pre_state["storyKey"],
+            rp_pre_state["beforeCount"],
+            rp_pre_state.get("beforeLastTurnId", ""),
+        )
+        if post.get("ok") and post.get("hasNewTurn") and post.get("formattedText"):
+            if first:
+                mark_initialized(session_dir, backend="agy")
+            body = _strip_file_links(post["formattedText"])
+            if rp_notices:
+                body = "\n\n".join(rp_notices) + "\n\n" + body
+            return replace(result, text=body, artifacts=[])
+        logger.warning(
+            "Tavern RP turn completed without new story floor (ok=%s, hasNewTurn=%s)",
+            post.get("ok"),
+            post.get("hasNewTurn"),
+        )
+        fallback = format_info(
+            "酒馆 RP",
+            "本轮未能生成有效剧情楼层，请重试或发送 `/last` 查看当前楼层。",
+        )
+        if rp_notices:
+            fallback = "\n\n".join(rp_notices) + "\n\n" + fallback
+        return replace(result, text=fallback, artifacts=[])
+    except (OSError, ValueError, KeyError) as e:
+        logger.warning("Tavern RP turn failed (%s)", type(e).__name__)
+        return RunResult(
+            text=format_error("酒馆 RP", "酒馆准备未完成，请检查插件配置后重试。"),
+            status=RunStatus.ERROR,
+            backend="agy",
+        )
+
+
+async def _run_agy_impl(
+    prompt: str,
+    timeout: int = None,
+    *,
+    rp_data_dir: str = "",
+    session_dir: str = "",
+    rp_pre_state: dict | None = None,
+    rp_notices: list[str] | None = None,
+) -> RunResult:
     """Execute agy CLI for a given user message.
 
     - Creates per-user session directory under config.session_base_dir
@@ -475,10 +556,13 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
         )
 
     t0 = time.time()
-    session_dir = ensure_gemini_dir()
+    session_dir = session_dir or ensure_gemini_dir()
 
     # Audit logging
-    logger.info("[AUDIT] prompt=%.200s", prompt)
+    if rp_data_dir:
+        logger.info("[AUDIT] rp_prompt_len=%d", len(prompt))
+    else:
+        logger.info("[AUDIT] prompt=%.200s", prompt)
     if is_dangerous(prompt):
         logger.warning("[AUDIT] dangerous keyword in prompt")
 
@@ -541,6 +625,11 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
     process = None
     try:
         env = sanitize_env(session_dir)
+        if rp_data_dir:
+            env["TAVERN_DATA_DIR"] = rp_data_dir
+            node_opts = env.get("NODE_OPTIONS", "").strip()
+            if not re.search(r"(?:^|\s)--max[-_]old[-_]space[-_]size(?:=|\s+)\d+", node_opts):
+                env["NODE_OPTIONS"] = (node_opts + " --max-old-space-size=192").strip()
         env["PAGER"] = "cat"
         env["CI"] = "true"
         env["NONINTERACTIVE"] = "1"
@@ -619,6 +708,8 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                             "已自动切换至默认模型",
                             f"原模型 `{format_model_label(model)}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
                         )
+                        if rp_notices is not None:
+                            rp_notices.append(notice)
                         return replace(fb, text=notice + "\n\n" + fb.text)
                     # Runtime-audit fix: the fallback failed AND its stderr
                     # hit the inline-media budget on a continuation turn --
@@ -642,6 +733,13 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                         await terminate_process(process, graceful=False, pgid=process.pid)
                         process = None
                         clear_initialized(session_dir, backend="agy")
+                        if rp_data_dir:
+                            prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
+                            if not prepared.get("ok"):
+                                return _rp_prepare_failure_result(prepared)
+                            if rp_pre_state is not None:
+                                rp_pre_state.clear()
+                                rp_pre_state.update(prepared)
                         res = await _run_agy_fresh_session_retry(
                             _strip_model_effort_args(fresh_cmd),
                             env=env,
@@ -654,6 +752,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                                 "已自动切换至默认模型",
                                 f"原模型 `{format_model_label(model)}` 配额已用尽，已自动切回默认模型完成本次回答（配额恢复后可用 `/model` 切回）。",
                             ),
+                            out_notices=rp_notices,
                         )
                         # Same commit rule as the plain fallback: only a real
                         # reply persists the default-model switch; a failed or
@@ -682,6 +781,13 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                 # Drop ONLY the agy initialized flag: old history, attachments,
                 # prefs.json, mode and other-backend .initialized.* stay.
                 clear_initialized(session_dir, backend="agy")
+                if rp_data_dir:
+                    prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
+                    if not prepared.get("ok"):
+                        return _rp_prepare_failure_result(prepared)
+                    if rp_pre_state is not None:
+                        rp_pre_state.clear()
+                        rp_pre_state.update(prepared)
                 return await _run_agy_fresh_session_retry(
                     fresh_cmd,
                     env=env,
@@ -690,6 +796,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                     first_stderr=stderr_text,
                     model=model,
                     extract_and_filter=_extract_and_filter,
+                    out_notices=rp_notices,
                 )
             if not stdout_text and stderr_text:
                 err_kind = _is_transient_stream_error(stderr_text)
@@ -761,6 +868,13 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                         await terminate_process(process, graceful=False, pgid=process.pid)
                         process = None
                         clear_initialized(session_dir, backend="agy")
+                        if rp_data_dir:
+                            prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
+                            if not prepared.get("ok"):
+                                return _rp_prepare_failure_result(prepared)
+                            if rp_pre_state is not None:
+                                rp_pre_state.clear()
+                                rp_pre_state.update(prepared)
                         return await _run_agy_fresh_session_retry(
                             fresh_cmd,
                             env=env,
@@ -769,6 +883,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                             first_stderr=r_stderr_text or stderr_text,
                             model=model,
                             extract_and_filter=_extract_and_filter,
+                            out_notices=rp_notices,
                         )
                     # Any useful stdout after retry counts as recovered (agy may exit non-zero)
                     if r_stdout_text:

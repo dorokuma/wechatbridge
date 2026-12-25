@@ -206,6 +206,9 @@ def _post_run_hook(rec: TurnRecord) -> None:
         # The reply that just approved/executed a pending confirm must never
         # be ingested into the just-cleared store.
         return
+    from .tavern_rp import is_rp_mode_active
+    if rec.rp_turn or is_rp_mode_active():
+        return
     # v1.18.0: the ONLY source of truth for an epoch boundary is the success
     # card gate in slash_meta (`rec.epoch_boundary`). No raw-text fallback —
     # a 🔴/🟡 error card must never advance the epoch (oracle O2).

@@ -1,0 +1,1222 @@
+"""Offline contracts for the Tavern gate, runtime links and Node JSON protocol."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import tomllib
+import wechatbridge
+from wechatbridge import agy, config, memory, memory_recall, memory_store, postrun, prefs
+from wechatbridge import slash_meta, tavern_rp, runner_common, workspace
+from wechatbridge.formatting import format_info
+from wechatbridge.media import MediaItem
+from wechatbridge.prompting import PromptContext, assemble_prompt, clear_context_providers, register_context_provider
+from wechatbridge.result import RunResult, RunStatus
+
+
+class TavernFixture:
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.session = self.root / "session"
+        self.session.mkdir()
+        self.data = self.root / "data"
+        self.plugin = self.root / "plugin"
+        (self.plugin / "dist").mkdir(parents=True)
+        (self.plugin / "plugin.json").write_text("{}")
+        self.env = mock.patch.dict(os.environ, {
+            "WECHATBRIDGE_TAVERN_PLUGIN_ROOT": str(self.plugin),
+            "WECHATBRIDGE_TAVERN_DATA_DIR": str(self.data),
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.cfg = mock.patch.object(config, "instance_path", lambda kind: str(self.root / kind))
+        self.cfg.start()
+        self.addCleanup(self.cfg.stop)
+        self.sdir = mock.patch.object(runner_common, "get_session_dir", return_value=str(self.session))
+        self.sdir.start()
+        self.addCleanup(self.sdir.stop)
+        self.cfg_session = mock.patch.object(config.config, "session_base_dir", str(self.root / "sessions"))
+        self.cfg_session.start()
+        self.addCleanup(self.cfg_session.stop)
+        self.orig_session = mock.patch.object(workspace, "_ORIG_GET_SESSION_DIR", return_value=str(self.session))
+        self.orig_session.start()
+        self.addCleanup(self.orig_session.stop)
+        self.trp_sdir = mock.patch.object(tavern_rp, "get_session_dir", return_value=str(self.session))
+        self.trp_sdir.start()
+        self.addCleanup(self.trp_sdir.stop)
+        self.sm_sdir = mock.patch.object(slash_meta, "_resolve_session_dir", return_value=str(self.session))
+        self.sm_sdir.start()
+        self.addCleanup(self.sm_sdir.stop)
+        prefs.save_prefs(prefs.default_prefs())
+        self.addCleanup(postrun.clear_post_run_hooks)
+        self.addCleanup(clear_context_providers)
+
+    def enable(self, flag=True):
+        prefs.update_active_prefs(rp_mode=flag, backend="agy")
+
+class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_off_help_and_status_byte_identity(self):
+        # These literal expectations predate the RP integration and must stay byte-for-byte equal.
+        expected_help = (
+            "⚪ **wechatbridge 支持指令 (agy)**\n\n**模型控制**\n"
+            "- `/model <名称>` — 切换模型（用 `/models` 查看可用列表）\n"
+            "- `/models` — 查看可用模型列表\n"
+            "- `/backend <agy|grok|codex|dsh|pig>` — 切换助手引擎\n\n"
+            "**对话控制**\n- `/clear` 或 `/new` — 重置对话（开始新会话）\n"
+            "- `/planning` — 开启/关闭**规划模式**（先想清楚再动手，可带 on/off）\n\n"
+            "**工具**\n- `/add-dir <路径>` — 添加工作目录（`clear` 清空，无参查看当前列表）\n"
+            "- `/agents` — 查看可用助手\n\n**扩展工具 & 子助手**\n"
+            "- `/mcp` — 扩展工具使用说明\n- `/agent <名称> <任务>` — 调用子助手执行任务\n\n"
+            "**人格**\n- `/persona <内容>` — 设置你专属的人格文档（另有 show / clear / reset）\n\n"
+            "**其他**\n- `/help` — 显示本帮助\n- `/version` — 查看版本与更新状态\n"
+            "- `/status` — 查看当前引擎/模型/模式/队列状态\n\n"
+            "提示：其他 `/` 指令（如 `/goal`、`/grill-me`、`/schedule` 等）会直接交给助手处理。"
+        )
+        with mock.patch.object(config.config, "memory_enabled", False), \
+             mock.patch.object(slash_meta, "_cmd_status", return_value="status-original") as status, \
+             mock.patch.object(agy, "handle_slash_command", new=mock.AsyncMock(return_value=agy._cmd_help())), \
+             mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"):
+            self.assertEqual(await slash_meta._handle_slash(None, "/help", "ctx"), expected_help)
+            self.assertEqual(await slash_meta._handle_slash(None, "/status", "ctx"), "status-original")
+            status.assert_called_once_with()
+        with mock.patch.object(slash_meta, "_main_attr", side_effect=lambda name, fallback=None: (lambda: str(self.session)) if name == "get_session_dir" else fallback), \
+             mock.patch("wechatbridge.outbox._outbox_load", return_value=[]), \
+             mock.patch.object(config.config, "batch_debounce_text_s", 1.5), \
+             mock.patch.object(config.config, "batch_debounce_media_s", 4.0), \
+             mock.patch.object(config.config, "batch_debounce_max_s", 8.0), \
+             mock.patch.object(config.config, "interrupt_window_s", 30.0), \
+             mock.patch.object(config.config, "batch_max_images", 4):
+            expected = ("⚪ **当前状态**\n- 引擎: `agy`\n- 模型: `默认（未指定）`\n"
+                        "- 规划模式: 关闭\n- 额外目录: 0 · 工作区: `session`\n"
+                        "- 待发队列: 0 条\n- 防抖: 文字 1.5s / 媒体 4.0s / 上限 8.0s\n"
+                        f"- 打断窗口: 30.0s · 图片上限: 4\n- 版本: `{wechatbridge.__version__}`")
+            self.assertEqual(await slash_meta._handle_slash(None, "/status", "ctx"), expected)
+
+    async def test_prompt_and_recall_isolation_without_memory_access(self):
+        self.enable()
+        called = []
+        register_context_provider(lambda _ctx: called.append(1) or None)
+        text = "  原始内容  "
+        self.assertIs(await assemble_prompt(text, PromptContext(text, rp_mode=True)), text)
+        self.assertEqual(called, [])
+        with mock.patch.object(memory_recall.store, "db_exists", side_effect=AssertionError("db touched")) as db, \
+             mock.patch.object(memory_recall, "_now", return_value=42):
+            self.assertIsNone(memory_recall.memory_context_provider(PromptContext(text, rp_mode=True)))
+            self.assertEqual(memory_recall.get_last_recall()["reason"], "rp_mode")
+            db.assert_not_called()
+        self.enable(False)
+        self.assertEqual(await assemble_prompt(text, PromptContext(text)), text)
+        self.assertEqual(called, [1])
+
+    async def test_post_run_rp_snapshot_and_active_flag_isolate_ingest(self):
+        self.enable()
+        db = self.root / "memory.db"
+        memory_store.close_all_memory_connections()
+        self.addCleanup(memory_store.close_all_memory_connections)
+        memory_store.init_db(str(db))
+        conn = memory_store.get_connection(str(db))
+        def snapshot():
+            return tuple(conn.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
+                         for table in ("turns", "media")) + (memory_store.current_epoch(conn),)
+        before = snapshot()
+        rec = postrun.TurnRecord(user_text="隐藏对话", rp_turn=True,
+                                 media_items=[MediaItem(kind="image", local_path=str(self.root / "card.png"))],
+                                 backend="agy", run_result=RunResult(text="隐藏回答"))
+        postrun.register_post_run_hook(memory._post_run_hook)
+        with mock.patch.object(config.config, "memory_enabled", True), \
+             mock.patch.object(memory, "submit_background", side_effect=AssertionError("ingest")) as submit:
+            await postrun.fire_post_run(rec)
+            self.assertEqual(snapshot(), before)
+            rec.rp_turn = False
+            await postrun.fire_post_run(rec)
+            self.assertEqual(snapshot(), before)
+            submit.assert_not_called()
+        self.enable(False)
+        rec.rp_turn = True
+        rec.epoch_boundary = True
+        with mock.patch.object(config.config, "memory_enabled", True), \
+             mock.patch.object(memory, "submit_background", side_effect=AssertionError("epoch")) as submit:
+            await postrun.fire_post_run(rec)
+            self.assertEqual(snapshot(), before)
+            submit.assert_not_called()
+
+    async def test_rp_blocks_recall_and_memory_slash_without_db_access(self):
+        self.enable()
+        with mock.patch.object(slash_meta, "_cmd_recall", new=mock.AsyncMock(side_effect=AssertionError("memory db"))) as recall, \
+             mock.patch.object(slash_meta, "_cmd_memory", new=mock.AsyncMock(side_effect=AssertionError("memory db"))) as memory_cmd:
+            for text in ("/recall", "/recall status", "/memory", "/memory stats", "/memory wipe"):
+                result = await slash_meta._handle_slash(None, text, "ctx")
+                self.assertIn("RP 模式下日常记忆已隔离", result)
+                self.assertIn("/rp off", result)
+            recall.assert_not_awaited()
+            memory_cmd.assert_not_awaited()
+
+    async def test_slash_whitelist_and_switch_and_clear_no_epoch(self):
+        self.enable()
+        rec = postrun.TurnRecord()
+        for cmd in sorted(tavern_rp.RP_SLASH_COMMANDS):
+            with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "handled": True, "replyText": "zero-token"})) as call:
+                self.assertEqual(await slash_meta._handle_slash(None, cmd + " 1", "ctx"), "zero-token")
+                call.assert_awaited_once_with("slash", "--text", cmd + " 1", session_dir=str(self.session))
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "handled": False, "replyText": "unexpected"})), \
+             mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"), \
+             mock.patch.object(agy, "handle_slash_command", new=mock.AsyncMock(return_value="正常回答")) as backend:
+            self.assertEqual(await slash_meta._handle_slash(None, "/models", "ctx"), "正常回答")
+            backend.assert_awaited_once()
+        self.enable(False)
+        with mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"), \
+             mock.patch.object(tavern_rp, "handle_rp_slash_command", new=mock.AsyncMock(side_effect=AssertionError("RP intercepted OFF"))) as rp_slash, \
+             mock.patch.object(agy, "handle_slash_command", new=mock.AsyncMock(return_value="正常回答")) as backend:
+            for cmd in ("/cards", "/presets", "/preset off", "/lorebooks", "/lorebook 1", "/regex"):
+                backend.reset_mock()
+                self.assertEqual(await slash_meta._handle_slash(None, cmd, "ctx"), "正常回答")
+                backend.assert_awaited_once_with(cmd)
+                rp_slash.assert_not_awaited()
+        self.enable()
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "handled": True, "replyText": "ok", "resetAgySession": True})), \
+             mock.patch.object(tavern_rp, "clear_initialized") as clear:
+            await slash_meta._handle_slash(None, "/card 2", "ctx")
+            clear.assert_called_once_with(str(self.session), backend="agy")
+        with mock.patch.object(slash_meta, "_current_rec", return_value=rec), \
+             mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"), \
+             mock.patch.object(agy, "handle_slash_command", new=mock.AsyncMock(return_value="cleared")):
+            result = await slash_meta._handle_slash(None, "/clear", "ctx")
+            self.assertIn("新开周目", result)
+            self.assertFalse(rec.epoch_boundary)
+        with mock.patch.object(slash_meta, "_cmd_backend", return_value="🟢 **助手引擎已切换** · `agy` → `grok`"), \
+             mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True})) as off:
+            result = await slash_meta._handle_slash(None, "/backend grok", "ctx")
+            off.assert_awaited_once_with("rp-off", session_dir=str(self.session))
+            self.assertIn("已自动关闭 RP 模式", result)
+            self.assertFalse(prefs.load_prefs()["rp_mode"])
+
+    async def test_off_and_on_status_and_help_only_add_rp_when_enabled(self):
+        old = format_info("当前状态", "- 版本: `x`")
+        with mock.patch.object(slash_meta, "_cmd_status", return_value=old), \
+             mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"):
+            self.assertEqual(await slash_meta._handle_slash(None, "/status", "ctx"), old)
+            self.enable()
+            with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "activeCardName": "角色", "slotId": "default", "turnCount": 1})):
+                enhanced = await slash_meta._handle_slash(None, "/status", "ctx")
+                self.assertIn("RP 模式: 开启", enhanced)
+                self.assertNotIn(str(self.root), enhanced)
+        with mock.patch.object(config.config, "memory_enabled", False), \
+             mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"), \
+             mock.patch.object(agy, "handle_slash_command", new=mock.AsyncMock(return_value="\n**其他**\n")):
+            self.enable(False)
+            with mock.patch.object(slash_meta, "_cmd_status", return_value=old):
+                self.assertEqual(await slash_meta._handle_slash(None, "/status", "ctx"), old)
+            self.enable()
+            enhanced_help = await slash_meta._handle_slash(None, "/help", "ctx")
+            self.assertIn("**酒馆角色扮演", enhanced_help)
+            for snippet in ("/presets", "/preset", "/lorebooks", "/lorebook", "/regex", "角色卡/预设/世界书/正则 JSON"):
+                self.assertIn(snippet, enhanced_help)
+            self.enable(False)
+            self.assertEqual(await slash_meta._handle_slash(None, "/help", "ctx"), "\n**其他**\n")
+
+    def test_prefs_rp_mode_survives_normalize_and_model_save(self):
+        self.assertFalse(prefs.default_prefs()["rp_mode"])
+        prefs.update_active_prefs(rp_mode=True, backend="agy")
+        prefs.update_active_prefs(model="gemini-4-neon", effort="high")
+        self.assertTrue(prefs.load_prefs()["rp_mode"])
+        self.assertTrue(prefs.normalize_prefs({"rp_mode": 1})["rp_mode"])
+
+    async def test_rp_commands_require_agy_and_roll_back_mount_on_failure(self):
+        prefs.update_active_prefs(backend="grok")
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call:
+            self.assertIn("请先用 /backend agy", await tavern_rp.handle_rp_command("on", str(self.session)))
+            call.assert_not_awaited()
+        prefs.update_active_prefs(backend="agy")
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": False, "code": "BRIDGE_ERROR"})):
+            self.assertIn("未完成", await tavern_rp.handle_rp_command("on", str(self.session)))
+            self.assertFalse((self.session / ".gemini/config/plugins/tavern-in-agy").exists())
+            self.assertFalse(tavern_rp.is_rp_mode_active())
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "activeCardName": "角色", "slotId": "default", "turnCount": 0})):
+            self.assertIn("已开启", await tavern_rp.handle_rp_command("on", str(self.session)))
+            self.assertTrue(tavern_rp.is_rp_mode_active())
+            with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": False})):
+                result = await tavern_rp.handle_rp_command("off", str(self.session))
+                self.assertIn("未完成", result)
+                self.assertFalse(tavern_rp.is_rp_mode_active())
+
+    async def test_rp_off_is_idempotent_when_already_off(self):
+        self.enable(False)
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(side_effect=AssertionError("node"))) as call, \
+             mock.patch.object(tavern_rp, "clear_initialized", side_effect=AssertionError("cleared")) as clear:
+            result = await tavern_rp.handle_rp_command("off", str(self.session))
+            self.assertIn("普通模式", result)
+            call.assert_not_awaited()
+            clear.assert_not_called()
+        self.assertFalse(tavern_rp.is_rp_mode_active())
+
+    async def test_subprocess_timeout_and_failure_never_leak_stderr(self):
+        class Proc:
+            def __init__(self, *, hang=False, bad=False):
+                self.pid = 1234
+                self.returncode = None if hang else (1 if bad else 0)
+                self.hang, self.bad = hang, bad
+            async def communicate(self):
+                if self.hang:
+                    await asyncio.sleep(30)
+                if self.bad:
+                    return b'{"ok": true, "message": "/secret/path"}', b"secret stack"
+                return b'{"ok": true}', b"secret stderr"
+        with mock.patch.object(tavern_rp.asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=Proc(bad=True))) as create, \
+             mock.patch.object(tavern_rp, "terminate_process", new=mock.AsyncMock()) as term:
+            res = await tavern_rp.call_tavern("status", session_dir=str(self.session))
+            self.assertFalse(res["ok"])
+            self.assertNotIn("secret", json.dumps(res))
+            term.assert_not_awaited()
+            kwargs = create.await_args.kwargs
+            self.assertIs(kwargs.get("start_new_session"), True)
+            self.assertNotIn("preexec_fn", kwargs)
+            self.assertIn("--max-old-space-size=128", kwargs["env"]["NODE_OPTIONS"])
+        with mock.patch.object(tavern_rp.asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=Proc(hang=True))), \
+             mock.patch.object(tavern_rp.asyncio, "wait_for", side_effect=lambda coro, timeout: (coro.close(), (_ for _ in ()).throw(asyncio.TimeoutError()))), \
+             mock.patch.object(tavern_rp, "terminate_process", new=mock.AsyncMock()) as term:
+            self.assertEqual((await tavern_rp.call_tavern("status", session_dir=str(self.session)))["code"], "BRIDGE_ERROR")
+            term.assert_awaited_once()
+            self.assertEqual(term.await_args.kwargs, {"graceful": False, "pgid": 1234})
+
+    async def test_agy_no_active_card_and_new_floor_replaces_stdout(self):
+        self.enable()
+        with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value={"ok": False, "code": "NO_ACTIVE_CARD"})), \
+             mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock()) as run:
+            res = await agy.run_agy("hi")
+            self.assertIn("角色卡", res.text)
+            run.assert_not_awaited()
+        pre = {"ok": True, "storyKey": "card", "beforeCount": 2, "beforeLastTurnId": "turn-2"}
+        with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre)) as prepare, \
+             mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock(return_value={"ok": True, "hasNewTurn": True, "formattedText": "完整正文\n第2段"})) as final, \
+             mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="#3 1-line", backend="agy", status=RunStatus.OK, artifacts=[("tmp.txt", "/tmp/tmp.txt")]))) as run:
+            res = await agy.run_agy("继续")
+            self.assertEqual(res.text, "完整正文\n第2段")
+            self.assertEqual(res.status, RunStatus.OK)
+            self.assertEqual(res.artifacts, [])
+            self.assertEqual(run.await_args.args, ("继续", None))
+            self.assertEqual(run.await_args.kwargs["rp_data_dir"], str(self.data))
+            final.assert_awaited_once_with(str(self.session), "card", 2, "turn-2")
+            prepare.assert_awaited_once_with(str(self.session), first_agy_turn=True)
+        # Non-OK RunResult (ERROR/TIMEOUT) must never be overwritten by finalize_rp_turn.
+        for bad_status in (RunStatus.ERROR, RunStatus.TIMEOUT):
+            with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre)), \
+                 mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock()) as final, \
+                 mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="失败提示", backend="agy", status=bad_status, artifacts=[("a.txt", "/tmp/a.txt")]))):
+                res = await agy.run_agy("继续")
+                self.assertEqual(res.status, bad_status)
+                self.assertEqual(res.text, "失败提示")
+                self.assertEqual(res.artifacts, [])
+                final.assert_not_awaited()
+        # hasNewTurn=False must not leak raw agy stdout (director/OOC); return fallback card with empty artifacts.
+        with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre)), \
+             mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock(return_value={"ok": True, "hasNewTurn": False})), \
+             mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="内部导演OOC", backend="agy", artifacts=[("x.txt", "/tmp/x.txt")]))) as run:
+            res = await agy.run_agy("OOC")
+            self.assertNotIn("内部导演OOC", res.text)
+            self.assertIn("本轮未能生成有效剧情楼层", res.text)
+            self.assertEqual(res.artifacts, [])
+            run.assert_awaited_once()
+
+    async def test_agy_impl_injects_env_and_reprepare_on_budget_retry(self):
+        self.enable()
+        fresh = []
+        async def fake_retry(*args, **kwargs):
+            fresh.append(kwargs["env"].get("TAVERN_DATA_DIR"))
+            return RunResult(text="retry", backend="agy")
+        class Proc:
+            pid = 12
+            def __init__(self, out, err, rc=0):
+                self.out, self.err, self.returncode = out, err, rc
+            async def communicate(self):
+                return self.out, self.err
+        outputs = [Proc(b"", b"Error: exceeds remaining inline media budget (cap 1048576)", rc=1), Proc(b"unexpected", b"")]
+        with mock.patch.object(agy, "ensure_gemini_dir", return_value=str(self.session)), \
+             mock.patch.object(agy, "is_first_message", return_value=False), \
+             mock.patch.object(agy, "sanitize_env", return_value={"NODE_OPTIONS": "--trace-warnings --max-old-space-size=64"}), \
+             mock.patch.object(agy, "mark_initialized"), mock.patch.object(agy, "clear_initialized"), \
+             mock.patch.object(agy, "_run_agy_fresh_session_retry", new=fake_retry), \
+             mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value={"ok": True, "storyKey": "card", "beforeCount": 0, "beforeLastTurnId": ""})) as prepare, \
+             mock.patch.object(agy, "terminate_process", new=mock.AsyncMock()), \
+             mock.patch.object(agy.asyncio, "create_subprocess_exec", new=mock.AsyncMock(side_effect=outputs)) as create, \
+             mock.patch.object(agy.asyncio, "to_thread", new=mock.AsyncMock(return_value=[])):
+            res = await agy._run_agy_impl("继续", rp_data_dir=str(self.data))
+            self.assertEqual(res.text, "retry")
+            env = create.await_args.kwargs["env"]
+            self.assertEqual(env["TAVERN_DATA_DIR"], str(self.data))
+            self.assertEqual(env["NODE_OPTIONS"], "--trace-warnings --max-old-space-size=64")
+            self.assertNotIn("--max-old-space-size=128", env["NODE_OPTIONS"])
+            prepare.assert_awaited_once_with(str(self.session), first_agy_turn=True)
+            self.assertEqual(fresh, [str(self.data)])
+
+    async def test_agy_budget_retry_prepare_failure_branches_match_run_agy(self):
+        self.enable()
+        budget = b"Error: exceeds remaining inline media budget (cap 1048576)"
+        class Proc:
+            def __init__(self, out, err, rc=1):
+                self.out, self.err, self.returncode, self.pid = out, err, rc, 31
+            async def communicate(self):
+                return self.out, self.err
+        async def case(spawn_plan, prepare_code, *, claude=False, fallback=None):
+            prefs.update_active_prefs(model="claude-opus-5-5-medium" if claude else "", effort="high" if claude else "")
+            prepare = mock.AsyncMock(return_value={"ok": False, "code": prepare_code})
+            with mock.patch.object(agy, "ensure_gemini_dir", return_value=str(self.session)), \
+                 mock.patch.object(agy, "is_first_message", return_value=False), \
+                 mock.patch.object(agy, "sanitize_env", return_value={}), \
+                 mock.patch.object(agy, "mark_initialized"), mock.patch.object(agy, "clear_initialized"), \
+                 mock.patch.object(agy, "_run_agy_fresh_session_retry", new=mock.AsyncMock()) as fresh, \
+                 mock.patch.object(agy, "_run_agy_default_model_fallback", new=mock.AsyncMock(return_value=fallback)), \
+                 mock.patch.object(tavern_rp, "prepare_rp_turn", new=prepare), \
+                 mock.patch.object(agy, "terminate_process", new=mock.AsyncMock()), \
+                 mock.patch.object(agy.asyncio, "to_thread", new=mock.AsyncMock(return_value=[])), \
+                 mock.patch.object(agy.asyncio, "create_subprocess_exec", new=mock.AsyncMock(side_effect=spawn_plan)):
+                res = await agy._run_agy_impl("继续", rp_data_dir=str(self.data))
+            prepare.assert_awaited_once_with(str(self.session), first_agy_turn=True)
+            fresh.assert_not_awaited()
+            return res
+        quota_fallback_failure = await case(
+            [Proc(b"", budget)], "BRIDGE_ERROR", claude=True,
+            fallback=RunResult(text="fallback", status=RunStatus.ERROR, raw_error=budget.decode()),
+        )
+        self.assertIn("酒馆准备未完成", quota_fallback_failure.text)
+        self.assertNotIn("尚未选择角色卡", quota_fallback_failure.text)
+        self.assertEqual(quota_fallback_failure.status, RunStatus.ERROR)
+        main_failure = await case([Proc(b"", budget)], "BRIDGE_ERROR")
+        self.assertIn("酒馆准备未完成", main_failure.text)
+        self.assertNotIn("尚未选择角色卡", main_failure.text)
+        main_no_card = await case([Proc(b"", budget)], "NO_ACTIVE_CARD")
+        self.assertIn("尚未选择角色卡", main_no_card.text)
+        self.assertEqual(main_no_card.status, RunStatus.OK)
+        retry_failure = await case([Proc(b"", b"timeout waiting for cascade"), Proc(b"", budget)], "BRIDGE_ERROR")
+        self.assertIn("酒馆准备未完成", retry_failure.text)
+        self.assertNotIn("尚未选择角色卡", retry_failure.text)
+
+
+    def test_pyproject_includes_tavern_bridge_cli_package_data(self):
+        pyproject = Path(tavern_rp.__file__).resolve().parent.parent / "pyproject.toml"
+        parsed = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        pkg_data = parsed.get("tool", {}).get("setuptools", {}).get("package-data", {})
+        self.assertIn("tavern_bridge_cli.mjs", pkg_data.get("wechatbridge", []))
+
+    async def test_media_size_limits_heap_cap_and_slash_text_limit(self):
+        big_png = self.root / "big.png"
+        big_png.write_bytes(b"x")
+        big_json = self.root / "big.json"
+        big_json.write_text("{}")
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call, \
+             mock.patch.object(tavern_rp.os.path, "getsize", return_value=11 * 1024 * 1024):
+            png_reply = await tavern_rp.try_handle_rp_media(
+                str(big_png), file_name="big.png", kind="file", caption="", session_dir=str(self.session))
+            self.assertIn("10MB", png_reply)
+            json_reply = await tavern_rp.try_handle_rp_media(
+                str(big_json), file_name="big.json", kind="file", caption="", session_dir=str(self.session))
+            self.assertIn("5MB", json_reply)
+            call.assert_not_awaited()
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call:
+            too_long = await tavern_rp.handle_rp_slash_command("/card " + "a" * (65 * 1024), str(self.session))
+            self.assertIn("64KB", too_long)
+            call.assert_not_awaited()
+        class OkProc:
+            pid = 99
+            returncode = 0
+            async def communicate(self):
+                return b'{"ok": true}', b""
+        with mock.patch.object(tavern_rp.asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=OkProc())) as create:
+            await tavern_rp.call_tavern("import-card", "--file", str(big_png), session_dir=str(self.session))
+            self.assertIn("--max-old-space-size=256", create.await_args.kwargs["env"]["NODE_OPTIONS"])
+            await tavern_rp.call_tavern("status", session_dir=str(self.session))
+            self.assertIn("--max-old-space-size=128", create.await_args.kwargs["env"]["NODE_OPTIONS"])
+
+    async def test_agy_rp_preserves_notices_refreshes_pre_injects_node_opts_and_redacts_audit(self):
+        self.enable()
+        pre_initial = {"ok": True, "storyKey": "card", "beforeCount": 1, "beforeLastTurnId": "t1"}
+        pre_refreshed = {"ok": True, "storyKey": "card", "beforeCount": 3, "beforeLastTurnId": "t3"}
+        async def fake_impl(prompt, timeout=None, *, rp_data_dir="", session_dir="", rp_pre_state=None, rp_notices=None):
+            rp_pre_state.clear()
+            rp_pre_state.update(pre_refreshed)
+            rp_notices.append("⚠ 降级提示")
+            return RunResult(text="raw", backend="agy", status=RunStatus.OK, artifacts=[("a.txt", "/tmp/a.txt")])
+        with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre_initial)), \
+             mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock(return_value={"ok": True, "hasNewTurn": True, "formattedText": "新楼层"})) as final, \
+             mock.patch.object(agy, "_run_agy_impl", side_effect=fake_impl):
+            res = await agy.run_agy("继续")
+            self.assertIn("⚠ 降级提示", res.text)
+            self.assertIn("新楼层", res.text)
+            self.assertEqual(res.artifacts, [])
+            final.assert_awaited_once_with(str(self.session), "card", 3, "t3")
+        class OkProc:
+            pid = 77
+            returncode = 0
+            async def communicate(self):
+                return b"ok", b""
+        with mock.patch.object(agy, "ensure_gemini_dir", return_value=str(self.session)), \
+             mock.patch.object(agy, "is_first_message", return_value=True), \
+             mock.patch.object(agy, "sanitize_env", return_value={}), \
+             mock.patch.object(agy, "mark_initialized"), \
+             mock.patch.object(agy.asyncio, "to_thread", new=mock.AsyncMock(return_value=[])), \
+             mock.patch.object(agy.asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=OkProc())) as create, \
+             self.assertLogs(agy.logger, level="INFO") as logs:
+            await agy._run_agy_impl("私密RP台词SECRET_TEXT", rp_data_dir=str(self.data), session_dir=str(self.session))
+            self.assertIn("--max-old-space-size=192", create.await_args.kwargs["env"]["NODE_OPTIONS"])
+            joined = "\n".join(logs.output)
+            self.assertIn("rp_prompt_len=", joined)
+            self.assertNotIn("SECRET_TEXT", joined)
+
+    async def test_rp_blocks_agent_planning_persona_clears_pending_and_cleans_stale_rp_mode(self):
+        import types, sys
+        self.enable()
+        fake_main = types.SimpleNamespace(pending_confirm=object(), get_session_dir=lambda: str(self.session))
+        with mock.patch.dict(sys.modules, {"wechatbridge.main": fake_main}):
+            for cmd in ("/agent helper hi", "/planning on", "/persona show"):
+                res = await slash_meta._handle_slash(None, cmd, "ctx")
+                self.assertIn("角色扮演模式下不可使用", res)
+            with mock.patch.object(config.config, "memory_enabled", False), \
+                 mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"), \
+                 mock.patch.object(agy, "handle_slash_command", new=mock.AsyncMock(return_value=agy._cmd_help())):
+                rp_help = await slash_meta._handle_slash(None, "/help", "ctx")
+                self.assertNotIn("/planning", rp_help)
+                self.assertNotIn("**工具**", rp_help)
+                self.assertNotIn("**人格**", rp_help)
+                self.assertIn("**酒馆角色扮演", rp_help)
+            with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True})):
+                await slash_meta._handle_slash(None, "/rp off", "ctx")
+            self.assertIsNone(fake_main.pending_confirm)
+            # Stale rp_mode=True when backend != agy must still be cleanable via /rp off.
+            prefs.update_active_prefs(backend="grok", rp_mode=True)
+            fake_main.pending_confirm = object()
+            with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True})) as off_call:
+                res = await slash_meta._handle_slash(None, "/rp off", "ctx")
+                self.assertIn("已关闭", res)
+                off_call.assert_awaited_once()
+            self.assertFalse(prefs.load_prefs()["rp_mode"])
+            self.assertIsNone(fake_main.pending_confirm)
+
+class TavernRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.session = self.root / "session"
+        self.session.mkdir()
+        self.plugin = self.root / "plugin"
+        self.plugin.mkdir()
+        (self.plugin / "dist").mkdir()
+        (self.plugin / "plugin.json").write_text("host")
+        (self.plugin / "sidecars").mkdir()
+        (self.plugin / "sidecars" / "secret").write_text("host")
+        self.env = mock.patch.dict(os.environ, {"WECHATBRIDGE_TAVERN_PLUGIN_ROOT": str(self.plugin), "WECHATBRIDGE_TAVERN_DATA_DIR": str(self.root / "data")})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    async def test_mount_skips_sidecars_aligns_data_and_never_deletes_host(self):
+        tavern_rp.ensure_tavern_runtime(str(self.session), True)
+        wrapper = self.session / ".gemini/config/plugins/tavern-in-agy"
+        self.assertTrue((wrapper / "plugin.json").is_symlink())
+        self.assertFalse((wrapper / "sidecars").exists())
+        self.assertEqual((wrapper / "plugin.json").read_text(), "host")
+        self.assertEqual((self.plugin / "plugin.json").read_text(), "host")
+        alias = self.session / ".gemini/antigravity-cli/plugin_data/tavern-in-agy"
+        self.assertEqual(os.path.realpath(alias), os.path.realpath(self.root / "data"))
+        cfg = json.loads((self.session / ".gemini/config/config.json").read_text())
+        self.assertEqual(cfg["plugins"]["tavern-in-agy"]["enabled"], True)
+        (wrapper / ".runtime-data-dir").write_text("private pointer")
+        (wrapper / "unknown-user-file").write_text("preserve")
+        tavern_rp.ensure_tavern_runtime(str(self.session), False)
+        self.assertFalse((wrapper / "plugin.json").exists())
+        self.assertFalse((wrapper / ".runtime-data-dir").exists())
+        self.assertTrue((wrapper / "unknown-user-file").exists())
+        self.assertTrue((self.plugin / "plugin.json").is_file())
+        self.assertEqual((self.plugin / "sidecars" / "secret").read_text(), "host")
+        self.assertTrue(alias.is_symlink())
+        self.assertTrue((self.root / "data").is_dir())
+        cfg = json.loads((self.session / ".gemini/config/config.json").read_text())
+        self.assertEqual(cfg["plugins"]["tavern-in-agy"]["enabled"], False)
+
+    async def test_off_never_writes_config_without_tavern_plugin(self):
+        cfg = self.session / ".gemini/config/config.json"
+        cfg.parent.mkdir(parents=True)
+        original = json.dumps({"plugins": {"swarm": {"enabled": True}}}, indent=2)
+        cfg.write_text(original)
+        os.utime(cfg, (1700000000, 1700000000))
+        before = cfg.stat()
+        tavern_rp.ensure_tavern_runtime(str(self.session), False)
+        after = cfg.stat()
+        self.assertEqual(cfg.read_text(), original)
+        self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+
+    async def test_links_and_config_refuse_escape_and_preserve_other_plugins(self):
+        cfg = self.session / ".gemini/config/config.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"plugins": {"swarm": {"enabled": True}}}))
+        tavern_rp.ensure_tavern_runtime(str(self.session), True)
+        parsed = json.loads(cfg.read_text())
+        self.assertEqual(parsed["plugins"]["swarm"], {"enabled": True})
+        (self.session / ".gemini/config/plugins/tavern-in-agy/plugin.json").unlink()
+        (self.session / ".gemini/config/plugins/tavern-in-agy/plugin.json").write_text("local")
+        with self.assertRaises(ValueError):
+            tavern_rp.ensure_tavern_runtime(str(self.session), True)
+        self.assertEqual((self.plugin / "plugin.json").read_text(), "host")
+        other = self.root / "elsewhere"
+        other.mkdir()
+        (other / "plugin.json").write_text("elsewhere")
+        (self.session / ".gemini/config/plugins/tavern-in-agy/plugin.json").unlink()
+        (self.session / ".gemini/config/plugins/tavern-in-agy/plugin.json").symlink_to(other / "plugin.json")
+        tavern_rp.ensure_tavern_runtime(str(self.session), False)
+        self.assertEqual((other / "plugin.json").read_text(), "elsewhere")
+        self.assertEqual(tavern_rp.with_node_heap_cap("--trace --max-old-space-size=64"), "--trace --max-old-space-size=128")
+
+
+class TavernMessageTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_asset_media_confirmations_and_unsupported_preserve_marker(self):
+        marker = self.session / ".initialized.agy"
+        cases = (
+            ({"ok": True, "assetType": "preset", "presetName": "多段测试", "promptCount": 2},
+             ("预设已导入并激活", "多段测试", "2", "/preset")),
+            ({"ok": True, "assetType": "lorebook", "lorebookName": "外部设定", "entryCount": 3, "activeCount": 1},
+             ("世界书已导入并启用", "外部设定", "3", "/lorebook")),
+            ({"ok": True, "assetType": "regex", "names": ["清理标签"], "importedCount": 1, "totalCount": 2},
+             ("正则脚本已导入", "清理标签", "1", "2", "/regex")),
+            ({"ok": False, "code": "UNSUPPORTED_JSON", "message": "/private/secret stack"},
+             ("未能识别", "角色卡", "预设", "世界书", "正则", "第三方 ST 插件")),
+        )
+        for response, snippets in cases:
+            with self.subTest(asset=response.get("assetType", "unsupported")):
+                marker.write_text("initialized")
+                with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value=response)) as call:
+                    reply = await tavern_rp.try_handle_rp_media(
+                        str(self.root / "asset.json"), file_name="asset.json", kind="file",
+                        caption="", session_dir=str(self.session))
+                    call.assert_awaited_once_with("import-card", "--file", str(self.root / "asset.json"),
+                                                 "--name", "asset.json", "--kind", "file", session_dir=str(self.session))
+                self.assertEqual(marker.exists(), not response["ok"])
+                for snippet in snippets:
+                    self.assertIn(snippet, reply)
+                self.assertNotIn("/private", reply)
+                self.assertNotIn("stack", reply)
+                self.assertNotIn(str(self.root), reply)
+
+    async def test_rp_media_png_json_compressed_and_invalid(self):
+        from wechatbridge import message_flow
+        from wechatbridge.media import MediaItem
+        png = self.root / "card.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\ncard")
+        jpg = self.root / "compressed.jpg"
+        jpg.write_bytes(b"\xff\xd8\xff\xe0jpeg")
+        card_json = self.root / "card.json"
+        card_json.write_text('{"spec":"chara_card_v2"}')
+        plain_json = self.root / "plain.json"
+        plain_json.write_text('{"hello":"world"}')
+        self.enable()
+        gate = mock.AsyncMock(return_value=("正常", []))
+        send = mock.AsyncMock(return_value=True)
+        async def fake_flush(*args, **kwargs):
+            return None
+        async def fake_notify(fn, user):
+            return None
+        def fake_attr(name, default=None):
+            return {
+                "send_to_user": send,
+                "gate_and_run": gate,
+                "get_session_dir": lambda: str(self.session),
+                "flush_pending_replies": fake_flush,
+                "maybe_notify_admin": fake_notify,
+                "prepare_media_validation": lambda kind, media: None,
+                "send_succeeded": lambda r: True,
+                "_sanitize_prompt_at_paths": lambda t, s, extra_roots=None: t,
+                "_sanitize_display_filename": lambda s: s,
+                "_run_llm_with_guard": mock.AsyncMock(return_value=("正常", [])),
+            }.get(name, default)
+        with mock.patch.object(message_flow, "_main_attr", side_effect=fake_attr), \
+             mock.patch.object(message_flow.inbound_media, "resolve_authorized_add_dirs", return_value=[]), \
+             mock.patch.object(message_flow, "_record_source_msg_ids"), \
+             mock.patch.object(message_flow, "_record_media"), \
+             mock.patch.object(message_flow, "_record_inbound_ref_ids"):
+            responses = {
+                str(png): {"ok": True, "assetType": "card", "cardName": "PNG角色", "greetingPreview": "你好"},
+                str(card_json): {"ok": True, "assetType": "card", "cardName": "JSON角色", "greetingPreview": "欢迎"},
+                str(jpg): {"ok": False, "code": "WECHAT_IMAGE_COMPRESSED"},
+                str(plain_json): {"ok": False, "code": "UNSUPPORTED_JSON"},
+            }
+            async def fake_call(cmd, *args, session_dir=""):
+                self.assertEqual(cmd, "import-card")
+                file_arg = args[args.index("--file") + 1]
+                return responses[file_arg]
+            for path, name, kind, caption in (
+                (png, "card.png", "file", ""), (card_json, "card.json", "file", ""),
+                (jpg, "", "image", ""), (plain_json, "plain.json", "file", ""),
+            ):
+                self.enable()
+                gate.reset_mock()
+                send.reset_mock()
+                media = MediaItem(kind=kind, local_path=str(path))
+                dl = mock.AsyncMock(return_value=(str(path), path.stat().st_size, path.suffix[1:], media))
+                msg = {"from_user_id": "u", "context_token": "ctx", "item_list": []}
+                with mock.patch.object(tavern_rp, "call_tavern", side_effect=fake_call), \
+                     mock.patch.object(message_flow.inbound_media, "download_and_save_media", new=dl), \
+                     mock.patch.object(message_flow, "_extract_msg_parts", return_value=(
+                         caption, None, None, name, "", False, "", 1, 1, 0, "", None, 0, None, False,
+                         kind, {"aes_key": "fixture"} if kind == "image" else None,
+                     )):
+                    await message_flow._process_message_body_inner(None, msg)
+                gate.assert_not_awaited()
+                sent_text = send.await_args.args[1]
+                if path == png:
+                    self.assertIn("角色卡已导入并激活", sent_text)
+                    self.assertIn("PNG角色", sent_text)
+                elif path == card_json:
+                    self.assertIn("角色卡已导入并激活", sent_text)
+                    self.assertIn("JSON角色", sent_text)
+                elif path == jpg:
+                    self.assertIn("压缩", sent_text)
+                else:
+                    self.assertIn("未能识别", sent_text)
+                self.assertNotIn(str(self.root), sent_text)
+            self.assertFalse((self.session / ".initialized.agy").exists())
+            with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "cardName": "卡", "greetingPreview": "开场"})):
+                imported = await tavern_rp.try_handle_rp_media(str(png), file_name="card.png", kind="file", caption="", session_dir=str(self.session))
+                self.assertIn("卡", imported)
+                self.assertFalse((self.session / ".initialized.agy").exists())
+                self.assertFalse(gate.await_count)
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": False, "code": "WECHAT_IMAGE_COMPRESSED"})) as call:
+            guide = await tavern_rp.try_handle_rp_media(str(jpg), file_name="", kind="image", caption="", session_dir=str(self.session))
+            self.assertIn("压缩", guide)
+            self.assertIn("＋ → 文件", guide)
+            call.assert_awaited_once()
+
+
+    async def test_rp_media_single_and_batch_in_reply_phase_caption_and_ref_isolation(self):
+        from wechatbridge import message_flow
+        import types
+        self.enable()
+        # RP mode skips ref_index recording.
+        with mock.patch("wechatbridge.ref_index.record_ref_messages", side_effect=AssertionError("ref_index touched")):
+            message_flow._record_inbound_ref_ids({"msg_id": "1"}, ("私密台词", None, None, "", "", False))
+        # Image with caption and WECHAT_IMAGE_COMPRESSED returns None (pass-through for vision).
+        jpg = self.root / "photo.jpg"
+        jpg.write_bytes(b"\xff\xd8\xff\xe0jpeg")
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": False, "code": "WECHAT_IMAGE_COMPRESSED"})):
+            self.assertIsNone(await tavern_rp.try_handle_rp_media(
+                str(jpg), file_name="", kind="image", caption="看看这张图", session_dir=str(self.session)))
+        # Single message: file import with caption sets in_reply_phase and forwards caption to _gate_and_run.
+        card = self.root / "c.json"
+        card.write_text('{"spec":"chara_card_v2","data":{"name":"角色","description":"d"}}')
+        active_run = types.SimpleNamespace(in_reply_phase=False)
+        gate = mock.AsyncMock(return_value=("开场回复", []))
+        send = mock.AsyncMock(return_value=True)
+        async def noop(*a, **kw):
+            return None
+        def fake_attr(name, default=None):
+            return {
+                "send_to_user": send,
+                "gate_and_run": gate,
+                "get_session_dir": lambda: str(self.session),
+                "flush_pending_replies": noop,
+                "maybe_notify_admin": noop,
+                "prepare_media_validation": lambda kind, media: None,
+                "send_succeeded": lambda r: True,
+                "_sanitize_prompt_at_paths": lambda t, s, extra_roots=None: t,
+                "_sanitize_display_filename": lambda s: s,
+                "_active_run": active_run,
+            }.get(name, default)
+        media = MediaItem(kind="file", local_path=str(card))
+        dl = mock.AsyncMock(return_value=(str(card), card.stat().st_size, "json", media))
+        msg = {"from_user_id": "u", "context_token": "ctx", "item_list": []}
+        with mock.patch.object(message_flow, "_main_attr", side_effect=fake_attr), \
+             mock.patch.object(message_flow.inbound_media, "resolve_authorized_add_dirs", return_value=[]), \
+             mock.patch.object(message_flow.inbound_media, "download_and_save_media", new=dl), \
+             mock.patch.object(message_flow, "_record_source_msg_ids"), \
+             mock.patch.object(message_flow, "_record_media"), \
+             mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "assetType": "card", "cardName": "角色", "greetingPreview": "hi"})), \
+             mock.patch.object(message_flow, "_extract_msg_parts", return_value=(
+                 "直接开聊", None, None, "c.json", "", False, "", 1, 0, 1, "", None, 0, None, False, "file", None,
+             )):
+            await message_flow._process_message_body_inner(None, msg)
+        self.assertTrue(active_run.in_reply_phase)
+        gate.assert_awaited_once()
+        self.assertIn("直接开聊", gate.await_args.args[3])
+        self.assertNotIn("@" + str(card), gate.await_args.args[3])
+
+class TavernNodeTests(unittest.IsolatedAsyncioTestCase):
+    """Run real Node with isolated fixture ESM adapters; no installed Tavern or network needed."""
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.plugin = self.root / "plugin"
+        self.session = self.root / "session"
+        self.session.mkdir()
+        self.data = self.root / "data"
+        dist = self.plugin / "dist"
+        (dist / "core").mkdir(parents=True)
+        (dist / "agy").mkdir()
+        (self.plugin / "plugin.json").write_text("{}")
+        # Adapters implement the tested protocol's real persistence shapes, but are NOT upstream modules.
+        (dist / "core/storage.js").write_text('''
+import fs from 'node:fs'; import path from 'node:path';
+export class TavernStorage {
+  constructor(dir) { this.rootDir = dir; fs.mkdirSync(dir, {recursive:true}); }
+  file(n) { return path.join(this.rootDir, n); }
+  read(n, d) { try { return JSON.parse(fs.readFileSync(this.file(n), 'utf8')); } catch { return d; } }
+  write(n, v) { fs.mkdirSync(path.dirname(this.file(n)), {recursive:true}); fs.writeFileSync(this.file(n), JSON.stringify(v)); }
+  getConfig() { return { enabled:false, activeCardId:null, activeChatSlots:{}, activeGreetingIndices:{}, activeLorebookIds:[], userName:'用户', imBridge:{outputFormat:{mode:'clean'}}, ...this.read('config.json', {}) }; }
+  saveConfig(p) { const c = {...this.getConfig(), ...p}; this.write('config.json', c); return c; }
+  getSession(id) { return {conversationId:id, statData:{}, state:{}, ...this.read('sessions/'+id+'.json', {})}; }
+  saveSession(s) { this.write('sessions/'+s.conversationId+'.json', s); return s; }
+  getCard(id) { return this.read('cards/'+id+'.json', null); }
+  saveCard(c) { fs.mkdirSync(this.file('cards'), {recursive:true}); this.write('cards/'+c.id+'.json', c); return c; }
+  listCards() { try { return fs.readdirSync(this.file('cards')).map(f => this.read('cards/'+f)); } catch { return []; } }
+  getPreset(id) { return this.read('presets/'+id+'.json', null); }
+  savePreset(p) { this.write('presets/'+p.id+'.json', p); }
+  listPresets() { try { return fs.readdirSync(this.file('presets')).map(f => this.read('presets/'+f)); } catch { return []; } }
+  deletePreset(id) { fs.unlinkSync(this.file('presets/'+id+'.json')); }
+  getLorebook(id) { return this.read('lorebooks/'+id+'.json', null); }
+  saveLorebook(b) { this.write('lorebooks/'+b.id+'.json', b); }
+  listLorebooks() { try { return fs.readdirSync(this.file('lorebooks')).map(f => this.read('lorebooks/'+f)); } catch { return []; } }
+  deleteLorebook(id) { fs.unlinkSync(this.file('lorebooks/'+id+'.json')); }
+  getGlobalRegexScripts() { return this.read('regex.json', []); }
+  saveGlobalRegexScripts(s) { this.write('regex.json', s); }
+  getImSecrets() { return {telegramBotToken:'disk-secret-must-not-use'}; }
+  getImRuntime() { return {}; }
+  updateImRuntime(u) { return u({}); }
+  setPendingFork(f) { this.write('pending-fork.json', f); }
+  consumePendingFork() { const p=this.file('pending-fork.json'); if(fs.existsSync(p))fs.unlinkSync(p); }
+}
+''')
+        (dist / "core/story-log.js").write_text('''
+import fs from 'node:fs'; import path from 'node:path';
+export function resolveStoryKey(cardId, slotId='default') { return slotId === 'default' ? cardId : cardId + '__slot_' + slotId; }
+export class StoryLogStore {
+  constructor(dir) { this.dir = path.join(dir, 'stories'); fs.mkdirSync(this.dir, {recursive:true}); }
+  p(k) { return path.join(this.dir, k.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_') + '.jsonl'); }
+  readTurns(k) { try { return fs.readFileSync(this.p(k), 'utf8').split('\\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } }
+  createSlot(cardId) { const slotId=String(Date.now()); const storyKey=resolveStoryKey(cardId,slotId); fs.writeFileSync(this.p(storyKey),''); return {slotId, storyKey}; }
+  listSlots(cardId, activeSlotId='default') { return [{slotId:'default', storyKey:resolveStoryKey(cardId), label:'存档 1'}]; }
+}
+''')
+        (dist / "core/types.js").write_text("export function createDefaultState() { return {location:'', timeOfDay:'', mood:'', outfit:'', affection:0}; }")
+        (dist / "core/mvu-engine.js").write_text('''
+export function extractInitVarFromLorebooks() { return {hp:1}; }
+export function extractInitVarFromText() { return {hp:2}; }
+export function mergeInitVarDefaults(a,b) { return {...a,...b}; }
+export function applyMvuUpdates(a) { return {statData:a}; }
+''')
+        (dist / "core/card-parser.js").write_text('''
+export function parseCharacterCardJson(raw, opts) {
+  const d = raw.data || raw;
+  return { id:'id-' + d.name, name:d.name || opts.fallbackName, firstMessage:d.first_mes || '', embeddedLorebook:d.character_book, alternateGreetings:[], regexScripts:[] };
+}
+export function parseCharacterCardPng(bytes, name) {
+  let off = 8, meta = {};
+  while (off + 12 <= bytes.length) {
+    const len = bytes.readUInt32BE(off);
+    const end = off + 8 + len;
+    if (end + 4 > bytes.length) break;
+    if (bytes.toString('ascii', off + 4, off + 8) === 'tEXt') {
+      const data = bytes.subarray(off + 8, end);
+      const nul = data.indexOf(0);
+      const key = data.toString('latin1', 0, nul).toLowerCase();
+      if (nul > 0 && (key === 'chara' || key === 'ccv3')) meta[key] = data.toString('latin1', nul + 1);
+    }
+    off = end + 4;
+  }
+  const raw = meta.ccv3 ?? meta.chara;
+  return parseCharacterCardJson(JSON.parse(Buffer.from(raw, 'base64').toString('utf8')), {fallbackName:name});
+}
+''')
+        (dist / "core/preset-parser.js").write_text('''
+export function parsePresetJson(raw, opts) {
+  if (arguments.length !== 2 || typeof opts?.name !== 'string') throw new Error('preset signature mismatch');
+  if (raw?.broken) throw new Error('broken preset');
+  return {id:'preset-' + (raw.name || opts.name), name:raw.name || opts.name, prompts:raw.prompts};
+}
+''')
+        (dist / "core/lorebook-engine.js").write_text('''
+export function parseLorebookJson(raw, fallbackName='Imported Lorebook', id) {
+  if (arguments.length !== 2 || typeof fallbackName !== 'string') throw new Error('lorebook signature mismatch');
+  if (raw?.broken) throw new Error('broken lorebook');
+  return {id:id || 'book-' + (raw.name || fallbackName), name:raw.name || fallbackName, entries:Object.values(raw.entries)};
+}
+''')
+        (dist / "core/regex-parser.js").write_text('''
+export function isRegexImportJson(raw) {
+  return !!raw && (Array.isArray(raw) ? raw.some(s => s?.scriptName && s?.findRegex) :
+    !!(raw.scriptName && raw.findRegex) || Array.isArray(raw.scripts));
+}
+export function parseRegexImportJson(raw) {
+  if (raw?.broken) throw new Error('broken regex');
+  return (Array.isArray(raw) ? raw : raw.scripts || [raw]).map(s => ({...s, id:s.id || 'regex-' + s.scriptName}));
+}
+''')
+        (dist / "core/im-formatter.js").write_text('''
+export function stripHtmlWidgetsFromText(s) { return s.replace(/<script>[\\s\\S]*?<\\/script>/g, '').trim(); }
+export function stripCustomXmlTags(s) { return s.replace(/<(status|state|summary|meta)>[\\s\\S]*?<\\/\\1>/g, '').replace(/<[^>]+>/g, '').trim(); }
+export function formatImTurnOutput({turn, charName}) { return { text:'✦ ' + charName + ' · 第 #' + turn.index + ' 楼\\n' + turn.narrative }; }
+''')
+        (dist / "core/writer-lease.js").write_text("export function clearAllLeases(s) { s.writerLease = undefined; }")
+        (dist / "core/story-turn-handoff.js").write_text("export function clearTurnHandoff(s) { s.handoffCleared = true; } export function clearPlotHandoff() {}")
+        (dist / "agy/im-commands.js").write_text('''
+import fs from 'node:fs';
+export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
+  console.log('noisy upstream log must go to stderr');
+  const imCfg = storage.getConfig().imBridge;
+  if (imCfg?.telegram?.apiBaseUrl !== 'https://api.telegram.org') {
+    return true;
+  }
+  if (msg.text.startsWith('/rollback')) {
+    const cfg = storage.getConfig();
+    const safe = String(cfg.activeCardId).replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+    const p = storage.rootDir + '/stories/' + safe + '.jsonl';
+    const lines = fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\\n').filter(Boolean) : [];
+    if (!lines.length) {
+      await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'暂无可撤回楼层'})});
+      return true;
+    }
+    lines.pop();
+    fs.writeFileSync(p, lines.length ? lines.join('\\n') + '\\n' : '');
+    await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'已撤回'})});
+    return true;
+  }
+  if (msg.text.startsWith('/last')) {
+    const cfg = storage.getConfig();
+    const safe = String(cfg.activeCardId).replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+    const p = storage.rootDir + '/stories/' + safe + '.jsonl';
+    const turn = fs.readFileSync(p, 'utf8').trim().split('\\n').map(l => JSON.parse(l)).at(-1);
+    const res = await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'#last '+turn.narrative})});
+    await res.json();
+    storage.updateImRuntime(() => ({received:true}));
+    return true;
+  }
+  if (msg.text.startsWith('/cards')) {
+    await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'cards:' + storage.listCards().map(c=>c.name).join(',')})});
+    return true;
+  }
+  if (msg.text.startsWith('/card ')) {
+    const current = storage.getConfig().activeCardId;
+    const target = storage.listCards().find(c => c.id !== current) || storage.listCards()[0];
+    storage.saveConfig({activeCardId:target.id});
+    await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'switched'})});
+    return true;
+  }
+  if (msg.text.startsWith('/format')) {
+    const cfg = storage.getConfig();
+    const updated = { ...cfg.imBridge, outputFormat: { ...(cfg.imBridge?.outputFormat || {}), mode: 'fancy' } };
+    storage.saveConfig({ imBridge: updated });
+    await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'format:' + updated.outputFormat.mode})});
+    return true;
+  }
+  return false;
+}
+''')
+        env = os.environ.copy()
+        env.update(HOME=str(self.session), TAVERN_DATA_DIR=str(self.data),
+                   WECHATBRIDGE_TAVERN_PLUGIN_ROOT=str(self.plugin))
+        env.pop("NODE_OPTIONS", None)
+        self.env = env
+
+    async def cli(self, *args):
+        proc = await asyncio.create_subprocess_exec(
+            tavern_rp.resolve_node_bin(), str(Path(tavern_rp.__file__).with_name("tavern_bridge_cli.mjs")), *args,
+            env=self.env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await proc.communicate()
+        self.assertEqual(proc.returncode, 0, err)
+        return json.loads(out)
+
+    def card_json(self):
+        p = self.root / "fixture-card.json"
+        p.write_text('{"spec":"chara_card_v2","data":{"name":"星辰老板","description":"经营酒馆","first_mes":"欢迎<script>bad</script><status>open</status>"},"prompts":[{"content":"must remain card"}],"entries":{"0":{"content":"must remain card"}}}')
+        return p
+
+    async def test_node_protocol_status_import_png_jpeg_reject_and_rp_toggle(self):
+        p = self.card_json()
+        # Read-only status on missing root does not create an empty data tree.
+        status = await self.cli("status")
+        self.assertEqual(status["cardCount"], 0)
+        self.assertFalse(self.data.exists())
+        compressed = self.root / "compressed.jpg"
+        compressed.write_bytes(b"\xff\xd8\xff\xe0fake")
+        result = await self.cli("import-card", "--file", str(compressed), "--name", "", "--kind", "image")
+        self.assertEqual(result["code"], "WECHAT_IMAGE_COMPRESSED")
+        ordinary = self.root / "ordinary.json"
+        ordinary.write_text('{"spec":"chara_card_v2","data":{"name":"普通 JSON"}}')
+        self.assertEqual((await self.cli("import-card", "--file", str(ordinary), "--name", "ordinary.json", "--kind", "file"))["code"], "UNSUPPORTED_JSON")
+        malformed = self.root / "malformed.json"
+        malformed.write_text("{")
+        self.assertEqual((await self.cli("import-card", "--file", str(malformed), "--name", "malformed.json", "--kind", "file"))["code"], "INVALID_JSON")
+        # Valid V2 card through JSON path.
+        imported = await self.cli("import-card", "--file", str(p), "--name", "fixture-card.json", "--kind", "file")
+        self.assertTrue(imported["ok"])
+        self.assertEqual(imported["assetType"], "card")
+        self.assertEqual(imported["cardName"], "星辰老板")
+        self.assertEqual(imported["greetingPreview"], "欢迎")
+        cfg = json.loads((self.data / "config.json").read_text())
+        self.assertEqual(cfg["writerLeaseMaxTurns"], 1)
+        # Valid V2 card in a PNG tEXt chunk (PNG magic + minimal chunk, not Pillow output).
+        import base64, struct, zlib
+        payload = json.dumps({"spec": "chara_card_v2", "data": {"name": "PNG角色", "first_mes": "PNG开场"}}).encode()
+        chunk = b"chara\x00" + base64.b64encode(payload)
+        png = self.root / "fixture-card.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(chunk)) + b"tEXt" + chunk + struct.pack(">I", zlib.crc32(b"tEXt" + chunk)) + b"\x00\x00\x00\x00IEND\xaeB`\x82")
+        png_ok = await self.cli("import-card", "--file", str(png), "--name", "fixture-card.png", "--kind", "file")
+        self.assertTrue(png_ok["ok"])
+        self.assertEqual(png_ok["assetType"], "card")
+        self.assertEqual(png_ok["cardName"], "PNG角色")
+        def png_chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        corrupt_chara = b"chara\x00" + base64.b64encode(b"{not json")
+        v3_payload = json.dumps({"spec": "chara_card_v3", "data": {"name": "V3角色", "first_mes": "V3开场"}}).encode()
+        ccv3_chunk = b"ccv3\x00" + base64.b64encode(v3_payload)
+        dual_png = self.root / "dual.png"
+        dual_png.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"tEXt", corrupt_chara) +
+                             png_chunk(b"tEXt", ccv3_chunk) + b"\x00\x00\x00\x00IEND\xaeB`\x82")
+        dual = await self.cli("import-card", "--file", str(dual_png), "--name", "dual.png", "--kind", "file")
+        self.assertTrue(dual["ok"])
+        self.assertEqual(dual["cardName"], "V3角色")
+        bare_png = self.root / "bare.png"
+        bare_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.assertEqual((await self.cli("import-card", "--file", str(bare_png), "--name", "", "--kind", "image"))["code"], "WECHAT_PNG_STRIPPED")
+        self.assertEqual((await self.cli("import-card", "--file", str(bare_png), "--name", "bare.png", "--kind", "file"))["code"], "PNG_NO_CARD_METADATA")
+        # Separate off/on persists only internal config, never reads disk IM secret.
+        await self.cli("import-card", "--file", str(p), "--name", "fixture-card.json", "--kind", "file")
+        self.assertTrue((await self.cli("rp-off"))["ok"])
+        self.assertFalse(json.loads((self.data / "config.json").read_text())["enabled"])
+        self.assertTrue((await self.cli("rp-on"))["ok"])
+        self.assertFalse((self.data / "im-secrets.json").exists())
+        self.assertEqual((await self.cli("pre-turn", "--first-agy-turn"))["ok"], True)
+
+    async def import_json(self, raw, name="asset.json"):
+        p = self.root / name
+        p.write_text(json.dumps(raw, ensure_ascii=False))
+        return await self.cli("import-card", "--file", str(p), "--name", name, "--kind", "file")
+
+    def disk_state(self):
+        return {str(p.relative_to(self.data)): p.read_bytes() for p in self.data.rglob("*") if p.is_file()}
+
+    def seed_lease(self):
+        session = self.data / "sessions/default.json"
+        session.write_text(json.dumps({"conversationId": "default", "writerLease": {"owner": "old"},
+                                       "activeRpConversationId": "old", "state": {}, "statData": {}}))
+        (self.data / "pending-fork.json").write_text('{"cardId":"stale"}')
+
+    def assert_reset(self):
+        session = json.loads((self.data / "sessions/default.json").read_text())
+        self.assertNotIn("writerLease", session)
+        self.assertNotIn("activeRpConversationId", session)
+        self.assertTrue(session["handoffCleared"])
+        self.assertEqual(json.loads((self.data / "pending-fork.json").read_text())["cardId"], "id-星辰老板")
+
+    async def test_preset_import_activation_and_management(self):
+        await self.cli("import-card", "--file", str(self.card_json()), "--kind", "file")
+        empty = await self.cli("slash", "--text", "/presets")
+        self.assertTrue(empty["handled"])
+        self.assertIn("暂无", empty["replyText"])
+        self.seed_lease()
+        result = await self.import_json({"prompts": [{"content": "system"}, {"content": "user"}],
+                                         "entries": {"0": {"content": "lower priority"}}}, "多段.json")
+        self.assertEqual(result, {"ok": True, "assetType": "preset", "presetId": "preset-多段",
+                                  "presetName": "多段", "promptCount": 2})
+        self.assertEqual(json.loads((self.data / "config.json").read_text())["activePresetId"], result["presetId"])
+        self.assertEqual(len(list((self.data / "presets").glob("*.json"))), 1)
+        self.assertFalse((self.data / "lorebooks").exists())
+        self.assert_reset()
+        listing = await self.cli("slash", "--text", "/presets")
+        self.assertIn("1", listing["replyText"])
+        self.assertIn("多段", listing["replyText"])
+        self.assertIn("✅", listing["replyText"])
+        self.assertFalse(listing["resetAgySession"])
+        for selector in ("off", "1", "none", "多", "clear"):
+            self.seed_lease()
+            changed = await self.cli("slash", "--text", "/preset " + selector)
+            self.assertTrue(changed["handled"])
+            self.assertTrue(changed["resetAgySession"])
+            active = json.loads((self.data / "config.json").read_text())["activePresetId"]
+            self.assertEqual(active, None if selector in ("off", "none", "clear") else result["presetId"])
+            self.assert_reset()
+        before = self.disk_state()
+        for selector in ("", "0", "missing"):
+            rejected = await self.cli("slash", "--text", "/preset " + selector)
+            self.assertTrue(rejected["handled"])
+            self.assertFalse(rejected["resetAgySession"])
+            self.assertEqual(self.disk_state(), before)
+        empty_preset = await self.import_json({"prompts": [], "prompt_order": []}, "空预设.json")
+        self.assertEqual(empty_preset["assetType"], "preset")
+        self.assertEqual(empty_preset["promptCount"], 0)
+
+    async def test_lorebook_import_activation_and_toggle(self):
+        await self.cli("import-card", "--file", str(self.card_json()), "--kind", "file")
+        self.assertIn("暂无", (await self.cli("slash", "--text", "/lorebooks"))["replyText"])
+        self.seed_lease()
+        result = await self.import_json({"name": "外部世界", "entries": {"0": {"uid": 0, "content": "设定", "key": ["城"]}}})
+        self.assertEqual(result, {"ok": True, "assetType": "lorebook", "lorebookId": "book-外部世界",
+                                  "lorebookName": "外部世界", "entryCount": 1, "activeCount": 1})
+        self.assertEqual(json.loads((self.data / "config.json").read_text())["activeLorebookIds"], [result["lorebookId"]])
+        self.assert_reset()
+        # Repeat import with array entries updates the same book without duplicate activation.
+        repeat = await self.import_json({"name": "外部世界", "entries": [{"keys": ["城"], "content": "新设定"}]})
+        self.assertEqual(repeat["activeCount"], 1)
+        self.assertEqual(len(list((self.data / "lorebooks").glob("*.json"))), 1)
+        listing = await self.cli("slash", "--text", "/lorebooks")
+        for snippet in ("1", "外部世界", "词条", "✅"):
+            self.assertIn(snippet, listing["replyText"])
+        self.assertFalse(listing["resetAgySession"])
+        for selector, enabled in (("1", False), ("1", True), ("off", False), ("世界", True),
+                                  ("none", False), ("1", True), ("clear", False)):
+            self.seed_lease()
+            toggle = await self.cli("slash", "--text", "/lorebook " + selector)
+            self.assertTrue(toggle["handled"])
+            self.assertTrue(toggle["resetAgySession"])
+            self.assertEqual(json.loads((self.data / "config.json").read_text())["activeLorebookIds"],
+                             [result["lorebookId"]] if enabled else [])
+            self.assert_reset()
+        before = self.disk_state()
+        missing = await self.cli("slash", "--text", "/lorebook missing")
+        self.assertFalse(missing["resetAgySession"])
+        self.assertEqual(self.disk_state(), before)
+
+    async def test_regex_import_merge_by_id_or_name_and_read_only_list(self):
+        await self.cli("import-card", "--file", str(self.card_json()), "--kind", "file")
+        self.seed_lease()
+        script = {"id": "r1", "scriptName": "清理", "findRegex": "x", "replaceString": "a",
+                  "name": "card overlap", "description": "card", "prompts": [{"content": "preset"}],
+                  "entries": {"0": {"content": "book"}}}
+        result = await self.import_json(script)
+        self.assertEqual(result, {"ok": True, "assetType": "regex", "importedCount": 1, "totalCount": 1, "names": ["清理"]})
+        self.assertEqual(len(list((self.data / "cards").glob("*.json"))), 1)
+        self.assert_reset()
+        for changed in ({**script, "replaceString": "b"}, {**script, "id": "r2", "replaceString": "c"}):
+            merged = await self.import_json([changed, {"id": "r3", "scriptName": "追加", "findRegex": "y"}])
+            self.assertEqual(merged["importedCount"], 2)
+            self.assertEqual(merged["totalCount"], 2)
+            stored = json.loads((self.data / "regex.json").read_text())
+            self.assertEqual([s["scriptName"] for s in stored], ["清理", "追加"])
+            self.assertEqual(stored[0]["replaceString"], changed["replaceString"])
+            self.assertEqual(stored[0]["id"], changed["id"])
+        before = self.disk_state()
+        listing = await self.cli("slash", "--text", "/regex")
+        self.assertTrue(listing["handled"])
+        self.assertFalse(listing["resetAgySession"])
+        for snippet in ("2", "清理", "追加"):
+            self.assertIn(snippet, listing["replyText"])
+        self.assertEqual(self.disk_state(), before)
+
+    async def test_unsupported_json_and_empty_regex_never_pollute_assets(self):
+        await self.cli("import-card", "--file", str(self.card_json()), "--kind", "file")
+        before = self.disk_state()
+        for raw in ({"plugin": "third-party", "settings": {}}, {"prompts": []}, {"entries": {}},
+                    {"entries": [{"setting": True}]}, [], None):
+            result = await self.import_json(raw)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["code"], "UNSUPPORTED_JSON")
+            for snippet in ("角色卡", "预设", "世界书", "正则", "第三方 ST 插件"):
+                self.assertIn(snippet, result["message"])
+            self.assertEqual(self.disk_state(), before)
+        empty = await self.import_json({"scripts": []})
+        self.assertFalse(empty["ok"])
+        self.assertEqual(empty["code"], "INVALID_REGEX")
+        self.assertEqual(self.disk_state(), before)
+
+    async def test_node_slash_capture_pre_and_post_turn_contracts(self):
+        # Empty store must not dispatch the model pre-turn.
+        no_card = await self.cli("pre-turn")
+        self.assertEqual(no_card["code"], "NO_ACTIVE_CARD")
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        # /last returns real dispatch body, not only the acknowledgement URL; runtime is memory-only.
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        self.assertEqual(p["beforeCount"], 0)
+        self.assertFalse((self.data / "im-secrets.json").exists())
+        self.assertFalse((self.data / "im-runtime.json").exists())
+        turns = [{"turnId": "turn-1", "index": 1, "userMessage": "你好", "narrative": "初遇"}]
+        safe_key = __import__("re").sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fa5]", "_", p["storyKey"])
+        (self.data / "stories" / (safe_key + ".jsonl")).write_text(json.dumps(turns[0]) + "\n")
+        post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        self.assertEqual(post["formattedText"], "✦ 星辰老板 · 第 #1 楼\n初遇")
+        last = await self.cli("slash", "--text", "/last")
+        self.assertTrue(last["handled"])
+        self.assertIn("#last 初遇", last["replyText"])
+        cards = await self.cli("slash", "--text", "/cards")
+        self.assertIn("星辰老板", cards["replyText"])
+        cfg_path = self.data / "config.json"
+        cfg_disk = json.loads(cfg_path.read_text())
+        cfg_disk["imBridge"] = {"enabled": False, "provider": "wechat", "outputFormat": {"mode": "clean"}}
+        cfg_path.write_text(json.dumps(cfg_disk))
+        fmt = await self.cli("slash", "--text", "/format")
+        self.assertTrue(fmt["handled"])
+        self.assertEqual(fmt["replyText"], "format:fancy")
+        cfg_after = json.loads(cfg_path.read_text())
+        self.assertIs(cfg_after["imBridge"]["enabled"], False)
+        self.assertEqual(cfg_after["imBridge"]["provider"], "wechat")
+        self.assertEqual(cfg_after["imBridge"]["outputFormat"]["mode"], "fancy")
+        cfg_disk["imBridge"] = {"outputFormat": {"mode": "clean"}}
+        cfg_path.write_text(json.dumps(cfg_disk))
+        await self.cli("slash", "--text", "/format")
+        cfg_absent = json.loads(cfg_path.read_text())
+        self.assertNotIn("enabled", cfg_absent["imBridge"])
+        self.assertNotIn("provider", cfg_absent["imBridge"])
+        second = self.root / "second.json"
+        second.write_text('{"spec":"chara_card_v2","data":{"name":"第二张","description":"x"}}')
+        await self.cli("import-card", "--file", str(second), "--name", "second.json", "--kind", "file")
+        switched = await self.cli("slash", "--text", "/card 1")
+        self.assertTrue(switched["resetAgySession"])
+        self.assertEqual(switched["replyText"], "switched")
+        self.assertEqual((await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "1", "--before-turn-id", "turn-1"))["hasNewTurn"], False)
+
+
+    async def test_node_hardening_stdout_rollback_lease_restore_telegram_url_and_invalid_assets(self):
+        # Seed custom lease limits before rp-on and verify rp-off restores them.
+        self.data.mkdir(parents=True, exist_ok=True)
+        cfg_path = self.data / "config.json"
+        cfg_path.write_text(json.dumps({
+            "writerLeaseMaxTurns": 5,
+            "plannerLeaseMaxTurns": 4,
+            "imBridge": {"enabled": False, "provider": "telegram", "telegram": {"apiBaseUrl": "http://127.0.0.1:9999"}},
+        }))
+        self.assertTrue((await self.cli("rp-on"))["ok"])
+        cfg_on = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg_on["writerLeaseMaxTurns"], 1)
+        self.assertEqual(cfg_on["plannerLeaseMaxTurns"], 1)
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        # Polluted telegram.apiBaseUrl must not block slash capture, and original telegram config stays intact.
+        cards = await self.cli("slash", "--text", "/cards")
+        self.assertTrue(cards["ok"] and cards["handled"])
+        self.assertIn("星辰老板", cards["replyText"])
+        fmt = await self.cli("slash", "--text", "/format")
+        self.assertEqual(fmt["replyText"], "format:fancy")
+        cfg_fmt = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg_fmt["imBridge"]["telegram"]["apiBaseUrl"], "http://127.0.0.1:9999")
+        # /rollback on 0 turns must NOT reset agy session; with 1 turn it MUST reset.
+        rb0 = await self.cli("slash", "--text", "/rollback")
+        self.assertTrue(rb0["handled"])
+        self.assertFalse(rb0["resetAgySession"])
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = __import__("re").sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fa5]", "_", p["storyKey"])
+        (self.data / "stories" / (safe_key + ".jsonl")).write_text(json.dumps({"turnId": "t1", "index": 1, "narrative": "一"}) + "\n")
+        rb1 = await self.cli("slash", "--text", "/rollback")
+        self.assertTrue(rb1["handled"])
+        self.assertTrue(rb1["resetAgySession"])
+        # Multiple presets named via opts.name can be switched by name keyword, and resetShared syncs statData.
+        p1 = await self.import_json({"prompts": [{"content": "a"}]}, "科幻预设.json")
+        p2 = await self.import_json({"prompts": [{"content": "b"}]}, "奇幻预设.json")
+        self.assertEqual(p1["presetName"], "科幻预设")
+        self.assertEqual(p2["presetName"], "奇幻预设")
+        sw = await self.cli("slash", "--text", "/preset 科幻")
+        self.assertTrue(sw["resetAgySession"])
+        self.assertIn("科幻预设", sw["replyText"])
+        fork_data = json.loads((self.data / "pending-fork.json").read_text())
+        self.assertEqual(fork_data["statData"], {"hp": 2})
+        # Malformed asset parsers return specific error codes instead of generic BRIDGE_ERROR.
+        self.assertEqual((await self.import_json({"prompts": [{"content": "x"}], "broken": True}, "bad_p.json"))["code"], "INVALID_PRESET")
+        self.assertEqual((await self.import_json({"entries": {"0": {"content": "x"}}, "broken": True}, "bad_l.json"))["code"], "INVALID_LOREBOOK")
+        self.assertEqual((await self.import_json({"scriptName": "r", "findRegex": "x", "broken": True}, "bad_r.json"))["code"], "INVALID_REGEX")
+        # rp-off restores backed-up lease limits.
+        self.assertTrue((await self.cli("rp-off"))["ok"])
+        cfg_off = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg_off["writerLeaseMaxTurns"], 5)
+        self.assertEqual(cfg_off["plannerLeaseMaxTurns"], 4)
+
+if __name__ == "__main__":
+    unittest.main()
