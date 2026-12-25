@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
 from .config import config
-from .formatting import format_error, format_info, format_ok
+from .formatting import format_error, format_info
 from .prefs import load_prefs, update_active_prefs
 from .proc import terminate_process
 from .workspace import get_session_dir, clear_initialized
@@ -43,7 +43,7 @@ _SHIM_BASENAMES = frozenset({"mise", "rtx", "asdf", "volta-shim", "anyenv"})
 _RUNTIME_THREAD_LOCK = threading.RLock()
 _ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 
-_GUIDE = "请用微信「＋ → 文件」发送原版 .png 或 .json 角色卡，再用 /cards 或 /card 选择角色。"
+_GUIDE = "请用微信「＋ → 文件」发送原版 `.png` 或 `.json` 角色卡，再用 `/cards` 或 `/card` 选择角色。"
 _FAILURE = "酒馆操作未完成，请检查插件配置后重试。"
 _MEDIA_ERRORS = {
     "WECHAT_IMAGE_COMPRESSED": "微信发图会压缩图片并丢失角色卡元数据。",
@@ -58,6 +58,18 @@ _MEDIA_ERRORS = {
     "FILE_TOO_LARGE_PNG": "PNG 文件过大（上限 10MB），请压缩尺寸或导出精简角色卡后重试。",
     "FILE_TOO_LARGE_JSON": "JSON 文件过大（上限 5MB），请精简后重试。",
 }
+
+
+def _card_ok(title: str, detail: str = "") -> str:
+    """Style-B green card preserving Markdown lists / blockquotes in *detail*."""
+    return format_error(title, detail, emoji="🟢", quote_detail=False)
+
+
+def _quote_block(text: str) -> str:
+    cleaned = re.sub(r"```[^\n]*\n?", "", (text or "").replace("\r\n", "\n")).strip()
+    if not cleaned:
+        return ""
+    return "\n".join(f"> {line}" if line.strip() else ">" for line in cleaned.split("\n"))
 
 
 def is_rp_mode_active() -> bool:
@@ -346,8 +358,17 @@ async def call_tavern(command: str, *args: str, session_dir: str) -> dict:
 
 
 def status_detail(reply: dict) -> str:
-    return (f"角色: {reply.get('activeCardName') or '未选择'} · "
-            f"存档: {reply.get('slotId') or 'default'} · #{reply.get('turnCount', 0)} 楼")
+    card = reply.get("activeCardName") or "未选择"
+    slot = reply.get("slotId") or "default"
+    turns = reply.get("turnCount", 0)
+    return f"角色: **{card}** · 存档: `{slot}` · `#{turns}` 楼"
+
+
+def _status_lines(reply: dict) -> str:
+    card = reply.get("activeCardName") or "未选择"
+    slot = reply.get("slotId") or "default"
+    turns = reply.get("turnCount", 0)
+    return f"- 当前角色：**{card}**\n- 当前存档：`{slot}` · 楼层 `#{turns}`"
 
 
 async def disable_rp_mode(session_dir: str) -> dict:
@@ -369,24 +390,24 @@ async def handle_rp_command(args: str, session_dir: str) -> str:
     from .postrun import current_turn
     action = args.strip().lower() or "on"
     if action not in ("on", "off", "stop", "exit", "close", "status"):
-        return format_info("酒馆 RP", "用法：/rp [on|off|status]")
+        return format_info("酒馆 RP", "用法：`/rp [on|off|status]`")
     rec = current_turn.get()
     if rec is not None:
         rec.rp_turn = True
     if action == "status":
         if not is_rp_mode_active():
-            return format_info("酒馆 RP", "RP 模式: 关闭")
+            return format_info("酒馆 RP", "- 状态：`关闭`\n- 发送 `/rp on` 开启角色扮演模式")
         reply = await call_tavern("status", session_dir=session_dir)
-        return format_info("酒馆 RP", "RP 模式: 开启\n" + status_detail(reply)) if reply.get("ok") else format_error("酒馆 RP", _FAILURE)
+        return format_info("酒馆 RP 状态", "- 状态：`开启`\n" + _status_lines(reply)) if reply.get("ok") else format_error("酒馆 RP", _FAILURE)
     if action in ("off", "stop", "exit", "close"):
         if not bool(load_prefs().get("rp_mode", False)):
             return format_info("酒馆 RP 已关闭", "当前已处于普通模式，无需重复关闭；角色卡和剧情存档仍保留。")
         reply = await disable_rp_mode(session_dir)
         if not reply.get("ok"):
             return format_info("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；酒馆清理未完成，请检查插件配置。")
-        return format_ok("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；角色卡和剧情存档仍保留。")
+        return _card_ok("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；角色卡和剧情存档仍保留。")
     if load_prefs().get("backend", config.backend) != "agy":
-        return format_info("酒馆 RP", "请先用 /backend agy 切换引擎。")
+        return format_info("酒馆 RP", "请先用 `/backend agy` 切换引擎。")
     try:
         ensure_tavern_runtime(session_dir, True)
         reply = await call_tavern("rp-on", session_dir=session_dir)
@@ -395,7 +416,12 @@ async def handle_rp_command(args: str, session_dir: str) -> str:
             return format_error("酒馆 RP", _FAILURE)
         update_active_prefs(rp_mode=True)
         clear_initialized(session_dir, backend="agy")
-        return format_ok("酒馆 RP 已开启", status_detail(reply) + "\n" + _GUIDE + "\n/cards /slots /mvu /last /rollback /format")
+        detail = (
+            f"{_status_lines(reply)}\n\n"
+            f"> {_GUIDE}\n\n"
+            "常用指令：`/cards` · `/slots` · `/mvu` · `/last` · `/rollback` · `/format`"
+        )
+        return _card_ok("酒馆 RP 已开启", detail)
     except (OSError, ValueError) as exc:
         logger.warning("Tavern RP enable failed: %s", _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
         return format_error("酒馆 RP", _FAILURE)
@@ -422,31 +448,47 @@ async def try_handle_rp_media(save_path: str, *, file_name: str, kind: str,
     except OSError:
         size = 0
     if suffix == ".json" and size > _MAX_JSON_BYTES:
-        return format_info("JSON 导入提示", _MEDIA_ERRORS["FILE_TOO_LARGE_JSON"] + "\n" + _GUIDE)
+        return format_info("JSON 导入提示", _MEDIA_ERRORS["FILE_TOO_LARGE_JSON"] + "\n\n" + _GUIDE)
     if (suffix == ".png" or (kind == "image" and not caption)) and size > _MAX_PNG_BYTES:
-        return format_info("角色卡导入提示", _MEDIA_ERRORS["FILE_TOO_LARGE_PNG"] + "\n" + _GUIDE)
+        return format_info("角色卡导入提示", _MEDIA_ERRORS["FILE_TOO_LARGE_PNG"] + "\n\n" + _GUIDE)
     reply = await call_tavern("import-card", "--file", save_path, "--name", file_name,
                               "--kind", kind, session_dir=session_dir)
     if reply.get("ok"):
         clear_initialized(session_dir, backend="agy")
         asset_type = reply.get("assetType", "card")
         if asset_type == "preset":
-            return format_ok("预设已导入并激活", f"{reply.get('presetName', '预设')}\n"
-                             f"提示词: {reply.get('promptCount', 0)} 段\n/presets 查看 · /preset off 关闭")
+            return _card_ok(
+                "预设已导入并激活",
+                f"- 名称：**{reply.get('presetName', '预设')}**\n"
+                f"- 提示词：`{reply.get('promptCount', 0)}` 段\n\n"
+                "使用 `/presets` 查看 · `/preset off` 关闭",
+            )
         if asset_type == "lorebook":
-            return format_ok("世界书已导入并启用", f"{reply.get('lorebookName', '世界书')}\n"
-                             f"词条: {reply.get('entryCount', 0)} 条 · 已启用: {reply.get('activeCount', 0)} 本\n"
-                             "/lorebooks 查看 · /lorebook <序号> 切换启用/停用")
+            return _card_ok(
+                "世界书已导入并启用",
+                f"- 名称：**{reply.get('lorebookName', '世界书')}**\n"
+                f"- 词条：`{reply.get('entryCount', 0)}` 条 · 已启用 `{reply.get('activeCount', 0)}` 本\n\n"
+                "使用 `/lorebooks` 查看 · `/lorebook <序号>` 切换启用/停用",
+            )
         if asset_type == "regex":
             names = "、".join(reply.get("names", [])[:20])
-            return format_ok("正则脚本已导入", f"{names}\n导入: {reply.get('importedCount', 0)} 个 · "
-                             f"全局共: {reply.get('totalCount', 0)} 个脚本\n/regex 查看全局脚本")
-        return format_ok("角色卡已导入并激活", f"{reply.get('cardName', '角色')}\n{reply.get('greetingPreview', '')}\n/slots /mvu /last")
+            return _card_ok(
+                "正则脚本已导入",
+                f"- 新增：`{reply.get('importedCount', 0)}` 个 · 全局共 `{reply.get('totalCount', 0)}` 个\n"
+                f"- 名称：{names or '未命名'}\n\n"
+                "使用 `/regex` 查看全局脚本",
+            )
+        preview = _quote_block(reply.get("greetingPreview", ""))
+        parts = [f"- 角色：**{reply.get('cardName', '角色')}**"]
+        if preview:
+            parts.append(preview)
+        parts.append("常用指令：`/slots` · `/mvu` · `/last`")
+        return _card_ok("角色卡已导入并激活", "\n\n".join(parts))
     code = reply.get("code", "")
     if kind == "image" and caption and Path(save_path).suffix.lower() != ".png" and code == "WECHAT_IMAGE_COMPRESSED":
         return None
     title = "JSON 导入提示" if code in ("UNSUPPORTED_JSON", "INVALID_REGEX", "INVALID_PRESET", "INVALID_LOREBOOK", "FILE_TOO_LARGE_JSON") else "角色卡导入提示"
-    return format_info(title, _MEDIA_ERRORS.get(code, _FAILURE) + "\n" + _GUIDE)
+    return format_info(title, _MEDIA_ERRORS.get(code, _FAILURE) + "\n\n" + _GUIDE)
 
 
 async def prepare_rp_turn(session_dir: str, *, first_agy_turn: bool) -> dict:

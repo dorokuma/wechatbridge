@@ -17,6 +17,364 @@ const load = name => import(pathToFileURL(path.join(root, 'dist', name + '.js'))
 // Defence in depth: even a future upstream accidental fetch cannot leave this CLI.
 globalThis.fetch = async () => { throw new Error('network disabled'); };
 
+const FULL_HTML_DOC_RE = /<!doctype\s+html[\s\S]*?<\/html>/gi;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const STYLE_OR_SCRIPT_RE = /<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const DETAILS_BLOCK_RE = /<details\b[^>]*>[\s\S]*?<\/details>/gi;
+const UPDATE_BLOCK_RE = /<update(?:variable)?>[\s\S]*?<\/update(?:variable)?>/gi;
+const FENCED_CODE_RE = /(```[\s\S]*?```)/g;
+
+function normalizeWhitespace(input) {
+  return String(input || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function stripHeadingHashes(text) {
+  return String(text || '').replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*$/gm, '**$1**');
+}
+
+function quoteLines(text, heading = '') {
+  // Never nest fenced code blocks inside WeChat blockquotes (breaks rendering).
+  const cleaned = normalizeWhitespace(String(text || '').replace(/```[^\n]*\n?/g, ''));
+  if (!cleaned && !heading) return '';
+  const out = [];
+  if (heading) {
+    out.push(`> **${heading}**`);
+    if (cleaned) out.push('>');
+  }
+  if (cleaned) {
+    for (const line of cleaned.split('\n')) {
+      out.push(line.trim() ? `> ${line}` : '>');
+    }
+  }
+  return out.join('\n');
+}
+
+function wrapInlinePerLine(inner, marker) {
+  const cleaned = normalizeWhitespace(inner);
+  if (!cleaned) return '';
+  return cleaned
+    .split('\n')
+    .map(line => {
+      const trimmed = line.trim();
+      if (!trimmed) return '';
+      return `${marker}${trimmed}${marker}`;
+    })
+    .join('\n');
+}
+
+function convertHtmlSegmentToMarkdown(segment) {
+  let out = String(segment || '')
+    .replace(FULL_HTML_DOC_RE, '')
+    .replace(HTML_COMMENT_RE, '')
+    .replace(STYLE_OR_SCRIPT_RE, '')
+    .replace(DETAILS_BLOCK_RE, '');
+
+  out = out.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_full, inner) => {
+    const converted = convertHtmlSegmentToMarkdown(inner);
+    const quoted = quoteLines(converted);
+    return quoted ? `\n\n${quoted}\n\n` : '';
+  });
+
+  out = out
+    .replace(/<hr\b[^>]*\/?>/gi, '\n\n---\n\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_full, inner) => wrapInlinePerLine(inner, '**'))
+    .replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, (_full, inner) => wrapInlinePerLine(inner, '*'))
+    .replace(/<(?:s|del)\b[^>]*>([\s\S]*?)<\/(?:s|del)>/gi, (_full, inner) => wrapInlinePerLine(inner, '~~'))
+    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_full, inner) => {
+      const trimmed = String(inner || '').trim();
+      if (!trimmed) return '';
+      if (trimmed.includes('\n') || trimmed.includes('`')) return trimmed;
+      return `\`${trimmed}\``;
+    });
+
+  return out;
+}
+
+function htmlEmphasisToMarkdown(rawText) {
+  const parts = String(rawText || '').split(FENCED_CODE_RE);
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? part : convertHtmlSegmentToMarkdown(part)))
+    .join('');
+}
+
+function cleanProseForWeChat(text, formatter, { stripHtml = true, stripCustom = true } = {}) {
+  let out = String(text || '');
+  if (stripHtml) {
+    out = htmlEmphasisToMarkdown(out);
+    if (typeof formatter?.stripHtmlWidgetsFromText === 'function') {
+      out = formatter.stripHtmlWidgetsFromText(out);
+    }
+  }
+  if (stripCustom && typeof formatter?.stripCustomXmlTags === 'function') {
+    out = formatter.stripCustomXmlTags(out);
+  }
+  return normalizeWhitespace(out);
+}
+
+function buildBasicStatsLine(turn) {
+  const s = turn?.statsSnapshot;
+  if (!s || typeof s !== 'object') return '';
+  const items = [];
+  if (s.timeOfDay?.trim()) items.push(`时辰 \`${s.timeOfDay.trim()}\``);
+  if (s.location?.trim()) items.push(`地点 \`${s.location.trim()}\``);
+  if (s.mood?.trim()) items.push(`情绪 \`${s.mood.trim()}\``);
+  if (s.outfit?.trim()) items.push(`衣着 \`${s.outfit.trim()}\``);
+  if (typeof s.affection === 'number' && Number.isFinite(s.affection)) {
+    items.push(`好感 \`${s.affection}\``);
+  }
+  return items.length > 0 ? `> **状态** · ${items.join(' · ')}` : '';
+}
+
+function buildWeChatMvuBlock(turn, { userName, charName, mvuFormatter }) {
+  if (!turn?.statData || typeof mvuFormatter?.buildMvuStatusSections !== 'function') return '';
+  const sections = mvuFormatter.buildMvuStatusSections(turn.statData, {
+    userName,
+    charName,
+    useCodeTicks: true,
+  });
+  if (!Array.isArray(sections) || sections.length === 0) return '';
+  const blocks = sections.map(sec => {
+    const lines = (sec.lines || []).map(l => String(l).trim()).filter(Boolean);
+    return `**▸ ${sec.title}**\n${lines.join('\n')}`;
+  });
+  return `**实时状态**\n\n${blocks.join('\n\n')}`;
+}
+
+function buildWeChatOptionsBlock(turn, formatter) {
+  const options = typeof formatter?.extractTurnOptions === 'function'
+    ? formatter.extractTurnOptions(turn)
+    : (Array.isArray(turn?.options) ? turn.options : []);
+  if (!Array.isArray(options) || options.length === 0) return '';
+  const lines = options
+    .map((o, idx) => {
+      const text = String(o?.text || '').trim();
+      if (!text) return '';
+      const label = String(o?.label || o?.category || '').trim();
+      return label ? `${idx + 1}. **[${label}]** ${text}` : `${idx + 1}. ${text}`;
+    })
+    .filter(Boolean);
+  return lines.length > 0 ? `**可选行动**\n\n${lines.join('\n')}` : '';
+}
+
+async function loadTurnRenderDeps(ctx) {
+  const formatter = await load('core/im-formatter');
+  const mvuFormatter = await load('core/mvu-status-formatter').catch(() => null);
+  return { formatter, mvuFormatter, types: ctx.types };
+}
+
+function formatWeChatTurnOutput({ turn, charName, userName, format, formatter, mvuFormatter, types }) {
+  const defaults = typeof types?.createDefaultImOutputFormat === 'function'
+    ? types.createDefaultImOutputFormat()
+    : {
+        mode: 'clean',
+        includeThinking: false,
+        includeHeader: true,
+        includeStats: false,
+        statsDetail: 'mvu',
+        includeOptions: true,
+        includeSummary: false,
+        stripHtmlWidgets: true,
+        stripCustomTags: true,
+      };
+  const fmt = { ...defaults, ...(format || {}) };
+  const rawSource = String(turn.displayNarrative ?? turn.narrative ?? '').trim();
+  const narrativeSource = String(turn.narrative ?? turn.displayNarrative ?? '').trim();
+
+  const sourceForThinking = fmt.mode === 'raw' ? rawSource : narrativeSource;
+  const extracted = typeof formatter?.extractThinkingBlocks === 'function'
+    ? formatter.extractThinkingBlocks(sourceForThinking)
+    : { thinking: [], stripped: sourceForThinking };
+  const allThinking = [
+    ...(turn.thought?.trim() ? [turn.thought.trim()] : []),
+    ...(extracted.thinking || []),
+  ].filter(Boolean);
+
+  const sections = [];
+  if (fmt.includeHeader !== false) {
+    const who = String(charName || '').trim() || '角色';
+    sections.push(`✦ **${who}** · \`#${turn.index}\``);
+  }
+
+  if (fmt.mode === 'raw') {
+    const rawBody = normalizeWhitespace(rawSource);
+    if (fmt.includeThinking && turn.thought?.trim() && !rawSource.includes(turn.thought.trim())) {
+      sections.push(quoteLines(turn.thought.trim(), '思考过程'));
+    }
+    if (rawBody) sections.push(rawBody);
+  } else if (fmt.mode === 'summary') {
+    const summary = turn.memorySummary?.trim();
+    if (summary) {
+      sections.push(summary);
+    } else {
+      const fallback = cleanProseForWeChat(extracted.stripped, formatter, {
+        stripHtml: fmt.stripHtmlWidgets !== false,
+        stripCustom: fmt.stripCustomTags !== false,
+      });
+      if (fallback) {
+        sections.push(fallback.length > 400 ? `${fallback.slice(0, 400).trim()}…` : fallback);
+      }
+    }
+  } else {
+    if (fmt.includeThinking && allThinking.length > 0) {
+      sections.push(quoteLines(allThinking.join('\n\n'), '思考过程'));
+    }
+    let cleanBody = cleanProseForWeChat(extracted.stripped, formatter, {
+      stripHtml: fmt.stripHtmlWidgets !== false,
+      stripCustom: fmt.stripCustomTags !== false,
+    });
+    if (!cleanBody && extracted.stripped) {
+      cleanBody = normalizeWhitespace(extracted.stripped.replace(UPDATE_BLOCK_RE, ''));
+    }
+    if (cleanBody) sections.push(cleanBody);
+  }
+
+  if (fmt.includeStats) {
+    const mvuBlock = fmt.statsDetail !== 'basic'
+      ? buildWeChatMvuBlock(turn, { userName, charName, mvuFormatter })
+      : '';
+    if (mvuBlock) {
+      sections.push(`---\n\n${mvuBlock}`);
+    } else {
+      const statsLine = buildBasicStatsLine(turn);
+      if (statsLine) sections.push(`---\n\n${statsLine}`);
+    }
+  }
+
+  if (fmt.includeOptions !== false) {
+    const optBlock = buildWeChatOptionsBlock(turn, formatter);
+    if (optBlock) sections.push(`---\n\n${optBlock}`);
+  }
+
+  if (fmt.includeSummary && fmt.mode !== 'summary' && turn.memorySummary?.trim()) {
+    sections.push(quoteLines(turn.memorySummary.trim(), '本轮摘要'));
+  }
+
+  return normalizeWhitespace(sections.filter(Boolean).join('\n\n'));
+}
+
+function normalizeSlashReply(slashCmd, rawText) {
+  const text = normalizeWhitespace(stripHeadingHashes(rawText));
+  if (!text) return '';
+
+  if (slashCmd === '/ping' || slashCmd === '/status') {
+    const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+    const body = [];
+    for (const line of lines) {
+      if (line.startsWith('✦')) continue;
+      if (line.startsWith('RP 绑定窗口：')) {
+        body.push('- 通道状态：`微信本地直连`');
+        continue;
+      }
+      if (line.startsWith('角色：')) {
+        const m = /^角色：(.+?)\s*·\s*存档：(.+?)\s*·\s*当前楼层：#(\d+)$/.exec(line);
+        if (m) {
+          body.push(`- 角色：**${m[1].trim()}**`);
+          body.push(`- 存档：\`${m[2].trim()}\` · 楼层 \`#${m[3]}\``);
+          continue;
+        }
+      }
+      if (line.startsWith('运行状态：')) {
+        body.push(`- 运行状态：\`${line.slice('运行状态：'.length).trim()}\``);
+        continue;
+      }
+      if (line.startsWith('输出模式：')) {
+        const cleaned = line
+          .slice('输出模式：'.length)
+          .replace(/[，,]\s*样式=[^）)]+/g, '')
+          .trim();
+        body.push(`- 输出模式：${cleaned}`);
+        continue;
+      }
+      body.push(`- ${line}`);
+    }
+    return body.length > 0 ? `⚪ **酒馆通道状态**\n\n${body.join('\n')}` : text;
+  }
+
+  if (slashCmd === '/format') {
+    const stripDiscordStyle = s => s
+      .replace(/\s*\|\s*样式=[^\n|]+/g, '')
+      .replace(/\s*style=(?:prose|embed|plain)\b/gi, '')
+      .trim();
+    if (text.startsWith('🎨 当前输出配置：')) {
+      const firstLine = stripDiscordStyle(text.split('\n')[0].replace(/^🎨\s*当前输出配置：/, '').trim());
+      const kv = firstLine.split('|').map(p => p.trim()).filter(Boolean).map(p => {
+        const [k, v] = p.split('=');
+        return v !== undefined ? `- ${k.trim()}：\`${v.trim()}\`` : `- ${p}`;
+      });
+      return `⚪ **当前输出格式**\n\n${kv.join('\n')}\n\n示例：\`/format clean stats=mvu\` · \`/format clean think=on stats=basic\``;
+    }
+    if (text.startsWith('✅ 已更新输出格式：')) {
+      const rest = stripDiscordStyle(text.replace(/^✅\s*已更新输出格式：/, '').trim());
+      const kv = rest.split('|').map(p => p.trim()).filter(Boolean).map(p => {
+        const [k, v] = p.split('=');
+        return v !== undefined ? `${k.trim()} \`${v.trim()}\`` : p;
+      });
+      return `🟢 **已更新输出格式**\n\n- ${kv.join(' · ')}`;
+    }
+    return stripDiscordStyle(text);
+  }
+
+  if (slashCmd === '/cards' || slashCmd === '/card') {
+    if (text.startsWith('🎭 角色卡列表')) {
+      const lines = text.split('\n').slice(1).map(l => l.trim().replace(/\s*●\s*当前$/, ' `当前`')).filter(Boolean);
+      return `⚪ **角色卡列表** · 共 \`${lines.length}\` 张\n\n${lines.join('\n')}\n\n使用 \`/card <序号|名称>\` 切换角色`;
+    }
+    if (text.startsWith('✅ 已切换角色卡为：')) {
+      return `🟢 **已切换角色卡**\n\n- ${text.replace(/^✅\s*已切换角色卡为：/, '').trim()}`;
+    }
+    if (text.startsWith('⚠️')) {
+      return `🟡 **角色卡切换提示**\n\n${text.replace(/^⚠️\s*/, '').replace('/cards', '`/cards`')}`;
+    }
+    if (text === '当前尚未导入任何角色卡。') {
+      return '⚪ **角色卡列表**\n\n当前尚未导入任何角色卡，请用微信「＋ → 文件」发送 `.png` 或 `.json` 角色卡。';
+    }
+  }
+
+  if (slashCmd === '/slots' || slashCmd === '/slot') {
+    if (text.startsWith('🗂️')) {
+      const allLines = text.split('\n').map(l => l.trim()).filter(Boolean);
+      const header = allLines[0].replace(/^🗂️\s*/, '').replace(/：$/, '');
+      const items = allLines
+        .slice(1)
+        .filter(l => !l.startsWith('发送 /slot'))
+        .map(l => l.replace(/\s*●\s*当前$/, ' `当前`'));
+      return `⚪ **${header}**\n\n${items.join('\n')}\n\n使用 \`/slot <序号>\` 切换 · \`/slot new\` 新开周目`;
+    }
+    if (text.startsWith('✅')) {
+      return `🟢 **存档已更新**\n\n- ${text.replace(/^✅\s*/, '')}`;
+    }
+    if (text.startsWith('⚠️')) {
+      return `🟡 **存档操作提示**\n\n${text.replace(/^⚠️\s*/, '').replace('/slots', '`/slots`')}`;
+    }
+  }
+
+  if (slashCmd === '/mvu' || slashCmd === '/state') {
+    if (text.startsWith('📊 ')) {
+      const [first, ...rest] = text.split('\n');
+      const title = first.replace(/^📊\s*/, '').trim();
+      return normalizeWhitespace(`⚪ **${title}**\n\n${rest.join('\n')}`);
+    }
+  }
+
+  if (slashCmd === '/rollback') {
+    if (text.startsWith('✅')) {
+      const [first, ...rest] = text.split('\n');
+      const detail = first.replace(/^✅\s*/, '').trim();
+      return normalizeWhitespace(`🟢 **已撤回楼层**\n\n${detail}${rest.length ? '\n\n' + rest.join('\n') : ''}`);
+    }
+    if (text.startsWith('⚠️')) {
+      return `🟡 **无法撤回**\n\n${text.replace(/^⚠️\s*/, '')}`;
+    }
+  }
+
+  return text;
+}
+
 function leaseBackupPath() {
   return path.join(dataDir, '.wechatbridge-lease-backup.json');
 }
@@ -271,7 +629,7 @@ async function importCard(ctx, opts) {
   ctx.storage.saveConfig({ enabled: true, activeCardId: card.id, writerLeaseMaxTurns: 1, plannerLeaseMaxTurns: 1 });
   await resetShared(ctx, { sync: true, fork: true });
   const formatter = await load('core/im-formatter');
-  const greetingPreview = formatter.stripCustomXmlTags(formatter.stripHtmlWidgetsFromText(card.firstMessage || '')).slice(0, 500);
+  const greetingPreview = cleanProseForWeChat(card.firstMessage || '', formatter).slice(0, 500);
   return { ok: true, assetType: 'card', cardId: card.id, cardName: card.name, hadSameName,
     loreCount: card.embeddedLorebook?.entries?.length || 0, regexCount: card.regexScripts?.length || 0,
     altGreetingCount: card.alternateGreetings?.length || 0, greetingPreview };
@@ -291,37 +649,48 @@ async function assetSlash(ctx, text) {
   const cfg = ctx.storage.getConfig();
   if (cmd === '/regex') {
     const scripts = ctx.storage.getGlobalRegexScripts();
+    if (!scripts.length) {
+      return reply('⚪ **全局正则脚本**\n\n暂无全局正则脚本，直接发送正则 `.json` 文件即可导入。');
+    }
     const names = scripts.slice(0, 20).map((s, i) => `${i + 1}. ${(s.scriptName || '未命名').slice(0, 80)}`);
-    return reply(`全局正则脚本：${scripts.length} 个\n${names.join('\n') || '暂无全局正则脚本，直接发送正则 JSON 文件即可导入。'}` +
-      (scripts.length > 20 ? `\n另有 ${scripts.length - 20} 个脚本未展示。` : ''));
+    const extra = scripts.length > 20 ? `\n\n另有 \`${scripts.length - 20}\` 个脚本未展示。` : '';
+    return reply(`⚪ **全局正则脚本** · 共 \`${scripts.length}\` 个\n\n${names.join('\n')}${extra}`);
   }
   const preset = cmd === '/presets' || cmd === '/preset';
   const items = preset ? ctx.storage.listPresets() : ctx.storage.listLorebooks();
   const activeIds = cfg.activeLorebookIds || [];
   const label = preset ? '预设' : '外部世界书';
   if (cmd === '/presets' || cmd === '/lorebooks') {
-    const lines = items.map((item, i) => `${i + 1}. ${item.name}` +
-      (preset ? '' : ` · ${item.entries?.length || 0} 条词条`) +
-      ((preset ? cfg.activePresetId === item.id : activeIds.includes(item.id)) ? ' ✅' : ''));
-    return reply(`${label}：${items.length} 个\n${lines.join('\n') || `暂无${label}，直接发送 JSON 文件即可导入。`}\n` +
-      (preset ? '/preset <序号|名称关键词|off> 切换预设' : '/lorebook <序号|名称关键词|off> 切换启用/停用'));
+    const header = preset ? `⚪ **预设列表** · 共 \`${items.length}\` 个` : `⚪ **外部世界书** · 共 \`${items.length}\` 本`;
+    const usage = preset ? '使用 `/preset <序号|名称关键词|off>` 切换预设' : '使用 `/lorebook <序号|名称关键词|off>` 切换启用/停用';
+    if (!items.length) {
+      return reply(`${header}\n\n暂无${label}，直接发送 \`.json\` 文件即可导入。\n\n${usage}`);
+    }
+    const lines = items.map((item, i) => {
+      const active = preset ? cfg.activePresetId === item.id : activeIds.includes(item.id);
+      const namePart = active ? `**${item.name}**` : item.name;
+      const countPart = preset ? '' : ` · \`${item.entries?.length || 0}\` 条词条`;
+      const badge = active ? (preset ? ' `当前`' : ' `已启用`') : '';
+      return `${i + 1}. ${namePart}${countPart}${badge}`;
+    });
+    return reply(`${header}\n\n${lines.join('\n')}\n\n${usage}`);
   }
   const selector = args.join(' ').trim();
-  if (!selector) return reply(`用法：${cmd} <序号|名称关键词|off>`);
+  if (!selector) return reply(`⚪ **${label}用法**\n\n- \`${cmd} <序号|名称关键词|off>\``);
   let replyText;
   if (['off', 'none', 'clear'].includes(selector.toLowerCase())) {
     ctx.storage.saveConfig(preset ? { activePresetId: null } : { activeLorebookIds: [] });
-    replyText = preset ? '已关闭当前预设。' : '已关闭全部外部世界书。';
+    replyText = preset ? '🟢 **已关闭当前预设**' : '🟢 **已关闭全部外部世界书**';
   } else {
     const item = selectAsset(items, selector);
-    if (!item) return reply(`未找到唯一匹配的${label}，请用列表中的序号或更完整的名称。`);
+    if (!item) return reply(`🟡 **未找到唯一匹配的${label}**\n\n请用列表中的序号或更完整的名称。`);
     if (preset) {
       ctx.storage.saveConfig({ activePresetId: item.id });
-      replyText = `已激活预设：${item.name}`;
+      replyText = `🟢 **已激活预设** · **${item.name}**`;
     } else {
       const enabled = activeIds.includes(item.id);
       ctx.storage.saveConfig({ activeLorebookIds: enabled ? activeIds.filter(id => id !== item.id) : [...activeIds, item.id] });
-      replyText = `已${enabled ? '停用' : '启用'}外部世界书：${item.name}`;
+      replyText = `🟢 **已${enabled ? '停用' : '启用'}外部世界书** · **${item.name}**`;
     }
   }
   await resetShared(ctx, { sync: true, fork: true });
@@ -333,6 +702,24 @@ async function slash(ctx, text) {
   if (local) return local;
   const before = ctx.storage.getConfig();
   const slashCmd = text.trim().split(/\s+/)[0].toLowerCase().replace(/@[^\s]+$/, '');
+  if (slashCmd === '/last') {
+    const { storyKey } = scope(before, ctx.resolveStoryKey);
+    const turns = ctx.log.readTurns(storyKey);
+    const latest = turns.at(-1);
+    if (!latest) {
+      return { ok: true, handled: true, replyText: '⚪ **最新楼层**\n\n当前存档还没有已落笔的楼层。', resetAgySession: false };
+    }
+    const card = before.activeCardId ? ctx.storage.getCard(before.activeCardId) : null;
+    const deps = await loadTurnRenderDeps(ctx);
+    const replyText = formatWeChatTurnOutput({
+      turn: latest,
+      charName: card?.name,
+      userName: before.userName,
+      format: before.imBridge?.outputFormat,
+      ...deps,
+    });
+    return { ok: true, handled: true, replyText, resetAgySession: false };
+  }
   const beforeRollbackCount = slashCmd === '/rollback'
     ? ctx.log.readTurns(scope(before, ctx.resolveStoryKey).storyKey).length
     : null;
@@ -392,7 +779,7 @@ async function slash(ctx, text) {
     JSON.stringify(before.activeChatSlots || {}) !== JSON.stringify(after.activeChatSlots || {}) ||
     rolledBack);
   if (resetAgySession) await resetShared(ctx, { sync: true, fork: true });
-  return { ok: true, handled, replyText: captured.join('\n\n'), resetAgySession };
+  return { ok: true, handled, replyText: normalizeSlashReply(slashCmd, captured.join('\n\n')), resetAgySession };
 }
 
 async function main() {
@@ -437,9 +824,14 @@ async function main() {
     const added = turns.slice(previousIndex >= 0 ? previousIndex + 1 : count);
     const cfg = ctx.storage.getConfig();
     const card = cfg.activeCardId ? ctx.storage.getCard(cfg.activeCardId) : null;
-    const { formatImTurnOutput } = await load('core/im-formatter');
-    const formattedText = added.map(turn => formatImTurnOutput({ turn, charName: card?.name,
-      userName: cfg.userName, format: cfg.imBridge?.outputFormat }).text).filter(Boolean).join('\n\n');
+    const deps = await loadTurnRenderDeps(ctx);
+    const formattedText = added.map(turn => formatWeChatTurnOutput({
+      turn,
+      charName: card?.name,
+      userName: cfg.userName,
+      format: cfg.imBridge?.outputFormat,
+      ...deps,
+    })).filter(Boolean).join('\n\n---\n\n');
     return { ok: true, hasNewTurn: added.length > 0, floorIndex: added.at(-1)?.index || 0, formattedText };
   }
   return fail('UNKNOWN_COMMAND');

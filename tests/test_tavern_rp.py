@@ -9,7 +9,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None
 import wechatbridge
 from wechatbridge import agy, config, memory, memory_recall, memory_store, postrun, prefs
 from wechatbridge import slash_meta, tavern_rp, runner_common, workspace
@@ -231,7 +234,7 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
     async def test_rp_commands_require_agy_and_roll_back_mount_on_failure(self):
         prefs.update_active_prefs(backend="grok")
         with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call:
-            self.assertIn("请先用 /backend agy", await tavern_rp.handle_rp_command("on", str(self.session)))
+            self.assertIn("请先用 `/backend agy`", await tavern_rp.handle_rp_command("on", str(self.session)))
             call.assert_not_awaited()
         prefs.update_active_prefs(backend="agy")
         with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": False, "code": "BRIDGE_ERROR"})):
@@ -400,9 +403,14 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
 
     def test_pyproject_includes_tavern_bridge_cli_package_data(self):
         pyproject = Path(tavern_rp.__file__).resolve().parent.parent / "pyproject.toml"
-        parsed = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        pkg_data = parsed.get("tool", {}).get("setuptools", {}).get("package-data", {})
-        self.assertIn("tavern_bridge_cli.mjs", pkg_data.get("wechatbridge", []))
+        raw = pyproject.read_text(encoding="utf-8")
+        if tomllib is not None:
+            parsed = tomllib.loads(raw)
+            pkg_data = parsed.get("tool", {}).get("setuptools", {}).get("package-data", {})
+            self.assertIn("tavern_bridge_cli.mjs", pkg_data.get("wechatbridge", []))
+        else:
+            self.assertIn("[tool.setuptools.package-data]", raw)
+            self.assertIn("tavern_bridge_cli.mjs", raw)
 
     async def test_media_size_limits_heap_cap_and_slash_text_limit(self):
         big_png = self.root / "big.png"
@@ -496,6 +504,31 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
                 off_call.assert_awaited_once()
             self.assertFalse(prefs.load_prefs()["rp_mode"])
             self.assertIsNone(fake_main.pending_confirm)
+
+    async def test_rp_cards_use_style_b_markdown_without_headings_or_single_quote_wrap(self):
+        import re
+        prefs.update_active_prefs(backend="agy", rp_mode=False)
+        status_off = await tavern_rp.handle_rp_command("status", str(self.session))
+        self.assertIn("- 状态：`关闭`", status_off)
+        self.assertIn("`/rp on`", status_off)
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "activeCardName": "星辰老板", "slotId": "default", "turnCount": 2})):
+            on_reply = await tavern_rp.handle_rp_command("on", str(self.session))
+            self.assertIn("🟢 **酒馆 RP 已开启**", on_reply)
+            self.assertIn("- 当前角色：**星辰老板**", on_reply)
+            self.assertIn("`/cards`", on_reply)
+            self.assertFalse(on_reply.splitlines()[1].startswith("> "))
+            self.assertIsNone(re.search(r"(?m)^#{1,6}\s", on_reply))
+            status_on = await tavern_rp.handle_rp_command("status", str(self.session))
+            self.assertIn("⚪ **酒馆 RP 状态**", status_on)
+            self.assertIn("- 状态：`开启`", status_on)
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "assetType": "card", "cardName": "星辰老板", "greetingPreview": "欢迎光临\n请坐"})):
+            card_reply = await tavern_rp.try_handle_rp_media(
+                str(self.root / "c.json"), file_name="c.json", kind="file", caption="", session_dir=str(self.session))
+            self.assertIn("🟢 **角色卡已导入并激活**", card_reply)
+            self.assertIn("- 角色：**星辰老板**", card_reply)
+            self.assertIn("> 欢迎光临\n> 请坐", card_reply)
+            self.assertIn("`/slots`", card_reply)
+            self.assertIsNone(re.search(r"(?m)^#{1,6}\s", card_reply))
 
 class TavernRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -892,6 +925,10 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
     storage.updateImRuntime(() => ({received:true}));
     return true;
   }
+  if (msg.text.startsWith('/ping')) {
+    await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'✦ TavernInAGY 通道在线\\n角色：星辰老板 · 存档：default · 当前楼层：#1\\nRP 绑定窗口：未绑定（请在 AGY 发送 /rp）\\n运行状态：空闲可接收指令\\n输出模式：clean（思考块=关，样式=prose）'})});
+    return true;
+  }
   if (msg.text.startsWith('/cards')) {
     await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'cards:' + storage.listCards().map(c=>c.name).join(',')})});
     return true;
@@ -1027,7 +1064,7 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         listing = await self.cli("slash", "--text", "/presets")
         self.assertIn("1", listing["replyText"])
         self.assertIn("多段", listing["replyText"])
-        self.assertIn("✅", listing["replyText"])
+        self.assertIn("`当前`", listing["replyText"])
         self.assertFalse(listing["resetAgySession"])
         for selector in ("off", "1", "none", "多", "clear"):
             self.seed_lease()
@@ -1061,7 +1098,7 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertEqual(repeat["activeCount"], 1)
         self.assertEqual(len(list((self.data / "lorebooks").glob("*.json"))), 1)
         listing = await self.cli("slash", "--text", "/lorebooks")
-        for snippet in ("1", "外部世界", "词条", "✅"):
+        for snippet in ("1", "外部世界", "词条", "`已启用`"):
             self.assertIn(snippet, listing["replyText"])
         self.assertFalse(listing["resetAgySession"])
         for selector, enabled in (("1", False), ("1", True), ("off", False), ("世界", True),
@@ -1134,10 +1171,10 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         safe_key = __import__("re").sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fa5]", "_", p["storyKey"])
         (self.data / "stories" / (safe_key + ".jsonl")).write_text(json.dumps(turns[0]) + "\n")
         post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
-        self.assertEqual(post["formattedText"], "✦ 星辰老板 · 第 #1 楼\n初遇")
+        self.assertEqual(post["formattedText"], "✦ **星辰老板** · `#1`\n\n初遇")
         last = await self.cli("slash", "--text", "/last")
         self.assertTrue(last["handled"])
-        self.assertIn("#last 初遇", last["replyText"])
+        self.assertEqual(last["replyText"], post["formattedText"])
         cards = await self.cli("slash", "--text", "/cards")
         self.assertIn("星辰老板", cards["replyText"])
         cfg_path = self.data / "config.json"
@@ -1217,6 +1254,73 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         cfg_off = json.loads(cfg_path.read_text())
         self.assertEqual(cfg_off["writerLeaseMaxTurns"], 5)
         self.assertEqual(cfg_off["plannerLeaseMaxTurns"], 4)
+
+    async def test_wechat_markdown_turn_html_conversion_and_slash_normalization(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        cfg_path = self.data / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["imBridge"] = {
+            "enabled": False,
+            "provider": "telegram",
+            "outputFormat": {
+                "mode": "clean",
+                "includeHeader": True,
+                "includeThinking": True,
+                "includeStats": True,
+                "statsDetail": "basic",
+                "includeOptions": True,
+                "includeSummary": True,
+                "stripHtmlWidgets": True,
+                "stripCustomTags": True,
+            },
+        }
+        cfg_path.write_text(json.dumps(cfg))
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fa5]", "_", p["storyKey"])
+        turn = {
+            "turnId": "md-1",
+            "index": 1,
+            "thought": "先看环境\n```py\nx = 1\n```\n再开口",
+            "narrative": (
+                "她说道：<strong>欢迎</strong>，<em>请进</em>，<s>旧规矩</s>作废，输入<code>/help</code>。"
+                "<br><blockquote>雨夜微凉</blockquote><hr>"
+                "```html\n<b>keep-literal</b>\n```"
+            ),
+            "statsSnapshot": {"timeOfDay": "子时", "location": "大堂", "mood": "平和"},
+            "options": [{"label": "落座", "text": "坐到吧台前"}],
+            "memorySummary": "雨夜初入酒馆。",
+        }
+        (self.data / "stories" / (safe_key + ".jsonl")).write_text(json.dumps(turn, ensure_ascii=False) + "\n")
+        post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        txt = post["formattedText"]
+        self.assertIn("✦ **星辰老板** · `#1`", txt)
+        self.assertIn("> **思考过程**", txt)
+        self.assertIsNone(re.search(r"(?m)^>\s*```", txt))
+        self.assertIn("**欢迎**", txt)
+        self.assertIn("*请进*", txt)
+        self.assertIn("~~旧规矩~~", txt)
+        self.assertIn("`/help`", txt)
+        self.assertIn("> 雨夜微凉", txt)
+        self.assertIn("---", txt)
+        self.assertIn("```html\n", txt)
+        self.assertNotIn("**keep-literal**", txt)
+        self.assertIn("> **状态** · 时辰 `子时` · 地点 `大堂` · 情绪 `平和`", txt)
+        self.assertIn("**可选行动**", txt)
+        self.assertIn("1. **[落座]** 坐到吧台前", txt)
+        self.assertIn("> **本轮摘要**", txt)
+        self.assertIsNone(re.search(r"(?m)^#{1,6}\s", txt))
+        self.assertNotIn("<strong>", txt)
+        # /last reuses identical WeChat Markdown renderer.
+        last = await self.cli("slash", "--text", "/last")
+        self.assertEqual(last["replyText"], txt)
+        # /ping strips AGY-only hint and Discord style=prose.
+        ping = await self.cli("slash", "--text", "/ping")
+        self.assertIn("⚪ **酒馆通道状态**", ping["replyText"])
+        self.assertIn("微信本地直连", ping["replyText"])
+        self.assertNotIn("请在 AGY 发送 /rp", ping["replyText"])
+        self.assertNotIn("样式=prose", ping["replyText"])
+        self.assertIsNone(re.search(r"(?m)^#{1,6}\s", ping["replyText"]))
 
 if __name__ == "__main__":
     unittest.main()
