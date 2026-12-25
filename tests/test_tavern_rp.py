@@ -602,6 +602,123 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(prompt_arg, "推开门")
 
+    async def test_call_tavern_cancel_while_waiting_lock_does_not_leak_flock(self):
+        import fcntl
+        lock_file = self.data / ".bridge.lock"
+        self.data.mkdir(parents=True, exist_ok=True)
+        holder_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            task = asyncio.create_task(
+                tavern_rp.call_tavern("status", session_dir=str(self.session))
+            )
+            await asyncio.sleep(0.08)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.08)
+        finally:
+            try:
+                fcntl.flock(holder_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(holder_fd)
+
+        # After releasing the holder lock, another process/fd must acquire immediately (no leaked flock).
+        probe_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(probe_fd)
+
+    async def test_last_slash_command_strips_file_links(self):
+        self.enable()
+        with mock.patch.object(
+            tavern_rp,
+            "call_tavern",
+            new=mock.AsyncMock(return_value={
+                "ok": True,
+                "handled": True,
+                "formattedMessages": [
+                    "✦ **星辰老板** · `#1`\n\n参考 [图片](file:///tmp/secret.png) 与 file:///etc/passwd 正文",
+                    "📋 **状态栏**\n\n- 位置：file:///root/hidden.txt 橡木镇",
+                ],
+                "replyText": "fallback file:///var/log/a.log",
+            }),
+        ):
+            res = await tavern_rp.handle_rp_slash_command("/last", str(self.session))
+            self.assertIsInstance(res, RunResult)
+            self.assertNotIn("file:///", res.text)
+            self.assertIn("正文", res.text)
+            self.assertEqual(len(res.extra_texts), 1)
+            self.assertNotIn("file:///", res.extra_texts[0])
+            self.assertIn("橡木镇", res.extra_texts[0])
+
+        with mock.patch.object(
+            tavern_rp,
+            "call_tavern",
+            new=mock.AsyncMock(return_value={
+                "ok": True,
+                "handled": True,
+                "replyText": "单气泡 [链接](file:///tmp/x.txt) 保留文案",
+            }),
+        ):
+            res_single = await tavern_rp.handle_rp_slash_command("/last", str(self.session))
+            self.assertIsInstance(res_single, str)
+            self.assertNotIn("file:///", res_single)
+            self.assertIn("保留文案", res_single)
+
+    async def test_rp_notices_exceeding_chunk_limit_split_into_leading_bubble(self):
+        self.enable()
+        long_body = "剧情正文内容" * 400  # 2400 chars > 2000
+
+        async def fake_impl(prompt, timeout=None, *, rp_data_dir=None, session_dir=None, rp_pre_state=None, rp_notices=None):
+            if rp_notices is not None:
+                rp_notices.append("⚠️ 会话已自动切换至新上下文")
+            return RunResult(text="raw stdout")
+
+        with mock.patch.object(agy, "ensure_gemini_dir", return_value=str(self.session)),              mock.patch.object(agy, "is_first_message", return_value=False),              mock.patch.object(agy.config, "message_chunk_chars", 2000),              mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value={
+                 "ok": True, "storyKey": "s", "beforeCount": 0, "beforeLastTurnId": "",
+             })),              mock.patch.object(agy, "_run_agy_impl", side_effect=fake_impl),              mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock(return_value={
+                 "ok": True,
+                 "hasNewTurn": True,
+                 "formattedText": long_body,
+                 "formattedMessages": [long_body, "📋 **状态栏**\n\n- 地点：`酒馆`"],
+             })):
+            res = await agy.run_agy("继续")
+            self.assertEqual(res.text, "⚠️ 会话已自动切换至新上下文")
+            self.assertEqual(res.extra_texts, (long_body, "📋 **状态栏**\n\n- 地点：`酒馆`"))
+
+    async def test_agy_fresh_session_retry_refreshes_layout_guide_in_cmd(self):
+        self.enable()
+        budget = b"Error: exceeds remaining inline media budget (cap 1048576)"
+
+        class Proc:
+            def __init__(self, out, err, rc=1):
+                self.pid = 777
+                self.returncode = rc
+                self._out, self._err = out, err
+            async def communicate(self):
+                return self._out, self._err
+
+        captured_fresh_cmds = []
+
+        async def fake_retry(fresh_cmd, **kwargs):
+            captured_fresh_cmds.append(list(fresh_cmd))
+            return RunResult(text="retry ok")
+
+        rp_pre_state = {"ok": True, "storyKey": "k", "beforeCount": 0, "layoutGuide": "OLD_LAYOUT_GUIDE"}
+        with mock.patch.object(agy, "ensure_gemini_dir", return_value=str(self.session)),              mock.patch.object(agy, "is_first_message", return_value=False),              mock.patch.object(agy, "clear_initialized"),              mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value={
+                 "ok": True, "storyKey": "k", "beforeCount": 1, "layoutGuide": "REFRESHED_LAYOUT_GUIDE",
+             })),              mock.patch.object(agy, "_run_agy_fresh_session_retry", side_effect=fake_retry),              mock.patch.object(agy.asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=Proc(b"", budget, 1))),              mock.patch.object(agy.asyncio, "to_thread", new=mock.AsyncMock(return_value=[])):
+            res = await agy._run_agy_impl("推门", rp_data_dir=str(self.data), rp_pre_state=rp_pre_state)
+            self.assertEqual(res.text, "retry ok")
+            self.assertEqual(len(captured_fresh_cmds), 1)
+            retry_prompt = captured_fresh_cmds[0][captured_fresh_cmds[0].index("-p") + 1]
+            self.assertIn("REFRESHED_LAYOUT_GUIDE", retry_prompt)
+            self.assertNotIn("OLD_LAYOUT_GUIDE", retry_prompt)
+            self.assertEqual(rp_pre_state["layoutGuide"], "REFRESHED_LAYOUT_GUIDE")
+
 class TavernRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -919,6 +1036,41 @@ class TavernMessageTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
             await message_flow._process_message_body_inner(None, msg)
         self.assertEqual([c.args[1] for c in send.await_args_list], ["普通模式回复"])
 
+    async def test_multi_bubble_mid_failure_enqueues_remaining_in_order(self):
+        from wechatbridge import message_flow, outbox as outbox_mod
+
+        sent_calls = []
+
+        async def fake_send(client, text, *, context_token="", to_user=""):
+            sent_calls.append(text)
+            if len(sent_calls) == 2:
+                return None  # simulate failure on bubble #2 (already queued by real send_to_user)
+            return {"ret": 0}
+
+        enqueued = []
+
+        def fake_append(item):
+            enqueued.append(item)
+
+        with mock.patch.object(outbox_mod, "_outbox_append", side_effect=fake_append):
+            ok = await message_flow._send_bubbles_in_order(
+                fake_send,
+                lambda res: bool(res),
+                None,
+                "第一幕气泡",
+                ("第二幕气泡", "第三幕气泡", "📋 状态栏气泡"),
+                context_token="ctx",
+                to_user="u1",
+            )
+
+        self.assertFalse(ok)
+        # Bubble #3 and #4 must NOT be sent directly after #2 failed; they must enter outbox in exact order.
+        self.assertEqual(sent_calls, ["第一幕气泡", "第二幕气泡"])
+        self.assertEqual(
+            [item["text"] for item in enqueued],
+            ["第三幕气泡", "📋 状态栏气泡"],
+        )
+
 class TavernNodeTests(unittest.IsolatedAsyncioTestCase):
     """Run real Node with isolated fixture ESM adapters; no installed Tavern or network needed."""
     def setUp(self):
@@ -1034,6 +1186,11 @@ export function parseRegexImportJson(raw) {
 export function stripHtmlWidgetsFromText(s) { return s.replace(/<script>[\\s\\S]*?<\\/script>/g, '').trim(); }
 export function stripCustomXmlTags(s) { return s.replace(/<(status|state|summary|meta)>[\\s\\S]*?<\\/\\1>/g, '').replace(/<[^>]+>/g, '').trim(); }
 export function formatImTurnOutput({turn, charName}) { return { text:'✦ ' + charName + ' · 第 #' + turn.index + ' 楼\\n' + turn.narrative }; }
+export function extractThinkingBlocks(s) {
+  const blocks = [];
+  const stripped = String(s || '').replace(/<(thinking|thought)>([\\s\\S]*?)<\\/\\1>/gi, (_m, _t, inner) => { blocks.push(inner.trim()); return ''; }).trim();
+  return { thinking: blocks.join('\\n\\n'), stripped };
+}
 ''')
         (dist / "core/writer-lease.js").write_text("export function clearAllLeases(s) { s.writerLease = undefined; }")
         (dist / "core/story-turn-handoff.js").write_text("export function clearTurnHandoff(s) { s.handoffCleared = true; } export function clearPlotHandoff() {}")
@@ -1736,6 +1893,158 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
 
         last = await self.cli("slash", "--text", "/last")
         self.assertEqual(last["formattedMessages"], msgs2)
+
+    async def test_v1234_markdown_parser_status_and_breathing_hardening(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p["storyKey"])
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        # 1. quoteLines inline triple backticks preserved + CommonMark CJK punct next to **/*
+        #    + ~~~ fence protection + basic_info empty slot preservation + <status> angle brackets,
+        #    nested braces, mixed pipe/plain lines.
+        narrative_1 = (
+            "<blockquote>行内含 ```关键代码``` 文本不能丢</blockquote>\n\n"
+            "她低声喊道<b>“停下！”</b>随后快步转身，又说<i>（别出声）</i>继续前行。\n\n"
+            "~~~markdown\n# 围栏内标题\n<b>保留标签</b>\n<status>{basic_info|假的|假的}</status>\n---\n~~~\n\n"
+            "<status>\n"
+            "{basic_info|https://img.example/a.png||橡木镇酒馆||准备出发}\n"
+            "{inventory|{红药水}x2|铁剑}\n"
+            "生命 < 50 且 魔力 > 10\n"
+            "</status>"
+        )
+        t1 = {"turnId": "h-1", "index": 1, "narrative": narrative_1}
+        story_file.write_text(json.dumps(t1, ensure_ascii=False) + "\n", encoding="utf-8")
+        post1 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        msgs1 = post1["formattedMessages"]
+        self.assertEqual(len(msgs1), 2)
+        body1, card1 = msgs1[0], msgs1[1]
+
+        # quoteLines keeps inline ``` text intact inside blockquote
+        self.assertIn("> 行内含 ```关键代码``` 文本不能丢", body1)
+        # CommonMark spacing around CJK punctuation adjacent to ** and *
+        self.assertIn("她低声喊道 **“停下！”** 随后快步转身", body1)
+        self.assertIn("又说 *（别出声）* 继续前行", body1)
+        # ~~~ fenced block completely preserved
+        self.assertIn("~~~markdown\n# 围栏内标题\n<b>保留标签</b>\n<status>{basic_info|假的|假的}</status>\n---\n~~~", body1)
+        # basic_info empty slot does not shift location into time or recent into identity
+        self.assertIn("**地点**：`橡木镇酒馆`", card1)
+        self.assertNotIn("**时间**：`橡木镇酒馆`", card1)
+        self.assertIn("**近况**：准备出发", card1)
+        self.assertNotIn("**身份**：准备出发", card1)
+        # nested braces & angle brackets & mixed plain lines preserved
+        self.assertIn("{红药水}x2", card1)
+        self.assertIn("生命 < 50 且 魔力 > 10", card1)
+
+        # 2. Unclosed <status> tail fallback
+        narrative_2 = "夜色渐深，她推开木门走入风雪之中。\n\n<status>{basic_info|子夜|北门哨塔|斥候|潜伏观察}"
+        t2 = {"turnId": "h-2", "index": 2, "narrative": narrative_2}
+        story_file.write_text(
+            json.dumps(t1, ensure_ascii=False) + "\n" + json.dumps(t2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        post2 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "1", "--before-turn-id", "h-1")
+        self.assertEqual(len(post2["formattedMessages"]), 2)
+        self.assertNotIn("<status>", post2["formattedMessages"][0])
+        self.assertIn("北门哨塔", post2["formattedMessages"][1])
+
+        # 3. customStatusCard never leaks <thinking> draft status, and respects includeStats:false
+        narrative_3 = (
+            "<thinking>草稿阶段：<status>{basic_info|泄露时间|泄露地点|泄露身份|泄露近况}</status></thinking>\n"
+            "正式剧情正文，没有任何状态栏。"
+        )
+        t3 = {
+            "turnId": "h-3",
+            "index": 3,
+            "narrative": "正式剧情正文，没有任何状态栏。",
+            "displayNarrative": narrative_3,
+        }
+        story_file.write_text(json.dumps(t3, ensure_ascii=False) + "\n", encoding="utf-8")
+        post3 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        self.assertEqual(len(post3["formattedMessages"]), 1)
+        self.assertNotIn("泄露地点", post3["formattedText"])
+        self.assertNotIn("📋 **状态栏**", post3["formattedText"])
+
+        # Explicit includeStats: false hides custom status card
+        cfg_path = self.data / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg.setdefault("imBridge", {})["outputFormat"] = {"mode": "clean", "includeStats": False}
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        story_file.write_text(json.dumps(t2, ensure_ascii=False) + "\n", encoding="utf-8")
+        post_no_stats = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        self.assertEqual(len(post_no_stats["formattedMessages"]), 1)
+        self.assertNotIn("📋 **状态栏**", post_no_stats["formattedText"])
+
+        # Restore includeStats: true
+        cfg["imBridge"]["outputFormat"] = {"mode": "clean", "includeStats": True}
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    async def test_v1234_breathing_orphan_markers_underscores_and_corner_quotes(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p["storyKey"])
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        para = (
+            "酒馆墙角的油灯忽明忽暗，账本上留着一枚孤立的 * 记号和另一处孤立的 ** 批注，旁边还抄着变量名 foo_bar_baz 的编号。"
+            "**她反手按住剑柄，眼神锐利地扫过整座大堂，连柜台后的铜铃都仿佛屏住了呼吸。**她迈步走到柜台前停住。"
+            "「老板，那只铁匣究竟藏在哪层暗格里？」"
+            "__掌柜的手指微微一颤，杯沿的麦芽酒顺着木纹淌了下来，却仍强作镇定地摇了摇头。__他勉强挤出一丝笑容。"
+            "「客官说笑了，这儿只有陈年麦酒，哪来的什么铁匣。」"
+            "她轻轻笑了一声，把一枚刻着北境徽记的银币稳稳按在木台上，清脆的声响让大堂瞬间安静下来。"
+        )
+        t = {"turnId": "br-v1234", "index": 1, "narrative": para}
+        story_file.write_text(json.dumps(t, ensure_ascii=False) + "\n", encoding="utf-8")
+        post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        body = post["formattedMessages"][0]
+        # Lossless modulo whitespace
+        body_no_hdr = body.split("\n\n", 1)[1]
+        self.assertEqual(re.sub(r"\s+", "", body_no_hdr), re.sub(r"\s+", "", para))
+        # Corner quotes 「...」 split into standalone dialogue segments
+        self.assertIn("\n\n「老板，那只铁匣究竟藏在哪层暗格里？」\n\n", body_no_hdr)
+        self.assertIn("\n\n「客官说笑了，这儿只有陈年麦酒，哪来的什么铁匣。」\n\n", body_no_hdr)
+        # Paired **bold** and __bold__ stay intact inside their paragraphs (never torn by orphan * / **)
+        self.assertIn("**她反手按住剑柄，眼神锐利地扫过整座大堂，连柜台后的铜铃都仿佛屏住了呼吸。**", body_no_hdr)
+        self.assertIn("__掌柜的手指微微一颤，杯沿的麦芽酒顺着木纹淌了下来，却仍强作镇定地摇了摇头。__", body_no_hdr)
+        self.assertIn("foo_bar_baz", body_no_hdr)
+
+    async def test_v1234_scene_split_leading_hr_oversized_scene_and_layout_guide_modes(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p["storyKey"])
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        # 1. Leading --- must not isolate floor header into its own bubble,
+        #    and a single scene > 1900 chars must fall back to secondary paragraph/sentence splitting <= 1900.
+        para_a = "第一段长剧情描写：暴雪拍打着北境堡垒的厚重石门，火盆里的炭火发出噼啪声响，守卫紧握长矛注视着漆黑的雪原。" * 18
+        para_b = "第二段长剧情描写：密室深处的青铜齿轮缓缓咬合，尘封百年的石碑露出了暗红色的刻痕，空气中弥漫着冷铁与松脂的气息。" * 18
+        narrative_oversized = f"---\n\n{para_a}\n\n{para_b}"
+        self.assertGreater(len(narrative_oversized), 1900)
+        t = {"turnId": "ov-1", "index": 1, "narrative": narrative_oversized}
+        story_file.write_text(json.dumps(t, ensure_ascii=False) + "\n", encoding="utf-8")
+        post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        msgs = post["formattedMessages"]
+        self.assertGreaterEqual(len(msgs), 2)
+        # First bubble must contain both the floor header and prose (not isolated header alone)
+        self.assertTrue(msgs[0].startswith("✦ **星辰老板** · `#1`"))
+        self.assertIn("第一段长剧情描写", msgs[0])
+        for m in msgs:
+            self.assertLessEqual(len(m), 1900)
+
+        # 2. raw and summary output modes return empty layoutGuide; clean restores it
+        cfg_path = self.data / "config.json"
+        for mode, expect_empty in (("raw", True), ("summary", True), ("clean", False)):
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg.setdefault("imBridge", {})["outputFormat"] = {"mode": mode}
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+            pre = await self.cli("pre-turn")
+            if expect_empty:
+                self.assertEqual(pre.get("layoutGuide"), "", msg=f"mode={mode} should return empty layoutGuide")
+            else:
+                self.assertEqual(pre.get("layoutGuide"), tavern_rp.WECHAT_RP_LAYOUT_GUIDE)
 
 if __name__ == "__main__":
     unittest.main()

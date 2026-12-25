@@ -112,7 +112,7 @@ async def _handle_slash(
             reply = await tavern_rp.disable_rp_mode(session_dir)
             if not reply.get("ok"):
                 return format_info("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；酒馆清理未完成，请检查插件配置。")
-            return format_ok("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；角色卡和剧情存档仍保留。")
+            return tavern_rp._card_ok("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；角色卡和剧情存档仍保留。")
         return await tavern_rp.handle_rp_command(args, session_dir)
 
     if tavern_rp.is_rp_mode_active() and cmd in tavern_rp.RP_SLASH_COMMANDS:
