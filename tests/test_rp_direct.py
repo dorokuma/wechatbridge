@@ -1602,5 +1602,51 @@ class TestSpresetRuntime(DirectRpFixture):
         self.assertEqual(res.status, RunStatus.OK)
         self.assertIn("艾琳娜回应了你的普通问候。", res.text)
 
+    async def test_v1251_direct_commit_and_numeric_choice_expansion_for_unnumbered_xml_options(self):
+        self._seed_card_and_preset()
+        # Commit a turn whose model output uses unnumbered <option> tags with leading emoji + [label]：
+        assembled0 = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "推开石门"},
+        )
+        self.assertTrue(assembled0.get("ok"), assembled0)
+
+        committed = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={
+                "storyKey": assembled0["storyKey"],
+                "expectedBeforeCount": 0,
+                "expectedBeforeTurnId": "",
+                "userInput": "推开石门",
+                "rawReply": (
+                    "你举着火把凑近半开的石门。\n\n"
+                    "<options>\n"
+                    "<option>🧐 [稳妥搜刮]：独自上前挑起蓝魔石与怀表，收齐两枚铭牌立刻撤回镇上</option>\n"
+                    "<option>🚪 [谨慎探路]：让莱拉退到十步外，自己凑近门缝用火把窥探内部</option>\n"
+                    "<option>😏 [调侃解压]：趁战斗刚歇低声安抚同伴顺便商量去留</option>\n"
+                    "</options>"
+                ),
+            },
+        )
+        self.assertTrue(committed.get("ok"), committed)
+        card = committed["formattedMessages"][-1]
+        self.assertIn("1. **🧐 [稳妥搜刮]** 独自上前挑起蓝魔石与怀表，收齐两枚铭牌立刻撤回镇上", card)
+        self.assertIn("2. **🚪 [谨慎探路]** 让莱拉退到十步外，自己凑近门缝用火把窥探内部", card)
+        self.assertIn("3. **😏 [调侃解压]** 趁战斗刚歇低声安抚同伴顺便商量去留", card)
+        for bad in ("<option", "</option>", "[[", "]]", "1. 1."):
+            self.assertNotIn(bad, card)
+
+        # Next turn: replying "2" expands cleanly via assemble-direct-messages
+        assembled2 = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "2"},
+        )
+        self.assertTrue(assembled2.get("ok"), assembled2)
+        self.assertIn("让莱拉退到十步外，自己凑近门缝用火把窥探内部", assembled2.get("resolvedUserInput", ""))
+        self.assertNotIn("<option", assembled2.get("resolvedUserInput", ""))
+
 if __name__ == "__main__":
     unittest.main()

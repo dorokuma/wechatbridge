@@ -1265,6 +1265,14 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertEqual(proc.returncode, 0, err)
         return json.loads(out)
 
+    async def cli_stdin(self, cmd, payload):
+        proc = await asyncio.create_subprocess_exec(
+            tavern_rp.resolve_node_bin(), str(Path(tavern_rp.__file__).with_name("tavern_bridge_cli.mjs")), cmd,
+            env=self.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await proc.communicate(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        self.assertEqual(proc.returncode, 0, err)
+        return json.loads(out)
+
     def card_json(self):
         p = self.root / "fixture-card.json"
         p.write_text('{"spec":"chara_card_v2","data":{"name":"星辰老板","description":"经营酒馆","first_mes":"欢迎<script>bad</script><status>open</status>"},"prompts":[{"content":"must remain card"}],"entries":{"0":{"content":"must remain card"}}}')
@@ -2243,6 +2251,167 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
 
         self.assertEqual(tavern_rp._resolve_selected_action("1", ("唯一行动",)), "1")
         self.assertEqual(tavern_rp._resolve_selected_action("选1", ("唯一行动",)), "选1\n【已选行动】唯一行动")
+
+    async def test_v1251_unnumbered_xml_options_strip_tags_and_prefer_raw_status(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p0 = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p0["storyKey"])
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        # 1) Turn #16 regression: <option>1. [温柔] ..., <option id="1">1. [[温柔]], and dirty persisted turn.options
+        turn16 = {
+            "turnId": "turn-16",
+            "index": 16,
+            "options": [
+                {"label": "<option>1. [谨慎]", "category": "<option>1. [谨慎]", "text": "😏 让精灵打头阵探路</option>"},
+                {"label": "<option id=\"2\">2. [[试探]]", "category": "行动", "text": "😈 捡块碎石丢向拐角</option>"},
+                {"label": "<option>3. [温柔]", "category": "行动", "text": "趁着意识渐渐清醒……</option>"},
+            ],
+            "narrative": (
+                "回廊深处传来微弱的风声。\n\n"
+                "<options>\n"
+                "<option>1. [温柔] 趁着意识渐渐清醒，先轻声安抚身旁的莱拉</option>\n"
+                "<option id=\"2\">2. [[试探]]：😈 捡块碎石丢向拐角那只不动的皮靴</option>\n"
+                "<option>3. 直接举起火把照亮前方石门</option>\n"
+                "</options>"
+            ),
+        }
+        story_file.write_text(json.dumps(turn16, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        post16 = await self.cli("post-turn", "--story-key", p0["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        self.assertEqual(len(post16["formattedMessages"]), 2)
+        body16, card16 = post16["formattedMessages"]
+        self.assertIn("回廊深处传来微弱的风声", body16)
+        self.assertNotIn("<option", body16)
+        self.assertIn("1. **[温柔]** 趁着意识渐渐清醒，先轻声安抚身旁的莱拉", card16)
+        self.assertIn("2. **[试探]** 😈 捡块碎石丢向拐角那只不动的皮靴", card16)
+        self.assertIn("3. 直接举起火把照亮前方石门", card16)
+        for bad in ("<option", "</option>", "[[", "]]", "1. 1.", "2. 2.", "3. 3."):
+            self.assertNotIn(bad, card16)
+
+        p16 = await self.cli("pre-turn")
+        self.assertEqual(
+            p16.get("latestOptions"),
+            [
+                "[温柔]：趁着意识渐渐清醒，先轻声安抚身旁的莱拉",
+                "[试探]：😈 捡块碎石丢向拐角那只不动的皮靴",
+                "直接举起火把照亮前方石门",
+            ],
+        )
+
+        # Dirty persisted turn.options without <option> tags in narrative must still be sanitized
+        turn16_dirty_only = {
+            "turnId": "turn-16-dirty",
+            "index": 16,
+            "options": [
+                {"label": "<option>1. [谨慎]", "category": "<option>1. [谨慎]", "text": "😏 让精灵打头阵探路</option>"},
+                {"label": "<option id=\"2\">2. [[温柔]]", "category": "行动", "text": "趁着意识渐渐清醒……</option>"},
+            ],
+            "narrative": "火把在石壁上投下摇曳的光影。",
+        }
+        story_file.write_text(json.dumps(turn16_dirty_only, ensure_ascii=False) + "\n", encoding="utf-8")
+        last16_dirty = await self.cli("slash", "--text", "/last")
+        card16_dirty = last16_dirty["formattedMessages"][1]
+        self.assertIn("1. **[谨慎]** 😏 让精灵打头阵探路", card16_dirty)
+        self.assertIn("2. **[温柔]** 趁着意识渐渐清醒……", card16_dirty)
+        for bad in ("<option", "</option>", "[[", "]]", "1. 1.", "2. 2."):
+            self.assertNotIn(bad, card16_dirty)
+
+        # 2) Turn #18 regression: unnumbered <option> with leading emoji + [label]：
+        turn18 = {
+            "turnId": "turn-18",
+            "index": 18,
+            "narrative": (
+                "战斗刚刚平息，石门半开着透出冷风。\n\n"
+                "<options>\n"
+                "<option>🧐 [稳妥搜刮]：独自上前挑起蓝魔石与怀表，收齐两枚铭牌立刻带两女撤回镇上</option>\n"
+                "<option>🚪 [谨慎探路]：让莱拉和艾拉拉退到十步外，自己凑近半开的石门缝隙用火把窥探内部</option>\n"
+                "<option>😏 [调侃解压]：趁战斗刚歇捏捏艾拉拉发软的腰窝，再搂着小莱拉顺便商量撤退还是继续</option>\n"
+                "</options>"
+            ),
+        }
+        story_file.write_text(json.dumps(turn18, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        post18 = await self.cli("post-turn", "--story-key", p0["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        self.assertEqual(len(post18["formattedMessages"]), 2)
+        body18, card18 = post18["formattedMessages"]
+        self.assertIn("战斗刚刚平息", body18)
+        self.assertNotIn("<option", body18)
+        self.assertIn("1. **🧐 [稳妥搜刮]** 独自上前挑起蓝魔石与怀表，收齐两枚铭牌立刻带两女撤回镇上", card18)
+        self.assertIn("2. **🚪 [谨慎探路]** 让莱拉和艾拉拉退到十步外，自己凑近半开的石门缝隙用火把窥探内部", card18)
+        self.assertIn("3. **😏 [调侃解压]** 趁战斗刚歇捏捏艾拉拉发软的腰窝，再搂着小莱拉顺便商量撤退还是继续", card18)
+        for bad in ("<option", "</option>", "[[", "]]"):
+            self.assertNotIn(bad, card18)
+
+        p18 = await self.cli("pre-turn")
+        self.assertEqual(
+            p18.get("latestOptions"),
+            [
+                "🧐 [稳妥搜刮]：独自上前挑起蓝魔石与怀表，收齐两枚铭牌立刻带两女撤回镇上",
+                "🚪 [谨慎探路]：让莱拉和艾拉拉退到十步外，自己凑近半开的石门缝隙用火把窥探内部",
+                "😏 [调侃解压]：趁战斗刚歇捏捏艾拉拉发软的腰窝，再搂着小莱拉顺便商量撤退还是继续",
+            ],
+        )
+
+        # Standalone <option> tags without outer <options> wrapper + no-label option
+        turn18_standalone = {
+            "turnId": "turn-18-standalone",
+            "index": 18,
+            "narrative": (
+                "石门后透出潮湿冷气。\n\n"
+                "<option>🧐 [观察]：借着火光清点门后石室的机关痕迹</option>\n"
+                "<option>直接推开石门走进去</option>"
+            ),
+        }
+        story_file.write_text(json.dumps(turn18_standalone, ensure_ascii=False) + "\n", encoding="utf-8")
+        last18_standalone = await self.cli("slash", "--text", "/last")
+        body18_s, card18_s = last18_standalone["formattedMessages"]
+        self.assertNotIn("<option", body18_s)
+        self.assertNotIn("借着火光清点门后石室的机关痕迹", body18_s)
+        self.assertIn("1. **🧐 [观察]** 借着火光清点门后石室的机关痕迹", card18_s)
+        self.assertIn("2. 直接推开石门走进去", card18_s)
+
+        # 3) Turn #20 regression: displayNarrative has <div> HTML status widget while narrative has clean pipe <status>
+        html_widget = (
+            "<div style=\"max-width: 800px; background: linear-gradient(135deg, #f0f4f8, #d9e2ec);\">"
+            "<div style=\"text-align: center;\"><h3>角色状态栏</h3></div>"
+            "<p style=\"color: #2c3e50;\">HTML 装饰卡片内容</p></div>"
+        )
+        turn20 = {
+            "turnId": "turn-20",
+            "index": 20,
+            "narrative": (
+                "八角石室内微风拂过火把。\n\n"
+                "<status>\n"
+                "{basic_info|YOUR_IMAGE_URL|深秋正午12:14（推进2分钟）|橡木镇西郊旧采石场·古代八角石室|38岁落魄骑士老兵|<span>精神饱满</span>&nbsp;准备继续探索}\n"
+                "{skill_info|E级（资深老兵）|手弩速射、战场侦察}\n"
+                "{equipment_info|半旧硬牛皮甲|上弦铁质手弩、松明火把、蓝魔石}\n"
+                "{contract_info|暂无强制魔法契约}\n"
+                "</status>"
+            ),
+            "displayNarrative": f"八角石室内微风拂过火把。\n\n<status>\n{html_widget}\n</status>",
+        }
+        story_file.write_text(json.dumps(turn20, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        last20 = await self.cli("slash", "--text", "/last")
+        self.assertEqual(len(last20["formattedMessages"]), 2)
+        body20, card20 = last20["formattedMessages"]
+        self.assertIn("八角石室内微风拂过火把", body20)
+        self.assertIn("📋 **状态速览**", card20)
+        self.assertIn("深秋正午12:14", card20)
+        self.assertIn("橡木镇西郊旧采石场·古代八角石室", card20)
+        self.assertIn("精神饱满 准备继续探索", card20)
+        for bad in ("<div", "style=", "<span>", "&nbsp;", "HTML 装饰卡片内容"):
+            self.assertNotIn(bad, card20)
+
+        state20 = await self.cli("slash", "--text", "/state")
+        self.assertTrue(state20.get("handled"), state20)
+        state_text = state20.get("replyText") or ""
+        self.assertIn("📋 **完整状态栏**", state_text)
+        self.assertIn("手弩速射、战场侦察", state_text)
+        for bad in ("<div", "style=", "<span>", "&nbsp;", "HTML 装饰卡片内容"):
+            self.assertNotIn(bad, state_text)
 
 if __name__ == "__main__":
     unittest.main()

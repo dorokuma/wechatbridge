@@ -5,6 +5,14 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.25.1] - 2026-12-25
+
+### Fixed
+
+- **酒馆 RP 选项提取、标签清洗与状态栏优先源修复**：
+  - `wechatbridge/tavern_bridge_cli.mjs`：新增统一选项提取与清洗管线（`extractWeChatOptions`、`extractXmlOptionItemsFromText`、`parseRawOptionLine`、`sanitizeWeChatOptionEntry`），支持无数字前缀、带前导 emoji 与 `[标签]：` / `【标签】` 的 `<option>...</option>` 列表，彻底剥离裸露的 `<option>`/`</option>` 标签、重复序号与多余外层括号，统一接入 `buildWeChatOptionsBlock`、`commitDirectTurn`、`resetShared`、`assembleDirectMessages` 与 `pre-turn` 快捷数字展开闭环；`extractCustomStatusBlocksFromTurn` 优先从干净的 `narrative` 提取 `{basic_info|...}` 管道状态块，避免被角色卡正则生成的 HTML `<div>` 装饰卡片覆盖，并在 `sanitizeStatusFieldText` 中解码常见 HTML 实体。
+  - `tests/test_tavern_rp.py` & `tests/test_rp_direct.py`：补齐带序号 `<option>`、无编号带 emoji `<option>`、直连提交与数字快捷回复展开、以及 `displayNarrative` 含 HTML 装饰卡片时的状态栏优先源回归测试。
+
 ## [1.25.0] - 2026-12-25
 
 ### Added

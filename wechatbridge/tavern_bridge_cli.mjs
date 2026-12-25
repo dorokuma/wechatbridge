@@ -835,7 +835,13 @@ function sanitizeStatusFieldText(value) {
     .replace(HTML_COMMENT_RE, '')
     .replace(STYLE_OR_SCRIPT_RE, '')
     .replace(/<br\s*\/?>/gi, ' ')
-    .replace(HTML_REAL_TAG_RE, '');
+    .replace(HTML_REAL_TAG_RE, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
   out = stripHeadingHashes(out);
   return out.replace(/\s+/g, ' ').trim();
 }
@@ -1040,20 +1046,227 @@ function renderCustomStatusCard(rawBlocks, opts = {}) {
   return parseCustomStatusToMarkdown(rawBlocks, opts);
 }
 
+function hasStructuredPipeStatus(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return false;
+  return blocks.some(b => /\{[^{}|\n]+\|[^}]*\}/.test(String(b || '')));
+}
+
+function isHtmlHeavyStatusBlock(block) {
+  const s = String(block || '');
+  return /<(?:div|table|section|article|style|script|header|footer)\b/i.test(s);
+}
+
 function extractCustomStatusBlocksFromTurn(turn, formatter) {
   const rawSource = String(turn?.displayNarrative ?? turn?.narrative ?? '').trim();
   const narrativeSource = String(turn?.narrative ?? turn?.displayNarrative ?? '').trim();
   const narrNoThink = typeof formatter?.extractThinkingBlocks === 'function'
     ? formatter.extractThinkingBlocks(narrativeSource).stripped
     : narrativeSource;
-  let statusBlocks = extractCustomStatusBlocks(narrNoThink).statusBlocks;
-  if (statusBlocks.length === 0 && rawSource && rawSource !== narrativeSource) {
+  const narrBlocks = extractCustomStatusBlocks(narrNoThink).statusBlocks;
+  if (hasStructuredPipeStatus(narrBlocks)) {
+    return narrBlocks;
+  }
+  if (narrBlocks.length > 0 && !narrBlocks.every(isHtmlHeavyStatusBlock)) {
+    return narrBlocks;
+  }
+  if (rawSource && rawSource !== narrativeSource) {
     const rawNoThink = typeof formatter?.extractThinkingBlocks === 'function'
       ? formatter.extractThinkingBlocks(rawSource).stripped
       : rawSource;
-    statusBlocks = extractCustomStatusBlocks(rawNoThink).statusBlocks;
+    const rawBlocks = extractCustomStatusBlocks(rawNoThink).statusBlocks;
+    if (hasStructuredPipeStatus(rawBlocks)) {
+      return rawBlocks;
+    }
+    if (narrBlocks.length > 0) return narrBlocks;
+    return rawBlocks;
   }
-  return statusBlocks;
+  return narrBlocks;
+}
+
+const OPTION_XML_TAG_RE = /<\/?options?\b[^>]*>/gi;
+const OPTION_ITEM_TAG_RE = /<option\b[^>]*>([\s\S]*?)<\/option>/gi;
+const LEADING_OPTION_EMOJI_RE = /^((?:[\p{Extended_Pictographic}\u2600-\u27BF]\uFE0F?(?:\u200D[\p{Extended_Pictographic}\u2600-\u27BF]\uFE0F?)*))\s*/u;
+const LEADING_OPTION_NUM_RE = /^\s*(?:\d{1,2})\s*(?:[.、．)）]|:(?!\d)|：(?!\d))\s*/;
+const GENERIC_OPTION_LABEL_RE = /^(?:选项\s*\d+|行动)$/;
+
+function stripOptionXmlTags(value) {
+  return String(value || '')
+    .replace(OPTION_XML_TAG_RE, '')
+    .replace(/<\/?(?:choice|action|branch|suggestion)s?\b[^>]*>/gi, '')
+    .trim();
+}
+
+function stripOuterOptionBrackets(value) {
+  let out = String(value || '').trim();
+  for (let i = 0; i < 6; i++) {
+    const prev = out;
+    out = out
+      .replace(/^\*\*([\s\S]+?)\*\*$/, '$1')
+      .replace(/^\[([\s\S]+?)\]$/, '$1')
+      .replace(/^【([\s\S]+?)】$/, '$1')
+      .trim();
+    if (out === prev) break;
+  }
+  return out;
+}
+
+function cleanOptionLabelAndEmoji(rawLabel) {
+  let s = stripOptionXmlTags(rawLabel).replace(/^[-*•]\s+/, '').trim();
+  let emoji = '';
+  for (let i = 0; i < 6; i++) {
+    const prev = s;
+    s = s.replace(LEADING_OPTION_NUM_RE, '').trim();
+    if (!emoji) {
+      const em = LEADING_OPTION_EMOJI_RE.exec(s);
+      if (em) {
+        emoji = em[1].trim();
+        s = s.slice(em[0].length).trim();
+      }
+    }
+    s = stripOuterOptionBrackets(s);
+    s = s.replace(/[：:]\s*$/, '').trim();
+    if (s === prev) break;
+  }
+  s = stripOuterOptionBrackets(s).replace(LEADING_OPTION_NUM_RE, '').replace(/[：:]\s*$/, '').trim();
+  if (GENERIC_OPTION_LABEL_RE.test(s)) s = '';
+  return { emoji, label: s };
+}
+
+function parseRawOptionLine(rawLine) {
+  let cleaned = stripOptionXmlTags(rawLine)
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .replace(/^[-*•]\s+/, '')
+    .trim();
+  if (!cleaned) return null;
+
+  for (let i = 0; i < 3; i++) {
+    const next = cleaned.replace(LEADING_OPTION_NUM_RE, '').trim();
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  if (!cleaned) return null;
+
+  let emoji = '';
+  const em = LEADING_OPTION_EMOJI_RE.exec(cleaned);
+  if (em) {
+    const afterEmoji = cleaned.slice(em[0].length).trim();
+    // Keep emoji as prefix when followed by a bracketed/bold label; otherwise keep inside text
+    if (/^(?:\*\*|\[|【)/.test(afterEmoji)) {
+      emoji = em[1].trim();
+      cleaned = afterEmoji;
+    }
+  }
+
+  let label = '';
+  let text = cleaned;
+
+  const bracketed = /^(?:\*\*(\[+[^\]]{1,32}\]+|【+[^】]{1,32}】+|[^*：:]{1,24})\*\*|(\[+[^\]]{1,32}\]+)|(【+[^】]{1,32}】+))\s*(?:[：:]\s*|\s+)(.+)$/.exec(cleaned);
+  if (bracketed) {
+    const rawCat = bracketed[1] || bracketed[2] || bracketed[3] || '';
+    const rest = (bracketed[4] || '').trim();
+    if (rest) {
+      const cleanedCat = cleanOptionLabelAndEmoji(rawCat);
+      if (!emoji && cleanedCat.emoji) emoji = cleanedCat.emoji;
+      label = cleanedCat.label;
+      text = rest;
+    }
+  } else {
+    const colonLabeled = /^([^\s：:*\[\]【】]{1,12})\s*[：:]\s*(.+)$/.exec(cleaned);
+    if (colonLabeled) {
+      const rawCat = colonLabeled[1] || '';
+      const rest = (colonLabeled[2] || '').trim();
+      if (rest) {
+        const cleanedCat = cleanOptionLabelAndEmoji(rawCat);
+        if (!emoji && cleanedCat.emoji) emoji = cleanedCat.emoji;
+        label = cleanedCat.label;
+        text = rest;
+      }
+    }
+  }
+
+  text = stripOptionXmlTags(text).replace(/^[：:]\s*/, '').trim();
+  if (!text) return null;
+  return {
+    ...(emoji ? { emoji } : {}),
+    label,
+    category: label || '行动',
+    text,
+  };
+}
+
+function sanitizeWeChatOptionEntry(entry) {
+  if (typeof entry === 'string') {
+    return parseRawOptionLine(entry);
+  }
+  if (!entry || typeof entry !== 'object') return null;
+  let text = stripOptionXmlTags(entry.text ?? '');
+  let emoji = stripOptionXmlTags(entry.emoji ?? '').trim();
+  const rawLabel = stripOptionXmlTags(entry.label ?? entry.category ?? '');
+  const labelInfo = cleanOptionLabelAndEmoji(rawLabel);
+  if (!emoji && labelInfo.emoji) emoji = labelInfo.emoji;
+  let label = labelInfo.label;
+
+  text = text.replace(/\s*\r?\n\s*/g, ' ').replace(/^[-*•]\s+/, '').trim();
+  for (let i = 0; i < 3; i++) {
+    const next = text.replace(LEADING_OPTION_NUM_RE, '').trim();
+    if (next === text) break;
+    text = next;
+  }
+  text = text.replace(/^[：:]\s*/, '').trim();
+
+  if (!text && rawLabel) {
+    return parseRawOptionLine(rawLabel);
+  }
+  if (!text) return null;
+
+  // Check if text itself starts with an inline [label] / 【label】 / **[label]** (with optional emoji)
+  const parsedFromText = parseRawOptionLine(text);
+  if (parsedFromText && parsedFromText.label) {
+    if (!label || label === parsedFromText.label) {
+      label = parsedFromText.label;
+      if (!emoji && parsedFromText.emoji) emoji = parsedFromText.emoji;
+      text = parsedFromText.text;
+    }
+  }
+
+  text = stripOptionXmlTags(text).replace(/^[：:]\s*/, '').trim();
+  if (!text) return null;
+  return {
+    ...(emoji ? { emoji } : {}),
+    label,
+    category: label || '行动',
+    text,
+  };
+}
+
+function extractXmlOptionItemsFromText(sourceText) {
+  const text = String(sourceText || '').trim();
+  if (!text) return [];
+  // Prefer <option> tags inside the last <options>...</options> block
+  let lastContainerBody = '';
+  mapOutsideFencedCode(text, seg => {
+    OPTION_TAG_RE.lastIndex = 0;
+    let m;
+    while ((m = OPTION_TAG_RE.exec(seg)) !== null) {
+      if (m[2]?.trim() && /<option\b/i.test(m[2])) {
+        lastContainerBody = m[2].trim();
+      }
+    }
+    return seg;
+  });
+
+  const scanTarget = lastContainerBody || text;
+  const items = [];
+  mapOutsideFencedCode(scanTarget, seg => {
+    OPTION_ITEM_TAG_RE.lastIndex = 0;
+    let m;
+    while ((m = OPTION_ITEM_TAG_RE.exec(seg)) !== null) {
+      const parsed = parseRawOptionLine(m[1]);
+      if (parsed) items.push(parsed);
+    }
+    return seg;
+  });
+  return items;
 }
 
 function stripOptionBlocksForWeChat(text) {
@@ -1061,52 +1274,91 @@ function stripOptionBlocksForWeChat(text) {
     seg
       .replace(OPTION_TAG_RE, '\n\n')
       .replace(UNCLOSED_OPTION_TAIL_RE, '\n\n')
+      .replace(OPTION_ITEM_TAG_RE, '\n\n')
   );
 }
 
-function extractLocalTurnOptions(turn) {
-  if (Array.isArray(turn?.options) && turn.options.length > 0) {
-    return turn.options
-      .map((o, idx) => ({
-        label: String(o?.label || o?.category || `选项 ${idx + 1}`).trim(),
-        category: String(o?.category || o?.label || '行动').trim(),
-        text: String(o?.text || '').trim(),
-      }))
-      .filter(o => o.text.length > 0);
-  }
-  const raw = String(turn?.displayNarrative ?? turn?.narrative ?? '').trim();
-  if (!raw) return [];
-  OPTION_TAG_RE.lastIndex = 0;
-  let match;
-  let lastBody = '';
-  while ((match = OPTION_TAG_RE.exec(raw)) !== null) {
-    if (match[2]?.trim()) lastBody = match[2].trim();
-  }
-  if (!lastBody) return [];
-  const parsed = [];
-  for (const rawLine of lastBody.split(/\r?\n/)) {
-    const cleaned = rawLine.trim().replace(/^[-*•]\s+/, '').trim();
-    if (!cleaned) continue;
-    const labeled = /^(?:(\d+)[.、)）]\s*)?(?:\*\*([^：:*]{1,24})\*\*|\[([^\]]{1,24})\]|【([^】]{1,24})】|([^：:*]{1,16}))\s*[：:]\s*(.+)$/.exec(cleaned);
-    if (labeled) {
-      const cat = (labeled[2] || labeled[3] || labeled[4] || labeled[5] || '').trim();
-      const text = labeled[6].trim();
-      if (text) {
-        parsed.push({ label: cat || `选项 ${parsed.length + 1}`, category: cat || '行动', text });
-        continue;
-      }
+function extractLocalTurnOptions(turn, formatter) {
+  const candidates = [];
+  const narr = String(turn?.narrative ?? '').trim();
+  const disp = String(turn?.displayNarrative ?? '').trim();
+  if (narr) candidates.push(narr);
+  if (disp && disp !== narr) candidates.push(disp);
+
+  for (const raw of candidates) {
+    const noThink = typeof formatter?.extractThinkingBlocks === 'function'
+      ? formatter.extractThinkingBlocks(raw).stripped
+      : raw;
+    OPTION_TAG_RE.lastIndex = 0;
+    let match;
+    let lastBody = '';
+    while ((match = OPTION_TAG_RE.exec(noThink)) !== null) {
+      if (match[2]?.trim()) lastBody = match[2].trim();
     }
-    const numbered = /^(\d+)[.、)）]\s+(.+)$/.exec(cleaned);
-    if (numbered && numbered[2].trim()) {
-      parsed.push({ label: `选项 ${parsed.length + 1}`, category: '行动', text: numbered[2].trim() });
+    if (!lastBody) continue;
+    const parsed = [];
+    for (const rawLine of lastBody.split(/\r?\n/)) {
+      const item = parseRawOptionLine(rawLine);
+      if (item) parsed.push(item);
     }
+    if (parsed.length > 0) return parsed;
   }
-  return parsed;
+  return [];
 }
 
-function extractSelectableOptionsForPreTurn(turns, card, cfg) {
+function extractWeChatOptions(turn, formatter) {
+  if (!turn || typeof turn !== 'object') return [];
+  const candidates = [];
+  const narr = String(turn.narrative ?? '').trim();
+  const disp = String(turn.displayNarrative ?? '').trim();
+  if (narr) candidates.push(narr);
+  if (disp && disp !== narr) candidates.push(disp);
+
+  // 1. Prioritize explicit <option>...</option> items (numbered or unnumbered, with or without emoji/label)
+  for (const raw of candidates) {
+    const noThink = typeof formatter?.extractThinkingBlocks === 'function'
+      ? formatter.extractThinkingBlocks(raw).stripped
+      : raw;
+    const xmlItems = extractXmlOptionItemsFromText(noThink);
+    if (xmlItems.length > 0) return xmlItems;
+  }
+
+  // 2. Stored structured turn.options (always sanitized)
+  if (Array.isArray(turn.options) && turn.options.length > 0) {
+    const sanitized = turn.options.map(sanitizeWeChatOptionEntry).filter(Boolean);
+    if (sanitized.length > 0) return sanitized;
+  }
+
+  // 3. Upstream formatter.extractTurnOptions (sanitized)
+  if (typeof formatter?.extractTurnOptions === 'function') {
+    const upstream = formatter.extractTurnOptions(turn);
+    if (Array.isArray(upstream) && upstream.length > 0) {
+      const sanitized = upstream.map(sanitizeWeChatOptionEntry).filter(Boolean);
+      if (sanitized.length > 0) return sanitized;
+    }
+  }
+
+  // 4. Local <options> / <choices> numbered/labeled fallback
+  return extractLocalTurnOptions(turn, formatter);
+}
+
+function formatOptionForQuickReply(opt) {
+  if (!opt || !opt.text) return '';
+  if (opt.label) {
+    return opt.emoji ? `${opt.emoji} [${opt.label}]：${opt.text}` : `[${opt.label}]：${opt.text}`;
+  }
+  return opt.emoji ? `${opt.emoji} ${opt.text}` : opt.text;
+}
+
+function extractSelectableOptionsForPreTurn(turns, card, cfg, formatter) {
   const previous = Array.isArray(turns) ? turns.at(-1) : null;
   if (previous?.userOnly) return [];
+  if (previous) {
+    const extracted = extractWeChatOptions(previous, formatter);
+    if (extracted.length > 0) {
+      return extracted.map(formatOptionForQuickReply).filter(Boolean);
+    }
+  }
   let sourceText = previous?.narrative ?? '';
   if (!sourceText && (!Array.isArray(turns) || turns.length === 0) && card) {
     const altIdx = cfg?.activeGreetingIndices?.[cfg?.activeCardId || ''];
@@ -1115,30 +1367,10 @@ function extractSelectableOptionsForPreTurn(turns, card, cfg) {
       ? String(alts[altIdx - 1])
       : String(card.firstMessage || '');
   }
-  // Match Tavern-In-AGY story-input.ts numberedActions()
-  const bodies = [];
-  mapOutsideFencedCode(String(sourceText || ''), seg => {
-    OPTION_TAG_RE.lastIndex = 0;
-    let m;
-    while ((m = OPTION_TAG_RE.exec(seg)) !== null) {
-      if (m[2]?.trim()) bodies.push(m[2].trim());
-    }
-    return seg;
-  });
-  let numbered = [];
-  if (bodies.length === 1) {
-    const menu = bodies[0];
-    const labels = [...menu.matchAll(/(?:^|\s)([1-9]\d?)[.、．)）:：](?!\d)\s*/g)];
-    if (labels.length > 0 && !labels.some((m, i) => Number(m[1]) !== i + 1)) {
-      numbered = labels
-        .map((label, i) => menu.slice(label.index + label[0].length, labels[i + 1]?.index).trim())
-        .filter(Boolean);
-    }
-  }
-  const structured = Array.isArray(previous?.options)
-    ? previous.options.map(o => String(o?.text || '').trim()).filter(Boolean)
-    : [];
-  return numbered.length > structured.length ? numbered : structured;
+  if (!sourceText) return [];
+  return extractWeChatOptions({ narrative: sourceText }, formatter)
+    .map(formatOptionForQuickReply)
+    .filter(Boolean);
 }
 
 function buildBasicStatsLine(turn) {
@@ -1171,29 +1403,20 @@ function buildWeChatMvuBlock(turn, { userName, charName, mvuFormatter }) {
 }
 
 function buildWeChatOptionsBlock(turn, formatter) {
-  let options = typeof formatter?.extractTurnOptions === 'function'
-    ? formatter.extractTurnOptions(turn)
-    : [];
-  if (!Array.isArray(options) || options.length === 0) {
-    options = extractLocalTurnOptions(turn);
-  }
+  const options = extractWeChatOptions(turn, formatter);
   if (!Array.isArray(options) || options.length === 0) return '';
   const lines = options
     .map((o, idx) => {
-      let text = String(o?.text || '').trim();
+      const text = String(o?.text || '').trim();
       if (!text) return '';
-      let label = String(o?.label || o?.category || '').trim();
-      // Normalize if model wrote `1. **[标签]** 描述` without colon and upstream fell back to generic `选项 N`
-      const inlineLabel = /^(?:\*\*\[([^\]]{1,24})\]\*\*|\[([^\]]{1,24})\]|【([^】]{1,24})】)\s*[：:]?\s*(.+)$/.exec(text);
-      if (inlineLabel) {
-        const extractedLabel = (inlineLabel[1] || inlineLabel[2] || inlineLabel[3] || '').trim();
-        const extractedText = inlineLabel[4].trim();
-        if (extractedLabel && extractedText && (!label || /^选项\s*\d+$/.test(label) || label === extractedLabel)) {
-          label = extractedLabel;
-          text = extractedText;
-        }
+      const label = String(o?.label || '').trim();
+      const emoji = String(o?.emoji || '').trim();
+      if (label) {
+        return emoji
+          ? `${idx + 1}. **${emoji} [${label}]** ${text}`
+          : `${idx + 1}. **[${label}]** ${text}`;
       }
-      return label ? `${idx + 1}. **[${label}]** ${text}` : `${idx + 1}. ${text}`;
+      return emoji ? `${idx + 1}. ${emoji} ${text}` : `${idx + 1}. ${text}`;
     })
     .filter(Boolean);
   return lines.length > 0 ? `**可选行动**（回复数字或直接输入）\n${lines.join('\n')}` : '';
@@ -1264,14 +1487,7 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
       primarySections.push(quoteLines(allThinking.join('\n\n'), '思考过程'));
     }
     const statusExtracted = extractCustomStatusBlocks(extracted.stripped);
-    let statusBlocks = statusExtracted.statusBlocks;
-    // Never fall back to scanning raw <thinking> content; only inspect displayNarrative after stripping thinking.
-    if (statusBlocks.length === 0 && rawSource && rawSource !== narrativeSource) {
-      const rawNoThink = typeof formatter?.extractThinkingBlocks === 'function'
-        ? formatter.extractThinkingBlocks(rawSource).stripped
-        : rawSource;
-      statusBlocks = extractCustomStatusBlocks(rawNoThink).statusBlocks;
-    }
+    const statusBlocks = extractCustomStatusBlocksFromTurn(turn, formatter);
     const hideCustomStatus = format?.includeStats === false;
     customStatusCard = hideCustomStatus ? '' : parseCustomStatusToMarkdown(statusBlocks, { compact: true });
 
@@ -1615,7 +1831,7 @@ async function resetShared(ctx, { fork = false, sync = false } = {}) {
     );
     shared.state = { ...types.createDefaultState(), ...(latest?.statsSnapshot || {}) };
     shared.turnCount = turns.length;
-    shared.latestOptions = latest?.options || [];
+    shared.latestOptions = latest ? extractWeChatOptions(latest) : [];
   }
   storage.saveSession(shared);
   if (fork && card) storage.setPendingFork({ cardId: card.id, turns,
@@ -2580,13 +2796,25 @@ async function assembleDirectMessages(ctx, payload) {
   }
 
   const rawUserInput = typeof payload.userInput === 'string' ? payload.userInput : '';
-  const { userInput: resolvedUserInput, history, scanMessages } = storyInputMod.buildStoryInput(
-    turns,
+  const turnsForInput = turns.length > 0 && !turns.at(-1)?.userOnly
+    ? [...turns.slice(0, -1), { ...turns.at(-1), options: extractWeChatOptions(turns.at(-1)) }]
+    : turns;
+  const builtStoryInput = storyInputMod.buildStoryInput(
+    turnsForInput,
     rawUserInput,
     cfg,
     card,
     storyKey
   );
+  let resolvedUserInput = builtStoryInput.userInput;
+  const { history, scanMessages } = builtStoryInput;
+  if (/^[1-9]\d?$/.test(resolvedUserInput.trim())) {
+    const choiceIdx = Number(resolvedUserInput.trim()) - 1;
+    const latestChoices = extractSelectableOptionsForPreTurn(turns, card, cfg);
+    if (choiceIdx >= 0 && choiceIdx < latestChoices.length) {
+      resolvedUserInput = latestChoices[choiceIdx];
+    }
+  }
   const trimmedUserInput = resolvedUserInput.trim();
 
   const needsEjs = (typeof ejsEngine.hasEjsInAssets === 'function' && ejsEngine.hasEjsInAssets(card, preset, allBooks))
@@ -3202,20 +3430,10 @@ async function commitDirectTurn(ctx, payload) {
   const text = storyLogMod.storyTurnText(narrativeCleaned, splitRes.displayText);
 
   // Extract options before display regex mutates or folds custom tags
-  let extractedOptions = typeof deps.formatter?.extractTurnOptions === 'function'
-    ? deps.formatter.extractTurnOptions({ narrative: text.narrative, displayNarrative: text.displayNarrative })
-    : [];
-  if (!Array.isArray(extractedOptions) || extractedOptions.length === 0) {
-    extractedOptions = extractLocalTurnOptions({ narrative: text.narrative, displayNarrative: text.displayNarrative });
-  }
-  const normalizedOptions = (extractedOptions || [])
-    .map((o, idx) => {
-      const optText = String(o?.text ?? o?.label ?? '').trim();
-      const label = String(o?.label ?? o?.category ?? `选项 ${idx + 1}`).trim();
-      const category = String(o?.category ?? label).trim();
-      return { label, category, text: optText };
-    })
-    .filter(o => o.text.length > 0);
+  const normalizedOptions = extractWeChatOptions(
+    { narrative: text.narrative, displayNarrative: text.displayNarrative },
+    deps.formatter
+  );
 
   // Apply AI output regex scripts (placement: 2) for display layer
   const effectiveRegexScripts = regexEngine.resolveRegexScripts(
