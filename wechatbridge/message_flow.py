@@ -511,6 +511,8 @@ def _record_inbound_ref_ids(msg: dict, parts: tuple) -> None:
     """
     if not isinstance(msg, dict) or not parts:
         return
+    if tavern_rp.is_rp_mode_active():
+        return
     text, image_media, file_media, file_name, voice_text, has_voice = parts[:6]
     image_count = parts[8] if len(parts) > 8 else 0
     video_media = parts[11] if len(parts) > 11 else None
@@ -902,6 +904,9 @@ async def _process_batch_body(
                 has_text = True
 
     if rp_replies:
+        _active_run = _main_attr("_active_run", None)
+        if _active_run is not None:
+            _active_run.in_reply_phase = True
         rp_text = "\n\n".join(rp_replies)
         if not parts and errors:
             rp_text += "\n\n注意：" + "；".join(errors)
@@ -1212,30 +1217,56 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
 
                 # Build prompt: user's caption if present, else default
                 raw_caption = text.strip()
+                rp_handled = False
                 if tavern_rp.is_rp_mode_active():
                     rp_reply = await tavern_rp.try_handle_rp_media(
                         save_path, file_name="", kind="image", caption=raw_caption, session_dir=session_dir,
                     )
                     if rp_reply is not None:
+                        _active_run = _main_attr("_active_run", None)
+                        if _active_run is not None:
+                            _active_run.in_reply_phase = True
                         notice = ("单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送。\n\n" if media_count > 1 else "")
                         sent = await _send_to_user(client, cancelled_notice + notice + rp_reply, context_token=context_token, to_user=from_user)
+                        cancelled_notice = ""
+                        multi_media_notice = ""
+                        notices_sent = True
                         if rec is not None:
                             rec.send_ok = _send_ok_fn(sent)
+                        if not raw_caption and not ref_text:
+                            return
+                        extra_roots = inbound_media.resolve_authorized_add_dirs()
+                        caption_prompt = (
+                            _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
+                            if raw_caption
+                            else ""
+                        )
+                        if ref_text:
+                            caption_prompt = (
+                                _format_ref_prompt(ref_text, caption_prompt)
+                                if caption_prompt
+                                else f"[引用消息]\n{ref_text}"
+                            )
+                        result = await _gate_and_run(client, from_user, context_token, caption_prompt)
+                        if result is None:
+                            return
+                        reply, artifacts = result
+                        rp_handled = True
+                if not rp_handled:
+                    extra_roots = inbound_media.resolve_authorized_add_dirs()
+                    prompt = (
+                        _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
+                        if raw_caption
+                        else "请描述这张图片的内容"
+                    )
+                    if ref_text:
+                        prompt = _format_ref_prompt(ref_text, prompt)
+                    full_prompt = f"{prompt} @{save_path}"
+                    logger.info("识图 from=%s: %s @%s", from_user, prompt, save_path)
+                    result = await _gate_and_run(client, from_user, context_token, full_prompt)
+                    if result is None:
                         return
-                extra_roots = inbound_media.resolve_authorized_add_dirs()
-                prompt = (
-                    _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
-                    if raw_caption
-                    else "请描述这张图片的内容"
-                )
-                if ref_text:
-                    prompt = _format_ref_prompt(ref_text, prompt)
-                full_prompt = f"{prompt} @{save_path}"
-                logger.info("识图 from=%s: %s @%s", from_user, prompt, save_path)
-                result = await _gate_and_run(client, from_user, context_token, full_prompt)
-                if result is None:
-                    return
-                reply, artifacts = result
+                    reply, artifacts = result
 
             except Exception as e:
                 # ilink 细节（aes_key / CDN / 字节数等）只写日志，不直出给用户
@@ -1269,42 +1300,68 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 )
 
                 raw_caption = text.strip()
+                rp_handled = False
                 if tavern_rp.is_rp_mode_active():
                     rp_reply = await tavern_rp.try_handle_rp_media(
                         save_path, file_name=file_name, kind="file", caption=raw_caption, session_dir=session_dir,
                     )
                     if rp_reply is not None:
+                        _active_run = _main_attr("_active_run", None)
+                        if _active_run is not None:
+                            _active_run.in_reply_phase = True
                         notice = ("单次消息仅处理首个附件，其余附件（图片/视频）已忽略，请分条发送。\n\n" if media_count > 1 else "")
                         sent = await _send_to_user(client, cancelled_notice + notice + rp_reply, context_token=context_token, to_user=from_user)
+                        cancelled_notice = ""
+                        multi_media_notice = ""
+                        notices_sent = True
                         if rec is not None:
                             rec.send_ok = _send_ok_fn(sent)
-                        return
-                extra_roots = inbound_media.resolve_authorized_add_dirs()
-                prompt = (
-                    _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
-                    if raw_caption
-                    else "请分析这个文件"
-                )
-                if ref_text:
-                    prompt = _format_ref_prompt(ref_text, prompt)
-                safe_orig_name = _main_attr("_sanitize_display_filename", lambda s: s)(file_name)
-                if safe_orig_name:
-                    if raw_caption:
-                        full_prompt = (
-                            f"{prompt}\n\n"
-                            f"[附件（原文件名：{safe_orig_name}）: @{save_path}]"
+                        if not raw_caption and not ref_text:
+                            return
+                        extra_roots = inbound_media.resolve_authorized_add_dirs()
+                        caption_prompt = (
+                            _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
+                            if raw_caption
+                            else ""
                         )
+                        if ref_text:
+                            caption_prompt = (
+                                _format_ref_prompt(ref_text, caption_prompt)
+                                if caption_prompt
+                                else f"[引用消息]\n{ref_text}"
+                            )
+                        result = await _gate_and_run(client, from_user, context_token, caption_prompt)
+                        if result is None:
+                            return
+                        reply, artifacts = result
+                        rp_handled = True
+                if not rp_handled:
+                    extra_roots = inbound_media.resolve_authorized_add_dirs()
+                    prompt = (
+                        _sanitize(raw_caption, session_dir, extra_roots=extra_roots)
+                        if raw_caption
+                        else "请分析这个文件"
+                    )
+                    if ref_text:
+                        prompt = _format_ref_prompt(ref_text, prompt)
+                    safe_orig_name = _main_attr("_sanitize_display_filename", lambda s: s)(file_name)
+                    if safe_orig_name:
+                        if raw_caption:
+                            full_prompt = (
+                                f"{prompt}\n\n"
+                                f"[附件（原文件名：{safe_orig_name}）: @{save_path}]"
+                            )
+                        else:
+                            full_prompt = (
+                                f"{prompt} @{save_path} （原文件名：{safe_orig_name}）"
+                            )
                     else:
-                        full_prompt = (
-                            f"{prompt} @{save_path} （原文件名：{safe_orig_name}）"
-                        )
-                else:
-                    full_prompt = f"{prompt} @{save_path}"
-                logger.info("文件分析 from=%s: %s @%s", from_user, prompt, save_path)
-                result = await _gate_and_run(client, from_user, context_token, full_prompt)
-                if result is None:
-                    return
-                reply, artifacts = result
+                        full_prompt = f"{prompt} @{save_path}"
+                    logger.info("文件分析 from=%s: %s @%s", from_user, prompt, save_path)
+                    result = await _gate_and_run(client, from_user, context_token, full_prompt)
+                    if result is None:
+                        return
+                    reply, artifacts = result
 
             except Exception as e:
                 # ilink 细节（aes_key / CDN / 字节数等）只写日志，不直出给用户

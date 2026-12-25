@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tomllib
+import wechatbridge
 from wechatbridge import agy, config, memory, memory_recall, memory_store, postrun, prefs
 from wechatbridge import slash_meta, tavern_rp, runner_common, workspace
 from wechatbridge.formatting import format_info
@@ -49,6 +51,9 @@ class TavernFixture:
         self.trp_sdir = mock.patch.object(tavern_rp, "get_session_dir", return_value=str(self.session))
         self.trp_sdir.start()
         self.addCleanup(self.trp_sdir.stop)
+        self.sm_sdir = mock.patch.object(slash_meta, "_resolve_session_dir", return_value=str(self.session))
+        self.sm_sdir.start()
+        self.addCleanup(self.sm_sdir.stop)
         prefs.save_prefs(prefs.default_prefs())
         self.addCleanup(postrun.clear_post_run_hooks)
         self.addCleanup(clear_context_providers)
@@ -91,7 +96,7 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
             expected = ("⚪ **当前状态**\n- 引擎: `agy`\n- 模型: `默认（未指定）`\n"
                         "- 规划模式: 关闭\n- 额外目录: 0 · 工作区: `session`\n"
                         "- 待发队列: 0 条\n- 防抖: 文字 1.5s / 媒体 4.0s / 上限 8.0s\n"
-                        "- 打断窗口: 30.0s · 图片上限: 4\n- 版本: `1.22.4`")
+                        f"- 打断窗口: 30.0s · 图片上限: 4\n- 版本: `{wechatbridge.__version__}`")
             self.assertEqual(await slash_meta._handle_slash(None, "/status", "ctx"), expected)
 
     async def test_prompt_and_recall_isolation_without_memory_access(self):
@@ -290,17 +295,33 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
         pre = {"ok": True, "storyKey": "card", "beforeCount": 2, "beforeLastTurnId": "turn-2"}
         with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre)) as prepare, \
              mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock(return_value={"ok": True, "hasNewTurn": True, "formattedText": "完整正文\n第2段"})) as final, \
-             mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="#3 1-line", backend="agy", status=RunStatus.ERROR))) as run:
+             mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="#3 1-line", backend="agy", status=RunStatus.OK, artifacts=[("tmp.txt", "/tmp/tmp.txt")]))) as run:
             res = await agy.run_agy("继续")
             self.assertEqual(res.text, "完整正文\n第2段")
             self.assertEqual(res.status, RunStatus.OK)
-            run.assert_awaited_once_with("继续", None, rp_data_dir=str(self.data))
+            self.assertEqual(res.artifacts, [])
+            self.assertEqual(run.await_args.args, ("继续", None))
+            self.assertEqual(run.await_args.kwargs["rp_data_dir"], str(self.data))
             final.assert_awaited_once_with(str(self.session), "card", 2, "turn-2")
             prepare.assert_awaited_once_with(str(self.session), first_agy_turn=True)
+        # Non-OK RunResult (ERROR/TIMEOUT) must never be overwritten by finalize_rp_turn.
+        for bad_status in (RunStatus.ERROR, RunStatus.TIMEOUT):
+            with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre)), \
+                 mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock()) as final, \
+                 mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="失败提示", backend="agy", status=bad_status, artifacts=[("a.txt", "/tmp/a.txt")]))):
+                res = await agy.run_agy("继续")
+                self.assertEqual(res.status, bad_status)
+                self.assertEqual(res.text, "失败提示")
+                self.assertEqual(res.artifacts, [])
+                final.assert_not_awaited()
+        # hasNewTurn=False must not leak raw agy stdout (director/OOC); return fallback card with empty artifacts.
         with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre)), \
              mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock(return_value={"ok": True, "hasNewTurn": False})), \
-             mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="原样stdout", backend="agy"))) as run:
-            self.assertEqual((await agy.run_agy("OOC")).text, "原样stdout")
+             mock.patch.object(agy, "_run_agy_impl", new=mock.AsyncMock(return_value=RunResult(text="内部导演OOC", backend="agy", artifacts=[("x.txt", "/tmp/x.txt")]))) as run:
+            res = await agy.run_agy("OOC")
+            self.assertNotIn("内部导演OOC", res.text)
+            self.assertIn("本轮未能生成有效剧情楼层", res.text)
+            self.assertEqual(res.artifacts, [])
             run.assert_awaited_once()
 
     async def test_agy_impl_injects_env_and_reprepare_on_budget_retry(self):
@@ -376,6 +397,105 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn("酒馆准备未完成", retry_failure.text)
         self.assertNotIn("尚未选择角色卡", retry_failure.text)
 
+
+    def test_pyproject_includes_tavern_bridge_cli_package_data(self):
+        pyproject = Path(tavern_rp.__file__).resolve().parent.parent / "pyproject.toml"
+        parsed = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        pkg_data = parsed.get("tool", {}).get("setuptools", {}).get("package-data", {})
+        self.assertIn("tavern_bridge_cli.mjs", pkg_data.get("wechatbridge", []))
+
+    async def test_media_size_limits_heap_cap_and_slash_text_limit(self):
+        big_png = self.root / "big.png"
+        big_png.write_bytes(b"x")
+        big_json = self.root / "big.json"
+        big_json.write_text("{}")
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call, \
+             mock.patch.object(tavern_rp.os.path, "getsize", return_value=11 * 1024 * 1024):
+            png_reply = await tavern_rp.try_handle_rp_media(
+                str(big_png), file_name="big.png", kind="file", caption="", session_dir=str(self.session))
+            self.assertIn("10MB", png_reply)
+            json_reply = await tavern_rp.try_handle_rp_media(
+                str(big_json), file_name="big.json", kind="file", caption="", session_dir=str(self.session))
+            self.assertIn("5MB", json_reply)
+            call.assert_not_awaited()
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call:
+            too_long = await tavern_rp.handle_rp_slash_command("/card " + "a" * (65 * 1024), str(self.session))
+            self.assertIn("64KB", too_long)
+            call.assert_not_awaited()
+        class OkProc:
+            pid = 99
+            returncode = 0
+            async def communicate(self):
+                return b'{"ok": true}', b""
+        with mock.patch.object(tavern_rp.asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=OkProc())) as create:
+            await tavern_rp.call_tavern("import-card", "--file", str(big_png), session_dir=str(self.session))
+            self.assertIn("--max-old-space-size=256", create.await_args.kwargs["env"]["NODE_OPTIONS"])
+            await tavern_rp.call_tavern("status", session_dir=str(self.session))
+            self.assertIn("--max-old-space-size=128", create.await_args.kwargs["env"]["NODE_OPTIONS"])
+
+    async def test_agy_rp_preserves_notices_refreshes_pre_injects_node_opts_and_redacts_audit(self):
+        self.enable()
+        pre_initial = {"ok": True, "storyKey": "card", "beforeCount": 1, "beforeLastTurnId": "t1"}
+        pre_refreshed = {"ok": True, "storyKey": "card", "beforeCount": 3, "beforeLastTurnId": "t3"}
+        async def fake_impl(prompt, timeout=None, *, rp_data_dir="", session_dir="", rp_pre_state=None, rp_notices=None):
+            rp_pre_state.clear()
+            rp_pre_state.update(pre_refreshed)
+            rp_notices.append("⚠ 降级提示")
+            return RunResult(text="raw", backend="agy", status=RunStatus.OK, artifacts=[("a.txt", "/tmp/a.txt")])
+        with mock.patch.object(tavern_rp, "prepare_rp_turn", new=mock.AsyncMock(return_value=pre_initial)), \
+             mock.patch.object(tavern_rp, "finalize_rp_turn", new=mock.AsyncMock(return_value={"ok": True, "hasNewTurn": True, "formattedText": "新楼层"})) as final, \
+             mock.patch.object(agy, "_run_agy_impl", side_effect=fake_impl):
+            res = await agy.run_agy("继续")
+            self.assertIn("⚠ 降级提示", res.text)
+            self.assertIn("新楼层", res.text)
+            self.assertEqual(res.artifacts, [])
+            final.assert_awaited_once_with(str(self.session), "card", 3, "t3")
+        class OkProc:
+            pid = 77
+            returncode = 0
+            async def communicate(self):
+                return b"ok", b""
+        with mock.patch.object(agy, "ensure_gemini_dir", return_value=str(self.session)), \
+             mock.patch.object(agy, "is_first_message", return_value=True), \
+             mock.patch.object(agy, "sanitize_env", return_value={}), \
+             mock.patch.object(agy, "mark_initialized"), \
+             mock.patch.object(agy.asyncio, "to_thread", new=mock.AsyncMock(return_value=[])), \
+             mock.patch.object(agy.asyncio, "create_subprocess_exec", new=mock.AsyncMock(return_value=OkProc())) as create, \
+             self.assertLogs(agy.logger, level="INFO") as logs:
+            await agy._run_agy_impl("私密RP台词SECRET_TEXT", rp_data_dir=str(self.data), session_dir=str(self.session))
+            self.assertIn("--max-old-space-size=192", create.await_args.kwargs["env"]["NODE_OPTIONS"])
+            joined = "\n".join(logs.output)
+            self.assertIn("rp_prompt_len=", joined)
+            self.assertNotIn("SECRET_TEXT", joined)
+
+    async def test_rp_blocks_agent_planning_persona_clears_pending_and_cleans_stale_rp_mode(self):
+        import types, sys
+        self.enable()
+        fake_main = types.SimpleNamespace(pending_confirm=object(), get_session_dir=lambda: str(self.session))
+        with mock.patch.dict(sys.modules, {"wechatbridge.main": fake_main}):
+            for cmd in ("/agent helper hi", "/planning on", "/persona show"):
+                res = await slash_meta._handle_slash(None, cmd, "ctx")
+                self.assertIn("角色扮演模式下不可使用", res)
+            with mock.patch.object(config.config, "memory_enabled", False), \
+                 mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"), \
+                 mock.patch.object(agy, "handle_slash_command", new=mock.AsyncMock(return_value=agy._cmd_help())):
+                rp_help = await slash_meta._handle_slash(None, "/help", "ctx")
+                self.assertNotIn("/planning", rp_help)
+                self.assertNotIn("**工具**", rp_help)
+                self.assertNotIn("**人格**", rp_help)
+                self.assertIn("**酒馆角色扮演", rp_help)
+            with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True})):
+                await slash_meta._handle_slash(None, "/rp off", "ctx")
+            self.assertIsNone(fake_main.pending_confirm)
+            # Stale rp_mode=True when backend != agy must still be cleanable via /rp off.
+            prefs.update_active_prefs(backend="grok", rp_mode=True)
+            fake_main.pending_confirm = object()
+            with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True})) as off_call:
+                res = await slash_meta._handle_slash(None, "/rp off", "ctx")
+                self.assertIn("已关闭", res)
+                off_call.assert_awaited_once()
+            self.assertFalse(prefs.load_prefs()["rp_mode"])
+            self.assertIsNone(fake_main.pending_confirm)
 
 class TavernRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -517,6 +637,16 @@ class TavernMessageTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
              mock.patch.object(message_flow, "_record_source_msg_ids"), \
              mock.patch.object(message_flow, "_record_media"), \
              mock.patch.object(message_flow, "_record_inbound_ref_ids"):
+            responses = {
+                str(png): {"ok": True, "assetType": "card", "cardName": "PNG角色", "greetingPreview": "你好"},
+                str(card_json): {"ok": True, "assetType": "card", "cardName": "JSON角色", "greetingPreview": "欢迎"},
+                str(jpg): {"ok": False, "code": "WECHAT_IMAGE_COMPRESSED"},
+                str(plain_json): {"ok": False, "code": "UNSUPPORTED_JSON"},
+            }
+            async def fake_call(cmd, *args, session_dir=""):
+                self.assertEqual(cmd, "import-card")
+                file_arg = args[args.index("--file") + 1]
+                return responses[file_arg]
             for path, name, kind, caption in (
                 (png, "card.png", "file", ""), (card_json, "card.json", "file", ""),
                 (jpg, "", "image", ""), (plain_json, "plain.json", "file", ""),
@@ -527,18 +657,26 @@ class TavernMessageTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
                 media = MediaItem(kind=kind, local_path=str(path))
                 dl = mock.AsyncMock(return_value=(str(path), path.stat().st_size, path.suffix[1:], media))
                 msg = {"from_user_id": "u", "context_token": "ctx", "item_list": []}
-                with mock.patch.object(message_flow.inbound_media, "download_and_save_media", new=dl), \
+                with mock.patch.object(tavern_rp, "call_tavern", side_effect=fake_call), \
+                     mock.patch.object(message_flow.inbound_media, "download_and_save_media", new=dl), \
                      mock.patch.object(message_flow, "_extract_msg_parts", return_value=(
                          caption, None, None, name, "", False, "", 1, 1, 0, "", None, 0, None, False,
                          kind, {"aes_key": "fixture"} if kind == "image" else None,
                      )):
                     await message_flow._process_message_body_inner(None, msg)
                 gate.assert_not_awaited()
-                if path in (png, card_json):
-                    self.assertIn("未完成", send.await_args.args[1])
+                sent_text = send.await_args.args[1]
+                if path == png:
+                    self.assertIn("角色卡已导入并激活", sent_text)
+                    self.assertIn("PNG角色", sent_text)
+                elif path == card_json:
+                    self.assertIn("角色卡已导入并激活", sent_text)
+                    self.assertIn("JSON角色", sent_text)
+                elif path == jpg:
+                    self.assertIn("压缩", sent_text)
                 else:
-                    self.assertIn("角色卡", send.await_args.args[1])
-                    self.assertNotIn(str(self.root), send.await_args.args[1])
+                    self.assertIn("未能识别", sent_text)
+                self.assertNotIn(str(self.root), sent_text)
             self.assertFalse((self.session / ".initialized.agy").exists())
             with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "cardName": "卡", "greetingPreview": "开场"})):
                 imported = await tavern_rp.try_handle_rp_media(str(png), file_name="card.png", kind="file", caption="", session_dir=str(self.session))
@@ -551,6 +689,58 @@ class TavernMessageTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
             self.assertIn("＋ → 文件", guide)
             call.assert_awaited_once()
 
+
+    async def test_rp_media_single_and_batch_in_reply_phase_caption_and_ref_isolation(self):
+        from wechatbridge import message_flow
+        import types
+        self.enable()
+        # RP mode skips ref_index recording.
+        with mock.patch("wechatbridge.ref_index.record_ref_messages", side_effect=AssertionError("ref_index touched")):
+            message_flow._record_inbound_ref_ids({"msg_id": "1"}, ("私密台词", None, None, "", "", False))
+        # Image with caption and WECHAT_IMAGE_COMPRESSED returns None (pass-through for vision).
+        jpg = self.root / "photo.jpg"
+        jpg.write_bytes(b"\xff\xd8\xff\xe0jpeg")
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": False, "code": "WECHAT_IMAGE_COMPRESSED"})):
+            self.assertIsNone(await tavern_rp.try_handle_rp_media(
+                str(jpg), file_name="", kind="image", caption="看看这张图", session_dir=str(self.session)))
+        # Single message: file import with caption sets in_reply_phase and forwards caption to _gate_and_run.
+        card = self.root / "c.json"
+        card.write_text('{"spec":"chara_card_v2","data":{"name":"角色","description":"d"}}')
+        active_run = types.SimpleNamespace(in_reply_phase=False)
+        gate = mock.AsyncMock(return_value=("开场回复", []))
+        send = mock.AsyncMock(return_value=True)
+        async def noop(*a, **kw):
+            return None
+        def fake_attr(name, default=None):
+            return {
+                "send_to_user": send,
+                "gate_and_run": gate,
+                "get_session_dir": lambda: str(self.session),
+                "flush_pending_replies": noop,
+                "maybe_notify_admin": noop,
+                "prepare_media_validation": lambda kind, media: None,
+                "send_succeeded": lambda r: True,
+                "_sanitize_prompt_at_paths": lambda t, s, extra_roots=None: t,
+                "_sanitize_display_filename": lambda s: s,
+                "_active_run": active_run,
+            }.get(name, default)
+        media = MediaItem(kind="file", local_path=str(card))
+        dl = mock.AsyncMock(return_value=(str(card), card.stat().st_size, "json", media))
+        msg = {"from_user_id": "u", "context_token": "ctx", "item_list": []}
+        with mock.patch.object(message_flow, "_main_attr", side_effect=fake_attr), \
+             mock.patch.object(message_flow.inbound_media, "resolve_authorized_add_dirs", return_value=[]), \
+             mock.patch.object(message_flow.inbound_media, "download_and_save_media", new=dl), \
+             mock.patch.object(message_flow, "_record_source_msg_ids"), \
+             mock.patch.object(message_flow, "_record_media"), \
+             mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock(return_value={"ok": True, "assetType": "card", "cardName": "角色", "greetingPreview": "hi"})), \
+             mock.patch.object(message_flow, "_extract_msg_parts", return_value=(
+                 "直接开聊", None, None, "c.json", "", False, "", 1, 0, 1, "", None, 0, None, False, "file", None,
+             )):
+            await message_flow._process_message_body_inner(None, msg)
+        self.assertTrue(active_run.in_reply_phase)
+        gate.assert_awaited_once()
+        self.assertIn("直接开聊", gate.await_args.args[3])
+        self.assertNotIn("@" + str(card), gate.await_args.args[3])
 
 class TavernNodeTests(unittest.IsolatedAsyncioTestCase):
     """Run real Node with isolated fixture ESM adapters; no installed Tavern or network needed."""
@@ -641,13 +831,15 @@ export function parseCharacterCardPng(bytes, name) {
 ''')
         (dist / "core/preset-parser.js").write_text('''
 export function parsePresetJson(raw, opts) {
-  if (arguments.length !== 2 || typeof opts.fallbackName !== 'string') throw new Error('preset signature mismatch');
-  return {id:'preset-' + (raw.name || opts.fallbackName), name:raw.name || opts.fallbackName, prompts:raw.prompts};
+  if (arguments.length !== 2 || typeof opts?.name !== 'string') throw new Error('preset signature mismatch');
+  if (raw?.broken) throw new Error('broken preset');
+  return {id:'preset-' + (raw.name || opts.name), name:raw.name || opts.name, prompts:raw.prompts};
 }
 ''')
         (dist / "core/lorebook-engine.js").write_text('''
 export function parseLorebookJson(raw, fallbackName='Imported Lorebook', id) {
   if (arguments.length !== 2 || typeof fallbackName !== 'string') throw new Error('lorebook signature mismatch');
+  if (raw?.broken) throw new Error('broken lorebook');
   return {id:id || 'book-' + (raw.name || fallbackName), name:raw.name || fallbackName, entries:Object.values(raw.entries)};
 }
 ''')
@@ -657,6 +849,7 @@ export function isRegexImportJson(raw) {
     !!(raw.scriptName && raw.findRegex) || Array.isArray(raw.scripts));
 }
 export function parseRegexImportJson(raw) {
+  if (raw?.broken) throw new Error('broken regex');
   return (Array.isArray(raw) ? raw : raw.scripts || [raw]).map(s => ({...s, id:s.id || 'regex-' + s.scriptName}));
 }
 ''')
@@ -670,6 +863,25 @@ export function formatImTurnOutput({turn, charName}) { return { text:'✦ ' + ch
         (dist / "agy/im-commands.js").write_text('''
 import fs from 'node:fs';
 export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
+  console.log('noisy upstream log must go to stderr');
+  const imCfg = storage.getConfig().imBridge;
+  if (imCfg?.telegram?.apiBaseUrl !== 'https://api.telegram.org') {
+    return true;
+  }
+  if (msg.text.startsWith('/rollback')) {
+    const cfg = storage.getConfig();
+    const safe = String(cfg.activeCardId).replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+    const p = storage.rootDir + '/stories/' + safe + '.jsonl';
+    const lines = fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\\n').filter(Boolean) : [];
+    if (!lines.length) {
+      await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'暂无可撤回楼层'})});
+      return true;
+    }
+    lines.pop();
+    fs.writeFileSync(p, lines.length ? lines.join('\\n') + '\\n' : '');
+    await fetchImpl('https://example.invalid/sendMessage', {method:'POST', body:JSON.stringify({text:'已撤回'})});
+    return true;
+  }
   if (msg.text.startsWith('/last')) {
     const cfg = storage.getConfig();
     const safe = String(cfg.activeCardId).replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
@@ -709,7 +921,7 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
 
     async def cli(self, *args):
         proc = await asyncio.create_subprocess_exec(
-            "node", str(Path(tavern_rp.__file__).with_name("tavern_bridge_cli.mjs")), *args,
+            tavern_rp.resolve_node_bin(), str(Path(tavern_rp.__file__).with_name("tavern_bridge_cli.mjs")), *args,
             env=self.env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await proc.communicate()
         self.assertEqual(proc.returncode, 0, err)
@@ -953,6 +1165,58 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertEqual(switched["replyText"], "switched")
         self.assertEqual((await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "1", "--before-turn-id", "turn-1"))["hasNewTurn"], False)
 
+
+    async def test_node_hardening_stdout_rollback_lease_restore_telegram_url_and_invalid_assets(self):
+        # Seed custom lease limits before rp-on and verify rp-off restores them.
+        self.data.mkdir(parents=True, exist_ok=True)
+        cfg_path = self.data / "config.json"
+        cfg_path.write_text(json.dumps({
+            "writerLeaseMaxTurns": 5,
+            "plannerLeaseMaxTurns": 4,
+            "imBridge": {"enabled": False, "provider": "telegram", "telegram": {"apiBaseUrl": "http://127.0.0.1:9999"}},
+        }))
+        self.assertTrue((await self.cli("rp-on"))["ok"])
+        cfg_on = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg_on["writerLeaseMaxTurns"], 1)
+        self.assertEqual(cfg_on["plannerLeaseMaxTurns"], 1)
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        # Polluted telegram.apiBaseUrl must not block slash capture, and original telegram config stays intact.
+        cards = await self.cli("slash", "--text", "/cards")
+        self.assertTrue(cards["ok"] and cards["handled"])
+        self.assertIn("星辰老板", cards["replyText"])
+        fmt = await self.cli("slash", "--text", "/format")
+        self.assertEqual(fmt["replyText"], "format:fancy")
+        cfg_fmt = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg_fmt["imBridge"]["telegram"]["apiBaseUrl"], "http://127.0.0.1:9999")
+        # /rollback on 0 turns must NOT reset agy session; with 1 turn it MUST reset.
+        rb0 = await self.cli("slash", "--text", "/rollback")
+        self.assertTrue(rb0["handled"])
+        self.assertFalse(rb0["resetAgySession"])
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = __import__("re").sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fa5]", "_", p["storyKey"])
+        (self.data / "stories" / (safe_key + ".jsonl")).write_text(json.dumps({"turnId": "t1", "index": 1, "narrative": "一"}) + "\n")
+        rb1 = await self.cli("slash", "--text", "/rollback")
+        self.assertTrue(rb1["handled"])
+        self.assertTrue(rb1["resetAgySession"])
+        # Multiple presets named via opts.name can be switched by name keyword, and resetShared syncs statData.
+        p1 = await self.import_json({"prompts": [{"content": "a"}]}, "科幻预设.json")
+        p2 = await self.import_json({"prompts": [{"content": "b"}]}, "奇幻预设.json")
+        self.assertEqual(p1["presetName"], "科幻预设")
+        self.assertEqual(p2["presetName"], "奇幻预设")
+        sw = await self.cli("slash", "--text", "/preset 科幻")
+        self.assertTrue(sw["resetAgySession"])
+        self.assertIn("科幻预设", sw["replyText"])
+        fork_data = json.loads((self.data / "pending-fork.json").read_text())
+        self.assertEqual(fork_data["statData"], {"hp": 2})
+        # Malformed asset parsers return specific error codes instead of generic BRIDGE_ERROR.
+        self.assertEqual((await self.import_json({"prompts": [{"content": "x"}], "broken": True}, "bad_p.json"))["code"], "INVALID_PRESET")
+        self.assertEqual((await self.import_json({"entries": {"0": {"content": "x"}}, "broken": True}, "bad_l.json"))["code"], "INVALID_LOREBOOK")
+        self.assertEqual((await self.import_json({"scriptName": "r", "findRegex": "x", "broken": True}, "bad_r.json"))["code"], "INVALID_REGEX")
+        # rp-off restores backed-up lease limits.
+        self.assertTrue((await self.cli("rp-off"))["ok"])
+        cfg_off = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg_off["writerLeaseMaxTurns"], 5)
+        self.assertEqual(cfg_off["plannerLeaseMaxTurns"], 4)
 
 if __name__ == "__main__":
     unittest.main()

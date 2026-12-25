@@ -44,5 +44,8 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 packages = ["wechatbridge"]
 
+[tool.setuptools.package-data]
+wechatbridge = ["tavern_bridge_cli.mjs"]
+
 [tool.setuptools.dynamic]
 version = { attr = "wechatbridge.__version__" }

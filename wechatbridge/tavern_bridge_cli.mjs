@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// Reserve stdout exclusively for the final single-line JSON protocol reply.
+const writeStdout = line => process.stdout.write(line + '\n');
+console.log = (...args) => console.error(...args);
+
 const root = process.env.WECHATBRIDGE_TAVERN_PLUGIN_ROOT;
 const dataDir = process.env.TAVERN_DATA_DIR;
 const [command, ...argv] = process.argv.slice(2);
@@ -12,6 +16,47 @@ const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
 const load = name => import(pathToFileURL(path.join(root, 'dist', name + '.js')).href);
 // Defence in depth: even a future upstream accidental fetch cannot leave this CLI.
 globalThis.fetch = async () => { throw new Error('network disabled'); };
+
+function leaseBackupPath() {
+  return path.join(dataDir, '.wechatbridge-lease-backup.json');
+}
+
+function backupLeaseLimits(cfg) {
+  try {
+    const p = leaseBackupPath();
+    if (fs.existsSync(p)) return;
+    const payload = {
+      writerLeaseMaxTurns: cfg?.writerLeaseMaxTurns,
+      plannerLeaseMaxTurns: cfg?.plannerLeaseMaxTurns,
+    };
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8');
+    fs.renameSync(tmp, p);
+  } catch (err) {
+    console.error('[tavern-bridge-cli] lease backup skipped:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function consumeLeaseBackup() {
+  try {
+    const p = leaseBackupPath();
+    if (!fs.existsSync(p)) return {};
+    const saved = JSON.parse(fs.readFileSync(p, 'utf8'));
+    try { fs.unlinkSync(p); } catch {}
+    const patch = {};
+    if (typeof saved?.writerLeaseMaxTurns === 'number' && Number.isFinite(saved.writerLeaseMaxTurns)) {
+      patch.writerLeaseMaxTurns = saved.writerLeaseMaxTurns;
+    }
+    if (typeof saved?.plannerLeaseMaxTurns === 'number' && Number.isFinite(saved.plannerLeaseMaxTurns)) {
+      patch.plannerLeaseMaxTurns = saved.plannerLeaseMaxTurns;
+    }
+    return patch;
+  } catch (err) {
+    console.error('[tavern-bridge-cli] lease restore skipped:', err instanceof Error ? err.message : String(err));
+    return {};
+  }
+}
 
 function options() {
   const out = {};
@@ -94,14 +139,20 @@ async function resetShared(ctx, { fork = false, sync = false } = {}) {
     const mvu = await load('core/mvu-engine');
     const statTurn = [...turns].reverse().find(t => t.statData && (t.statDataReplaced || Object.keys(t.statData).length));
     const latest = turns.at(-1);
-    const greetingIndex = cfg.activeGreetingIndices?.[storyKey] ?? 0;
-    const greeting = [card.firstMessage, ...(card.alternateGreetings || [])][greetingIndex] || '';
+    const greetings = [card.firstMessage, ...(card.alternateGreetings || [])];
+    const rawIdx = cfg.activeGreetingIndices?.[storyKey] ?? 0;
+    const greetingIndex = Number.isInteger(rawIdx) ? Math.max(0, Math.min(greetings.length - 1, rawIdx)) : 0;
+    const greeting = greetings[greetingIndex] || '';
     const books = [...(card.embeddedLorebook ? [card.embeddedLorebook] : []),
       ...(cfg.activeLorebookIds || []).map(id => storage.getLorebook(id)).filter(Boolean)];
     const fromBooks = mvu.extractInitVarFromLorebooks(books, cfg.userName || 'User', card.name) || {};
     const fromText = mvu.extractInitVarFromText(greeting, cfg.userName || 'User', card.name) || {};
     const base = mvu.mergeInitVarDefaults(fromBooks, fromText);
-    shared.statData = statTurn?.statData || mvu.applyMvuUpdates(base, greeting, { userName: cfg.userName || 'User', charName: card.name }).statData;
+    shared.statData = statTurn?.statData || (
+      greeting && /<update(?:variable)?>/i.test(greeting)
+        ? mvu.applyMvuUpdates(base, greeting, { userName: cfg.userName || 'User', charName: card.name }).statData
+        : base
+    );
     shared.state = { ...types.createDefaultState(), ...(latest?.statsSnapshot || {}) };
     shared.turnCount = turns.length;
     shared.latestOptions = latest?.options || [];
@@ -131,7 +182,12 @@ async function readStatus() {
 async function importJsonAsset(ctx, raw, fallbackName) {
   const regexParser = await load('core/regex-parser');
   if (regexParser.isRegexImportJson(raw)) {
-    const scripts = regexParser.parseRegexImportJson(raw);
+    let scripts;
+    try { scripts = regexParser.parseRegexImportJson(raw); }
+    catch (err) {
+      console.error('[tavern-bridge-cli] invalid regex json:', err instanceof Error ? err.message : String(err));
+      return { ...fail('INVALID_REGEX'), message: '正则脚本格式无效，未导入任何脚本。' };
+    }
     if (!Array.isArray(scripts) || !scripts.length) return { ...fail('INVALID_REGEX'), message: '正则脚本为空，未导入任何脚本。' };
     const merged = [...ctx.storage.getGlobalRegexScripts()];
     for (const script of scripts) {
@@ -141,7 +197,7 @@ async function importJsonAsset(ctx, raw, fallbackName) {
       else merged[index] = script;
     }
     ctx.storage.saveGlobalRegexScripts(merged);
-    await resetShared(ctx, { fork: true });
+    await resetShared(ctx, { sync: true, fork: true });
     return { ok: true, assetType: 'regex', importedCount: scripts.length, totalCount: merged.length,
       names: scripts.map(script => script.scriptName) };
   }
@@ -151,10 +207,15 @@ async function importJsonAsset(ctx, raw, fallbackName) {
   if (object && Array.isArray(raw.prompts) &&
       (raw.prompts.length > 0 || Object.prototype.hasOwnProperty.call(raw, 'prompt_order'))) {
     const { parsePresetJson } = await load('core/preset-parser');
-    const preset = parsePresetJson(raw, { fallbackName });
+    let preset;
+    try { preset = parsePresetJson(raw, { name: fallbackName }); }
+    catch (err) {
+      console.error('[tavern-bridge-cli] invalid preset json:', err instanceof Error ? err.message : String(err));
+      return { ...fail('INVALID_PRESET'), message: '预设 JSON 格式无效，请发送有效的 SillyTavern 预设文件。' };
+    }
     ctx.storage.savePreset(preset);
     ctx.storage.saveConfig({ activePresetId: preset.id });
-    await resetShared(ctx, { fork: true });
+    await resetShared(ctx, { sync: true, fork: true });
     return { ok: true, assetType: 'preset', presetId: preset.id, presetName: preset.name,
       promptCount: preset.prompts?.length || 0 };
   }
@@ -163,12 +224,17 @@ async function importJsonAsset(ctx, raw, fallbackName) {
     entry && typeof entry === 'object' && !Array.isArray(entry) &&
       ['content', 'key', 'keys', 'comment', 'uid'].some(key => Object.prototype.hasOwnProperty.call(entry, key)))) {
     const { parseLorebookJson } = await load('core/lorebook-engine');
-    const book = parseLorebookJson(raw, fallbackName);
+    let book;
+    try { book = parseLorebookJson(raw, fallbackName); }
+    catch (err) {
+      console.error('[tavern-bridge-cli] invalid lorebook json:', err instanceof Error ? err.message : String(err));
+      return { ...fail('INVALID_LOREBOOK'), message: '世界书 JSON 格式无效，请发送有效的 SillyTavern 世界书文件。' };
+    }
     ctx.storage.saveLorebook(book);
     const ids = ctx.storage.getConfig().activeLorebookIds || [];
     const activeLorebookIds = ids.includes(book.id) ? ids : [...ids, book.id];
     ctx.storage.saveConfig({ activeLorebookIds });
-    await resetShared(ctx, { fork: true });
+    await resetShared(ctx, { sync: true, fork: true });
     return { ok: true, assetType: 'lorebook', lorebookId: book.id, lorebookName: book.name,
       entryCount: book.entries?.length || 0, activeCount: activeLorebookIds.length };
   }
@@ -196,10 +262,11 @@ async function importCard(ctx, opts) {
     try { raw = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); } catch { return fail('INVALID_JSON'); }
     const asset = await importJsonAsset(ctx, raw, fallbackName);
     if (asset) return asset;
-    card = parser.parseCharacterCardJson(raw, { fallbackName });
+    try { card = parser.parseCharacterCardJson(raw, { fallbackName }); } catch { return fail('INVALID_CARD'); }
   } else return fail('INVALID_CARD');
   if (!card || !card.id || !card.name) return fail('INVALID_CARD');
   const hadSameName = ctx.storage.listCards().some(c => c.name === card.name);
+  backupLeaseLimits(ctx.storage.getConfig());
   ctx.storage.saveCard(card);
   ctx.storage.saveConfig({ enabled: true, activeCardId: card.id, writerLeaseMaxTurns: 1, plannerLeaseMaxTurns: 1 });
   await resetShared(ctx, { sync: true, fork: true });
@@ -257,7 +324,7 @@ async function assetSlash(ctx, text) {
       replyText = `已${enabled ? '停用' : '启用'}外部世界书：${item.name}`;
     }
   }
-  await resetShared(ctx, { fork: true });
+  await resetShared(ctx, { sync: true, fork: true });
   return { ...reply(replyText), resetAgySession: true };
 }
 
@@ -265,6 +332,10 @@ async function slash(ctx, text) {
   const local = await assetSlash(ctx, text);
   if (local) return local;
   const before = ctx.storage.getConfig();
+  const slashCmd = text.trim().split(/\s+/)[0].toLowerCase().replace(/@[^\s]+$/, '');
+  const beforeRollbackCount = slashCmd === '/rollback'
+    ? ctx.log.readTurns(scope(before, ctx.resolveStoryKey).storyKey).length
+    : null;
   const captured = [];
   let runtime = {};
   const proxy = new Proxy(ctx.storage, {
@@ -272,7 +343,17 @@ async function slash(ctx, text) {
       if (key === 'getImSecrets') return () => ({ telegramBotToken: 'local-capture-only' });
       if (key === 'getConfig') return () => {
         const cfg = target.getConfig();
-        return { ...cfg, imBridge: { ...cfg.imBridge, enabled: true, provider: 'telegram' } };
+        const imBridge = cfg?.imBridge && typeof cfg.imBridge === 'object' ? cfg.imBridge : {};
+        const telegram = imBridge.telegram && typeof imBridge.telegram === 'object' ? imBridge.telegram : {};
+        return {
+          ...cfg,
+          imBridge: {
+            ...imBridge,
+            enabled: true,
+            provider: 'telegram',
+            telegram: { ...telegram, apiBaseUrl: 'https://api.telegram.org' },
+          },
+        };
       };
       if (key === 'getImRuntime') return () => runtime;
       if (key === 'updateImRuntime') return updater => (runtime = updater(runtime));
@@ -285,7 +366,7 @@ async function slash(ctx, text) {
         const originalBridge = original?.imBridge && typeof original.imBridge === 'object'
           ? original.imBridge : {};
         const merged = { ...originalBridge, ...patch.imBridge };
-        for (const field of ['enabled', 'provider']) {
+        for (const field of ['enabled', 'provider', 'telegram']) {
           if (Object.prototype.hasOwnProperty.call(originalBridge, field)) merged[field] = originalBridge[field];
           else delete merged[field];
         }
@@ -305,9 +386,11 @@ async function slash(ctx, text) {
     provider: 'telegram', chatId: 'wechat-local', text, receivedAt: new Date().toISOString(), id: 'wechat-local',
   }, captureFetch);
   const after = ctx.storage.getConfig();
+  const rolledBack = slashCmd === '/rollback' && beforeRollbackCount !== null &&
+    ctx.log.readTurns(scope(after, ctx.resolveStoryKey).storyKey).length < beforeRollbackCount;
   const resetAgySession = handled && (before.activeCardId !== after.activeCardId ||
     JSON.stringify(before.activeChatSlots || {}) !== JSON.stringify(after.activeChatSlots || {}) ||
-    text.trim().split(/\s+/)[0].toLowerCase() === '/rollback');
+    rolledBack);
   if (resetAgySession) await resetShared(ctx, { sync: true, fork: true });
   return { ok: true, handled, replyText: captured.join('\n\n'), resetAgySession };
 }
@@ -318,6 +401,7 @@ async function main() {
   if (command === 'status') return readStatus();
   const ctx = await context();
   if (command === 'rp-on') {
+    backupLeaseLimits(ctx.storage.getConfig());
     ctx.storage.saveConfig({ enabled: true, writerLeaseMaxTurns: 1, plannerLeaseMaxTurns: 1 });
     await resetShared(ctx, { sync: true, fork: true });
     return readStatus();
@@ -325,7 +409,8 @@ async function main() {
   if (command === 'rp-off') {
     await resetShared(ctx);
     ctx.storage.consumePendingFork();
-    ctx.storage.saveConfig({ enabled: false });
+    const restored = consumeLeaseBackup();
+    ctx.storage.saveConfig({ ...restored, enabled: false });
     return { ok: true };
   }
   if (command === 'import-card') return importCard(ctx, opts);
@@ -333,6 +418,7 @@ async function main() {
   if (command === 'pre-turn') {
     const cfg = ctx.storage.getConfig();
     if (!cfg.activeCardId || !ctx.storage.getCard(cfg.activeCardId)) return { ...fail('NO_ACTIVE_CARD'), cardCount: ctx.storage.listCards().length };
+    backupLeaseLimits(cfg);
     ctx.storage.saveConfig({ writerLeaseMaxTurns: 1, plannerLeaseMaxTurns: 1 });
     const shared = ctx.storage.getSession('default');
     ctx.leases.clearAllLeases(shared);
@@ -360,7 +446,9 @@ async function main() {
 }
 
 try {
-  console.log(JSON.stringify(await main()));
-} catch {
-  console.log(JSON.stringify(fail('BRIDGE_ERROR')));
+  writeStdout(JSON.stringify(await main()));
+} catch (err) {
+  const detail = err instanceof Error ? (err.stack || err.message) : String(err);
+  console.error(`[tavern-bridge-cli] ${command || 'unknown'}: ${detail}`);
+  writeStdout(JSON.stringify(fail('BRIDGE_ERROR')));
 }

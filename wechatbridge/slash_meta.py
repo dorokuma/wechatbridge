@@ -61,6 +61,18 @@ def _get_main_mod():
     return mod
 
 
+def _resolve_session_dir() -> str:
+    from .workspace import get_session_dir
+    fn = _facade("get_session_dir", get_session_dir)
+    return fn()
+
+
+def _clear_pending_confirm() -> None:
+    mod = sys.modules.get("wechatbridge.main")
+    if mod is not None:
+        setattr(mod, "pending_confirm", None)
+
+
 async def _handle_slash(
     client,
     text: str,
@@ -85,12 +97,26 @@ async def _handle_slash(
     args = parts[1] if len(parts) > 1 else ""
 
     if cmd == "/rp":
-        from .workspace import get_session_dir
-        return await tavern_rp.handle_rp_command(args, get_session_dir())
+        action = args.strip().lower() or "on"
+        session_dir = _resolve_session_dir()
+        if action in ("on", "off", "stop", "exit", "close"):
+            _clear_pending_confirm()
+        if (
+            action in ("off", "stop", "exit", "close")
+            and not tavern_rp.is_rp_mode_active()
+            and load_prefs().get("rp_mode", False)
+        ):
+            rec = _current_rec()
+            if rec is not None:
+                rec.rp_turn = True
+            reply = await tavern_rp.disable_rp_mode(session_dir)
+            if not reply.get("ok"):
+                return format_info("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；酒馆清理未完成，请检查插件配置。")
+            return format_ok("酒馆 RP 已关闭", "普通助手与持久记忆已恢复；角色卡和剧情存档仍保留。")
+        return await tavern_rp.handle_rp_command(args, session_dir)
 
     if tavern_rp.is_rp_mode_active() and cmd in tavern_rp.RP_SLASH_COMMANDS:
-        from .workspace import get_session_dir
-        return await tavern_rp.handle_rp_slash_command(text, get_session_dir())
+        return await tavern_rp.handle_rp_slash_command(text, _resolve_session_dir())
 
     if cmd == "/stop":
         if stopped:
@@ -102,20 +128,33 @@ async def _handle_slash(
     if cmd == "/status":
         res = _cmd_status()
         if tavern_rp.is_rp_mode_active():
-            from .workspace import get_session_dir
-            state = await tavern_rp.call_tavern("status", session_dir=get_session_dir())
+            state = await tavern_rp.call_tavern("status", session_dir=_resolve_session_dir())
             detail = tavern_rp.status_detail(state) if state.get("ok") else "状态暂不可用"
             res += "\n- RP 模式: 开启（" + detail + "）"
         return res
 
     if cmd == "/backend":
-        was_rp = tavern_rp.is_rp_mode_active()
+        was_rp_active = tavern_rp.is_rp_mode_active()
+        had_rp_flag = was_rp_active or bool(load_prefs().get("rp_mode", False))
+        target_backend = args.strip().lower()
         res = _cmd_backend(args)
-        if was_rp and args.strip().lower() in KNOWN_BACKENDS and args.strip().lower() != "agy" and _is_success_card(res):
-            from .workspace import get_session_dir
-            await tavern_rp.disable_rp_mode(get_session_dir())
-            res += "\n\n（新引擎不支持酒馆插件，已自动关闭 RP 模式。）"
+        if _is_success_card(res):
+            _clear_pending_confirm()
+            switched_away = (
+                (target_backend in KNOWN_BACKENDS and target_backend != "agy")
+                or load_prefs().get("backend") != "agy"
+            )
+            if had_rp_flag and switched_away:
+                await tavern_rp.disable_rp_mode(_resolve_session_dir())
+                if was_rp_active:
+                    res += "\n\n（新引擎不支持酒馆插件，已自动关闭 RP 模式。）"
         return res
+
+    if cmd in ("/agent", "/planning", "/persona") and tavern_rp.is_rp_mode_active():
+        return format_info(
+            "RP 模式",
+            f"角色扮演模式下不可使用 `{cmd}`，发送 `/rp off` 退出后再使用。",
+        )
 
     if cmd == "/agent":
         return await _cmd_agent(client, args, context_token)
@@ -180,6 +219,8 @@ async def _handle_slash(
     if cmd == "/help":
         res = _inject_memory_help(res)
         if tavern_rp.is_rp_mode_active() and isinstance(res, str):
+            res = re.sub(r"\n- `/planning`[^\n]*", "", res)
+            res = re.sub(r"\n\*\*工具\*\*\n.*?(?=\n\*\*其他\*\*\n)", "\n", res, flags=re.S)
             block = ("\n**酒馆角色扮演 (RP 模式)**\n"
                      "- `/rp off|status` — 退出 / 查看 RP 状态\n"
                      "- `/cards` / `/card` / `/slots` / `/slot` — 角色与周目\n"
