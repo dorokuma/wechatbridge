@@ -11,6 +11,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 import weakref
 from pathlib import Path
 
@@ -20,7 +21,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
 from .config import config
-from .formatting import format_error, format_info
+from .formatting import format_error, format_info, _strip_file_links
 from .prefs import load_prefs, update_active_prefs
 from .proc import terminate_process
 from .result import RunResult, RunStatus
@@ -41,6 +42,8 @@ _MAX_JSON_BYTES = 5 * 1024 * 1024
 _MAX_SLASH_TEXT_BYTES = 64 * 1024
 _SHIM_MARKERS = ("/mise/shims/", "/.nvm/", "/.asdf/shims/", "/.volta/bin/", "/shims/node")
 _SHIM_BASENAMES = frozenset({"mise", "rtx", "asdf", "volta-shim", "anyenv"})
+_FILE_LOCK_TIMEOUT_S = 20.0
+_FILE_LOCK_POLL_S = 0.02
 _RUNTIME_THREAD_LOCK = threading.RLock()
 _ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 
@@ -49,9 +52,9 @@ WECHAT_RP_LAYOUT_GUIDE = (
     "[微信端排版提示｜方案A轻小说/剧本分层风（仅优化展示，不改角色卡规则）]\n"
     "- 篇幅控制：单轮剧情正文控制在 1200~1800 字左右，饱满不敷衍，稳稳装进单个微信 2000 字气泡内。\n"
     "- 视觉分层：\n"
-    "  1. 场景/时间切镜顶行用胶囊：▸ `时间 · 地点`。\n"
+    "  1. 场景/时间切镜顶行用胶囊：▸ `时间 · 地点`，后空一行再接正文。\n"
     "  2. 动作与对话（主线黑字）：短段化（每段 ≤ 4 行 / ~120 字），人物对话尽量独立成段；"
-    "仅核心动作爆点或情绪转折用 **加粗**（每段最多 1~2 处），低语/轻声可偶用 *斜体*；"
+    "仅核心动作爆点或情绪转折用 **加粗**（每段最多 1~2 处，避免中文全角标点紧贴 ** 或 * 导致无法闭合），低语/轻声可偶用 *斜体*；"
     "道具/招式/关键数值变动用 `胶囊`。\n"
     "  3. 环境氛围、内心独白与旁白（降噪灰字层）：放入 `> ` 引用块。\n"
     "  4. 场景或节奏大转折用 `---` 分幕。\n"
@@ -152,8 +155,16 @@ def _get_async_lock() -> asyncio.Lock:
     return lock
 
 
-def _acquire_file_lock(data_dir: Path, *, create: bool = False) -> int | None:
+def _acquire_file_lock(
+    data_dir: Path,
+    *,
+    create: bool = False,
+    cancel_event: threading.Event | None = None,
+    timeout: float = _FILE_LOCK_TIMEOUT_S,
+) -> int | None:
     if fcntl is None:
+        return None
+    if cancel_event is not None and cancel_event.is_set():
         return None
     if data_dir.is_symlink() or any(parent.is_symlink() for parent in data_dir.parents):
         return None
@@ -173,12 +184,44 @@ def _acquire_file_lock(data_dir: Path, *, create: bool = False) -> int | None:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
         return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except OSError:
-        os.close(fd)
-        return None
-    return fd
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                logger.warning("Timed out waiting for tavern bridge file lock after %.1fs", timeout)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return None
+            if cancel_event is not None:
+                if cancel_event.wait(_FILE_LOCK_POLL_S):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    return None
+            else:
+                time.sleep(_FILE_LOCK_POLL_S)
+            continue
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            _release_file_lock(fd)
+            return None
+        return fd
 
 
 def _release_file_lock(fd: int | None) -> None:
@@ -197,8 +240,14 @@ def _release_file_lock(fd: int | None) -> None:
 
 
 @contextlib.contextmanager
-def _bridge_file_lock(data_dir: Path, *, create: bool = False):
-    fd = _acquire_file_lock(data_dir, create=create)
+def _bridge_file_lock(
+    data_dir: Path,
+    *,
+    create: bool = False,
+    cancel_event: threading.Event | None = None,
+    timeout: float = _FILE_LOCK_TIMEOUT_S,
+):
+    fd = _acquire_file_lock(data_dir, create=create, cancel_event=cancel_event, timeout=timeout)
     try:
         yield
     finally:
@@ -260,7 +309,12 @@ def _update_plugin_config(path: Path, enabled: bool) -> None:
             os.unlink(name)
 
 
-def ensure_tavern_runtime(session_dir: str, rp_enabled: bool) -> str:
+def _ensure_tavern_runtime_impl(
+    session_dir: str,
+    rp_enabled: bool,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> str:
     """Mount only shallow links; never traverse/delete the host plugin tree."""
     session = Path(session_dir)
     gemini = session / ".gemini"
@@ -269,6 +323,8 @@ def ensure_tavern_runtime(session_dir: str, rp_enabled: bool) -> str:
     cfg_file = cfg_dir / "config.json"
     data = Path(tavern_data_dir())
     with _RUNTIME_THREAD_LOCK:
+        if cancel_event is not None and cancel_event.is_set():
+            return str(data)
         # Validate existing ancestors even when disabling.
         for p in (session, gemini, cfg_dir, wrapper.parent):
             if p.is_symlink():
@@ -278,7 +334,9 @@ def ensure_tavern_runtime(session_dir: str, rp_enabled: bool) -> str:
             if not (root / "dist").is_dir() or not (root / "plugin.json").is_file():
                 raise ValueError("plugin unavailable")
             _private_dir(data)
-        with _bridge_file_lock(data, create=False):
+        with _bridge_file_lock(data, create=False, cancel_event=cancel_event):
+            if cancel_event is not None and cancel_event.is_set():
+                return str(data)
             if wrapper.is_symlink():
                 # A legacy whole-plugin link may be removed but never followed.
                 wrapper.unlink()
@@ -317,6 +375,31 @@ def ensure_tavern_runtime(session_dir: str, rp_enabled: bool) -> str:
     return str(data)
 
 
+def ensure_tavern_runtime(session_dir: str, rp_enabled: bool) -> str:
+    """Synchronous compatibility wrapper (bounded lock timeout)."""
+    return _ensure_tavern_runtime_impl(session_dir, rp_enabled)
+
+
+_ORIG_ENSURE_TAVERN_RUNTIME = ensure_tavern_runtime
+
+
+async def ensure_tavern_runtime_async(session_dir: str, rp_enabled: bool) -> str:
+    """Offload runtime mount/unmount and file locking off the event loop."""
+    if ensure_tavern_runtime is not _ORIG_ENSURE_TAVERN_RUNTIME:
+        return await asyncio.to_thread(ensure_tavern_runtime, session_dir, rp_enabled)
+    cancel_event = threading.Event()
+    try:
+        return await asyncio.to_thread(
+            _ensure_tavern_runtime_impl,
+            session_dir,
+            rp_enabled,
+            cancel_event=cancel_event,
+        )
+    except BaseException:
+        cancel_event.set()
+        raise
+
+
 def with_node_heap_cap(options: str, *, limit_mb: int = 128) -> str:
     options = re.sub(r"(?:^|\s)--max[-_]old[-_]space[-_]size(?:=|\s+)\d+", "", options)
     return (options.strip() + f" --max-old-space-size={limit_mb}").strip()
@@ -325,11 +408,37 @@ def with_node_heap_cap(options: str, *, limit_mb: int = 128) -> str:
 async def call_tavern(command: str, *args: str, session_dir: str) -> dict:
     """One JSON reply, 15s deadline; discard all external exception/stderr detail."""
     proc = None
-    lock_fd = None
     data_dir = Path(tavern_data_dir())
+    cancel_event = threading.Event()
+    lock_state_guard = threading.Lock()
+    lock_state: dict[str, object] = {"cancelled": False, "fd": None}
+
+    def _acquire_tracked_lock() -> int | None:
+        fd = _acquire_file_lock(
+            data_dir,
+            create=(command != "status"),
+            cancel_event=cancel_event,
+        )
+        if fd is None:
+            return None
+        with lock_state_guard:
+            if lock_state["cancelled"]:
+                _release_file_lock(fd)
+                return None
+            lock_state["fd"] = fd
+            return fd
+
+    def _release_tracked_lock() -> None:
+        cancel_event.set()
+        with lock_state_guard:
+            lock_state["cancelled"] = True
+            fd = lock_state["fd"]
+            lock_state["fd"] = None
+        _release_file_lock(fd if isinstance(fd, int) else None)
+
     async with _get_async_lock():
         try:
-            lock_fd = await asyncio.to_thread(_acquire_file_lock, data_dir, create=(command != "status"))
+            await asyncio.to_thread(_acquire_tracked_lock)
             env = os.environ.copy()
             env.update(HOME=session_dir, TAVERN_DATA_DIR=str(data_dir),
                        WECHATBRIDGE_TAVERN_PLUGIN_ROOT=str(Path(session_dir) / ".gemini/config/plugins/tavern-in-agy"))
@@ -374,7 +483,7 @@ async def call_tavern(command: str, *args: str, session_dir: str) -> dict:
                 logger.warning("Tavern CLI %s failed: %s", command, _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
             return {"ok": False, "code": "BRIDGE_ERROR", "message": _FAILURE}
         finally:
-            _release_file_lock(lock_fd)
+            _release_tracked_lock()
 
 
 def status_detail(reply: dict) -> str:
@@ -398,7 +507,7 @@ async def disable_rp_mode(session_dir: str) -> dict:
         reply = await call_tavern("rp-off", session_dir=session_dir)
     finally:
         try:
-            ensure_tavern_runtime(session_dir, False)
+            await ensure_tavern_runtime_async(session_dir, False)
         except (OSError, ValueError) as exc:
             logger.warning("Tavern runtime cleanup failed: %s", _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
             reply = {"ok": False, "code": "BRIDGE_ERROR"}
@@ -429,10 +538,10 @@ async def handle_rp_command(args: str, session_dir: str) -> str:
     if load_prefs().get("backend", config.backend) != "agy":
         return format_info("酒馆 RP", "请先用 `/backend agy` 切换引擎。")
     try:
-        ensure_tavern_runtime(session_dir, True)
+        await ensure_tavern_runtime_async(session_dir, True)
         reply = await call_tavern("rp-on", session_dir=session_dir)
         if not reply.get("ok"):
-            ensure_tavern_runtime(session_dir, False)
+            await ensure_tavern_runtime_async(session_dir, False)
             return format_error("酒馆 RP", _FAILURE)
         update_active_prefs(rp_mode=True)
         clear_initialized(session_dir, backend="agy")
@@ -457,7 +566,8 @@ async def handle_rp_slash_command(text: str, session_dir: str) -> str | RunResul
         clear_initialized(session_dir, backend="agy")
     raw_msgs = reply.get("formattedMessages")
     if isinstance(raw_msgs, list):
-        msgs = [m.strip() for m in raw_msgs if isinstance(m, str) and m.strip()]
+        msgs = [_strip_file_links(m).strip() for m in raw_msgs if isinstance(m, str) and m.strip()]
+        msgs = [m for m in msgs if m]
         if len(msgs) > 1:
             return RunResult(
                 text=msgs[0],
@@ -465,7 +575,12 @@ async def handle_rp_slash_command(text: str, session_dir: str) -> str | RunResul
                 status=RunStatus.OK,
                 backend="agy",
             )
-    return reply.get("replyText") or format_info("酒馆 RP", "操作已完成。")
+        if len(msgs) == 1:
+            return msgs[0]
+    reply_text = reply.get("replyText")
+    if isinstance(reply_text, str) and reply_text.strip():
+        return _strip_file_links(reply_text)
+    return format_info("酒馆 RP", "操作已完成。")
 
 
 async def try_handle_rp_media(save_path: str, *, file_name: str, kind: str,

@@ -46,6 +46,47 @@ def _extract_extra_texts(result) -> tuple[str, ...]:
     if isinstance(result, RunResult) and result.extra_texts:
         return tuple(t for t in result.extra_texts if isinstance(t, str) and t)
     return ()
+
+
+async def _enqueue_outbox_text(text: str) -> None:
+    """Append an unsent text bubble to the persistent outbox without sending."""
+    if not text:
+        return
+    from . import outbox as _outbox
+    async with _outbox._outbox_lock:
+        _outbox._outbox_append({"kind": _outbox._OUTBOX_TEXT, "text": text})
+
+
+async def _send_bubbles_in_order(
+    send_fn,
+    send_ok_fn,
+    client: ILinkClient,
+    first_text: str,
+    extra_texts: tuple[str, ...],
+    *,
+    context_token: str,
+    to_user: str,
+) -> bool:
+    """Send ``[first_text, *extra_texts]`` strictly in order.
+
+    If any bubble fails (already queued into the persistent outbox by
+    ``send_to_user``), stop direct sending and enqueue all remaining bubbles
+    in order so later replay preserves exact bubble ordering.
+    """
+    bubbles = [first_text, *extra_texts]
+    for idx, bubble in enumerate(bubbles):
+        res = await send_fn(
+            client,
+            bubble,
+            context_token=context_token,
+            to_user=to_user,
+        )
+        if not send_ok_fn(res):
+            for remaining in bubbles[idx + 1:]:
+                if remaining:
+                    await _enqueue_outbox_text(remaining)
+            return False
+    return True
 from . import __version__  # noqa: F401
 
 logger = logging.getLogger("wechatbridge")
@@ -991,23 +1032,16 @@ async def _process_batch_body(
     _active_run = _main_attr("_active_run", None)
     if _active_run is not None:
         _active_run.in_reply_phase = True
-    send_res = await _send_to_user(
+    _send_ok_fn_batch = _main_attr("send_succeeded", send_succeeded)
+    _send_ok = await _send_bubbles_in_order(
+        _send_to_user,
+        _send_ok_fn_batch,
         client,
         multi_media_notice + notice_prefix + err_prefix + reply,
+        extra_texts,
         context_token=context_token,
         to_user=from_user,
     )
-    _send_ok_fn_batch = _main_attr("send_succeeded", send_succeeded)
-    _send_ok = _send_ok_fn_batch(send_res)
-    for extra_text in extra_texts:
-        extra_res = await _send_to_user(
-            client,
-            extra_text,
-            context_token=context_token,
-            to_user=from_user,
-        )
-        if not _send_ok_fn_batch(extra_res):
-            _send_ok = False
     if rec is not None:
         rec.send_ok = _send_ok
     if _send_ok:
@@ -1153,16 +1187,18 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             reply, artifacts = pending_res
             pending_extra = _extract_extra_texts(pending_res)
             # Send reply
-            result = await _send_to_user(
-                client, reply, context_token=context_token, to_user=from_user
+            _active_run = _main_attr("_active_run", None)
+            if _active_run is not None:
+                _active_run.in_reply_phase = True
+            _send_ok = await _send_bubbles_in_order(
+                _send_to_user,
+                _send_ok_fn,
+                client,
+                reply,
+                pending_extra,
+                context_token=context_token,
+                to_user=from_user,
             )
-            _send_ok = _send_ok_fn(result)
-            for extra_text in pending_extra:
-                extra_res = await _send_to_user(
-                    client, extra_text, context_token=context_token, to_user=from_user
-                )
-                if not _send_ok_fn(extra_res):
-                    _send_ok = False
             if rec is not None:
                 rec.send_ok = _send_ok
             if _send_ok:
@@ -1654,23 +1690,15 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     _active_run = _main_attr("_active_run", None)
     if _active_run is not None:
         _active_run.in_reply_phase = True
-    result = await _send_to_user(
+    _send_ok = await _send_bubbles_in_order(
+        _send_to_user,
+        _send_ok_fn,
         client,
         cancelled_notice + multi_media_notice + reply,
+        extra_texts,
         context_token=context_token,
         to_user=from_user,
     )
-
-    _send_ok = _send_ok_fn(result)
-    for extra_text in extra_texts:
-        extra_res = await _send_to_user(
-            client,
-            extra_text,
-            context_token=context_token,
-            to_user=from_user,
-        )
-        if not _send_ok_fn(extra_res):
-            _send_ok = False
     if rec is not None:
         rec.send_ok = _send_ok
     if _send_ok:

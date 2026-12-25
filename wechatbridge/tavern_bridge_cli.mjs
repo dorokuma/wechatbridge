@@ -22,14 +22,14 @@ const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 const STYLE_OR_SCRIPT_RE = /<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const DETAILS_BLOCK_RE = /<details\b[^>]*>[\s\S]*?<\/details>/gi;
 const UPDATE_BLOCK_RE = /<update(?:variable)?>[\s\S]*?<\/update(?:variable)?>/gi;
-const FENCED_CODE_RE = /(```[\s\S]*?```)/g;
-const STATUS_TAG_RE = /<status(?:_bar)?\b[^>]*>([\s\S]*?)<\/status(?:_bar)?>/gi;
+const STATUS_TAG_RE = /<(status(?:_bar)?)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+const UNCLOSED_STATUS_TAIL_RE = /<(status(?:_bar)?)\b[^>]*>([\s\S]+)$/i;
 const WECHAT_RP_LAYOUT_GUIDE = [
   '[微信端排版提示｜方案A轻小说/剧本分层风（仅优化展示，不改角色卡规则）]',
   '- 篇幅控制：单轮剧情正文控制在 1200~1800 字左右，饱满不敷衍，稳稳装进单个微信 2000 字气泡内。',
   '- 视觉分层：',
-  '  1. 场景/时间切镜顶行用胶囊：▸ `时间 · 地点`。',
-  '  2. 动作与对话（主线黑字）：短段化（每段 ≤ 4 行 / ~120 字），人物对话尽量独立成段；仅核心动作爆点或情绪转折用 **加粗**（每段最多 1~2 处），低语/轻声可偶用 *斜体*；道具/招式/关键数值变动用 `胶囊`。',
+  '  1. 场景/时间切镜顶行用胶囊：▸ `时间 · 地点`，后空一行再接正文。',
+  '  2. 动作与对话（主线黑字）：短段化（每段 ≤ 4 行 / ~120 字），人物对话尽量独立成段；仅核心动作爆点或情绪转折用 **加粗**（每段最多 1~2 处，避免中文全角标点紧贴 ** 或 * 导致无法闭合），低语/轻声可偶用 *斜体*；道具/招式/关键数值变动用 `胶囊`。',
   '  3. 环境氛围、内心独白与旁白（降噪灰字层）：放入 `> ` 引用块。',
   '  4. 场景或节奏大转折用 `---` 分幕。',
   '- 严格约束：严禁使用 #/##/### 标题语法、禁用 Markdown 表格、禁用 HTML 标签、引用块内不嵌围栏代码块；完整保留角色卡原有文风与 <status> 等自定义标签输出格式。',
@@ -52,6 +52,82 @@ const QUOTE_END_INNER_CHARS = new Set(['。', '！', '？', '!', '?', '…']);
 const BLOCKING_AFTER_QUOTE_CHARS = new Set(['，', '、', '；', '：', ',', ';', ':', '）', ')', '》', '】', '」', '』']);
 const CLOSING_PUNCT_CHARS = new Set(['”', '’', '」', '』', '）', ')', '》', '】']);
 
+const CM_PUNCT_RE = /[\p{P}\p{S}]/u;
+const HTML_REAL_TAG_RE = /<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*)?\/?>/g;
+const SCENE_HEADER_ONLY_RE = /^✦\s+\*\*.+\*\*(?:\s*·\s*`#\d+`)?$/;
+
+function splitByFencedCode(input) {
+  const text = String(input || '');
+  if (!text) return [];
+  const rawLines = text.split(/(?<=\n)/);
+  const chunks = [];
+  let buf = '';
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  const flush = isCode => {
+    if (buf) {
+      chunks.push({ isCode, text: buf });
+      buf = '';
+    }
+  };
+
+  for (const line of rawLines) {
+    const bare = line.replace(/\r?\n$/, '');
+    if (!inFence) {
+      const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(bare);
+      if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+        flush(false);
+        inFence = true;
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        buf += line;
+        continue;
+      }
+      // Also recognize a fenced block opening immediately after a block-level HTML tag (e.g. <hr>```html)
+      const htmlFence = /^(.*?(?:<\/(?:blockquote|p|div|section|article|details)>|<(?:hr|br)\b[^>]*\/?>))[ \t]*(`{3,}|~{3,})([a-zA-Z0-9_+-]*)$/.exec(bare);
+      if (htmlFence) {
+        buf += htmlFence[1];
+        flush(false);
+        inFence = true;
+        fenceChar = htmlFence[2][0];
+        fenceLen = htmlFence[2].length;
+        buf += line.slice(htmlFence[1].length);
+        continue;
+      }
+      buf += line;
+    } else {
+      buf += line;
+      const closeRe = fenceChar === '`'
+        ? new RegExp(`^[ \\t]{0,3}\`{${fenceLen},}[ \\t]*$`)
+        : new RegExp(`^[ \\t]{0,3}~{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(bare)) {
+        flush(true);
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+    }
+  }
+  flush(inFence);
+  return chunks;
+}
+
+function mapOutsideFencedCode(input, fn, { preserveEdges = false } = {}) {
+  return splitByFencedCode(input)
+    .map(chunk => {
+      if (chunk.isCode) return chunk.text;
+      if (!preserveEdges) return fn(chunk.text);
+      const lead = /^\s*/.exec(chunk.text)?.[0] || '';
+      const trail = /\s*$/.exec(chunk.text)?.[0] || '';
+      const core = chunk.text.trim();
+      if (!core) return chunk.text;
+      return `${lead}${fn(core)}${trail}`;
+    })
+    .join('');
+}
+
 function normalizeWhitespace(input) {
   return String(input || '')
     .replace(/\r\n?/g, '\n')
@@ -61,12 +137,17 @@ function normalizeWhitespace(input) {
 }
 
 function stripHeadingHashes(text) {
-  return String(text || '').replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*$/gm, '**$1**');
+  return mapOutsideFencedCode(text, seg =>
+    seg.replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*$/gm, '**$1**')
+  );
 }
 
 function quoteLines(text, heading = '') {
-  // Never nest fenced code blocks inside WeChat blockquotes (breaks rendering).
-  const cleaned = normalizeWhitespace(String(text || '').replace(/```[^\n]*\n?/g, ''));
+  // Never nest fenced code blocks inside WeChat blockquotes (breaks rendering),
+  // but only strip line-leading fence delimiter lines so inline backticks never drop prose.
+  const cleaned = normalizeWhitespace(
+    String(text || '').replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*(?:\r?\n|$)/gm, '')
+  );
   if (!cleaned && !heading) return '';
   const out = [];
   if (heading) {
@@ -81,17 +162,57 @@ function quoteLines(text, heading = '') {
   return out.join('\n');
 }
 
-function wrapInlinePerLine(inner, marker) {
+function isCmPunct(ch) {
+  return Boolean(ch) && CM_PUNCT_RE.test(ch);
+}
+
+function isCmWordLike(ch) {
+  return Boolean(ch) && !/\s/.test(ch) && !isCmPunct(ch);
+}
+
+function stripRedundantSameMarker(line, marker) {
+  if (!marker) return line;
+  const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (marker === '*') {
+    return line.replace(/(?<!\*)\*(?!\*)([^*\n]+?)(?<!\*)\*(?!\*)/g, '$1');
+  }
+  return line.replace(new RegExp(`${escaped}([^\\n]+?)${escaped}`, 'g'), '$1');
+}
+
+function wrapInlinePerLine(inner, marker, beforeChar = '', afterChar = '') {
   const cleaned = normalizeWhitespace(inner);
   if (!cleaned) return '';
-  return cleaned
-    .split('\n')
-    .map(line => {
-      const trimmed = line.trim();
+  const lines = cleaned.split('\n');
+  const wrapped = lines
+    .map((line, idx) => {
+      const trimmed = stripRedundantSameMarker(line.trim(), marker).trim();
       if (!trimmed) return '';
-      return `${marker}${trimmed}${marker}`;
+      const firstCh = [...trimmed][0] || '';
+      const lastCh = [...trimmed].at(-1) || '';
+      const leftPrev = idx === 0 ? beforeChar : '';
+      const rightNext = idx === lines.length - 1 ? afterChar : '';
+      const needLeftSpace = isCmWordLike(leftPrev) && isCmPunct(firstCh);
+      const needRightSpace = isCmPunct(lastCh) && isCmWordLike(rightNext);
+      return `${needLeftSpace ? ' ' : ''}${marker}${trimmed}${marker}${needRightSpace ? ' ' : ''}`;
     })
     .join('\n');
+  return wrapped;
+}
+
+function replaceInnermostTag(text, tagGroup, replacer) {
+  const re = new RegExp(`<(${tagGroup})\\b[^>]*>((?:(?!<\\/?\\1\\b)[\\s\\S])*?)<\\/\\1>`, 'gi');
+  let out = text;
+  for (let pass = 0; pass < 10; pass++) {
+    let changed = false;
+    out = out.replace(re, (full, tag, inner, offset, source) => {
+      changed = true;
+      const beforeChar = offset > 0 ? source[offset - 1] : '';
+      const afterChar = offset + full.length < source.length ? source[offset + full.length] : '';
+      return replacer(full, tag, inner, beforeChar, afterChar);
+    });
+    if (!changed) break;
+  }
+  return out;
 }
 
 function convertHtmlSegmentToMarkdown(segment) {
@@ -101,7 +222,7 @@ function convertHtmlSegmentToMarkdown(segment) {
     .replace(STYLE_OR_SCRIPT_RE, '')
     .replace(DETAILS_BLOCK_RE, '');
 
-  out = out.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_full, inner) => {
+  out = replaceInnermostTag(out, 'blockquote', (_full, _tag, inner) => {
     const converted = convertHtmlSegmentToMarkdown(inner);
     const quoted = quoteLines(converted);
     return quoted ? `\n\n${quoted}\n\n` : '';
@@ -109,25 +230,30 @@ function convertHtmlSegmentToMarkdown(segment) {
 
   out = out
     .replace(/<hr\b[^>]*\/?>/gi, '\n\n---\n\n')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_full, inner) => wrapInlinePerLine(inner, '**'))
-    .replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, (_full, inner) => wrapInlinePerLine(inner, '*'))
-    .replace(/<(?:s|del)\b[^>]*>([\s\S]*?)<\/(?:s|del)>/gi, (_full, inner) => wrapInlinePerLine(inner, '~~'))
-    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_full, inner) => {
-      const trimmed = String(inner || '').trim();
-      if (!trimmed) return '';
-      if (trimmed.includes('\n') || trimmed.includes('`')) return trimmed;
-      return `\`${trimmed}\``;
-    });
+    .replace(/<br\s*\/?>/gi, '\n');
+
+  out = replaceInnermostTag(out, 'code', (_full, _tag, inner) => {
+    const trimmed = String(inner || '').trim();
+    if (!trimmed) return '';
+    if (trimmed.includes('\n')) return trimmed;
+    if (trimmed.includes('`')) return `\`\` ${trimmed} \`\``;
+    return `\`${trimmed}\``;
+  });
+  out = replaceInnermostTag(out, 'em|i', (_full, _tag, inner, beforeChar, afterChar) =>
+    wrapInlinePerLine(inner, '*', beforeChar, afterChar)
+  );
+  out = replaceInnermostTag(out, 'strong|b', (_full, _tag, inner, beforeChar, afterChar) =>
+    wrapInlinePerLine(inner, '**', beforeChar, afterChar)
+  );
+  out = replaceInnermostTag(out, 's|del', (_full, _tag, inner, beforeChar, afterChar) =>
+    wrapInlinePerLine(inner, '~~', beforeChar, afterChar)
+  );
 
   return out;
 }
 
 function htmlEmphasisToMarkdown(rawText) {
-  const parts = String(rawText || '').split(FENCED_CODE_RE);
-  return parts
-    .map((part, idx) => (idx % 2 === 1 ? part : convertHtmlSegmentToMarkdown(part)))
-    .join('');
+  return mapOutsideFencedCode(rawText, convertHtmlSegmentToMarkdown);
 }
 
 function cleanProseForWeChat(text, formatter, { stripHtml = true, stripCustom = true } = {}) {
@@ -135,11 +261,11 @@ function cleanProseForWeChat(text, formatter, { stripHtml = true, stripCustom = 
   if (stripHtml) {
     out = htmlEmphasisToMarkdown(out);
     if (typeof formatter?.stripHtmlWidgetsFromText === 'function') {
-      out = formatter.stripHtmlWidgetsFromText(out);
+      out = mapOutsideFencedCode(out, seg => formatter.stripHtmlWidgetsFromText(seg), { preserveEdges: true });
     }
   }
   if (stripCustom && typeof formatter?.stripCustomXmlTags === 'function') {
-    out = formatter.stripCustomXmlTags(out);
+    out = mapOutsideFencedCode(out, seg => formatter.stripCustomXmlTags(seg), { preserveEdges: true });
   }
   return normalizeWhitespace(out);
 }
@@ -153,140 +279,172 @@ function isProtectedBreathingBlock(block) {
   return false;
 }
 
+const QUOTE_PAIRS = new Map([
+  ['“', '”'],
+  ['「', '」'],
+]);
+const OPENING_QUOTES = new Set(['“', '「']);
+const CLOSING_QUOTES = new Set(['”', '」']);
+
 function hasCompleteChineseQuote(para) {
-  let depth = 0;
-  let innerLen = 0;
-  for (let i = 0; i < para.length; i++) {
-    const ch = para[i];
-    if (ch === '“') {
-      if (depth === 0) innerLen = 0;
-      depth++;
-    } else if (ch === '”') {
-      if (depth > 0) {
-        depth--;
-        if (depth === 0 && innerLen >= 2) return true;
-      }
-    } else if (depth > 0 && !/\s/.test(ch)) {
-      innerLen++;
-    }
-  }
-  return false;
+  return /“[^“”]{2,}”|「[^「」]{2,}」/.test(String(para || ''));
 }
 
 function isStandaloneQuoteSegment(seg) {
   const s = String(seg || '').trim();
-  return /^(?:\*{1,2})?“[^“”]+”(?:\*{1,2})?$/.test(s);
+  return /^(?:\*{1,2}|_{1,2})?(?:“[^“”]+”|「[^「」]+」)(?:\*{1,2}|_{1,2})?$/.test(s);
 }
 
-function hasClosingSingleStar(str, fromIdx) {
-  for (let j = fromIdx; j < str.length; j++) {
-    if (str[j] === '*') {
-      if (str[j + 1] === '*') {
-        j++;
-        continue;
+function hasClosingQuoteAhead(para, fromIdx, openCh, closeCh) {
+  let depth = 1;
+  for (let j = fromIdx; j < para.length; j++) {
+    if (para[j] === openCh) depth++;
+    else if (para[j] === closeCh) {
+      depth--;
+      if (depth === 0) return true;
+    }
+  }
+  return false;
+}
+
+function computeProtectedInlineRanges(para) {
+  const ranges = [];
+  const codeRanges = [];
+
+  // 1. Exact backtick inline code spans
+  for (let i = 0; i < para.length; i++) {
+    if (para[i] !== '`') continue;
+    let run = 0;
+    while (i + run < para.length && para[i + run] === '`') run++;
+    let foundEnd = -1;
+    for (let j = i + run; j < para.length; j++) {
+      if (para[j] !== '`') continue;
+      let closeRun = 0;
+      while (j + closeRun < para.length && para[j + closeRun] === '`') closeRun++;
+      if (closeRun === run) {
+        foundEnd = j + closeRun;
+        break;
       }
-      return true;
+      j += closeRun - 1;
+    }
+    if (foundEnd !== -1) {
+      codeRanges.push({ start: i, end: foundEnd });
+      ranges.push({ start: i, end: foundEnd });
+      i = foundEnd - 1;
+    } else {
+      i += run - 1;
     }
   }
-  return false;
-}
 
-function hasClosingBackticks(str, fromIdx, tickLen) {
-  for (let j = fromIdx; j < str.length; j++) {
-    if (str[j] === '`') {
-      let run = 0;
-      while (j + run < str.length && str[j + run] === '`') run++;
-      if (run === tickLen) return true;
-      j += run - 1;
+  const inCode = idx => codeRanges.some(r => idx >= r.start && idx < r.end);
+
+  // 2. Collect emphasis tokens (~~, **, __, *, _) outside inline code
+  const tokens = [];
+  for (let i = 0; i < para.length; i++) {
+    if (inCode(i)) continue;
+    const ch = para[i];
+    if (ch !== '*' && ch !== '_' && ch !== '~') continue;
+    if (ch === '~') {
+      if (para[i + 1] === '~') {
+        tokens.push({ marker: '~~', start: i, end: i + 2 });
+        i += 1;
+      }
+      continue;
+    }
+    let run = 0;
+    while (i + run < para.length && para[i + run] === ch && !inCode(i + run)) run++;
+    // Decompose runs (e.g. *** -> ** and *) so nested bold+italic pairs cleanly
+    let offset = i;
+    let rem = run;
+    while (rem >= 2) {
+      tokens.push({ marker: ch + ch, start: offset, end: offset + 2 });
+      offset += 2;
+      rem -= 2;
+    }
+    if (rem === 1) {
+      tokens.push({ marker: ch, start: offset, end: offset + 1 });
+    }
+    i += run - 1;
+  }
+
+  // 3. Pair valid opening/closing delimiters without phase inversion on orphan markers
+  const stacks = new Map([
+    ['~~', []],
+    ['**', []],
+    ['__', []],
+    ['*', []],
+    ['_', []],
+  ]);
+
+  const isAsciiWord = c => Boolean(c) && /[A-Za-z0-9]/.test(c);
+
+  for (const tok of tokens) {
+    const prev = tok.start > 0 ? para[tok.start - 1] : '';
+    const next = tok.end < para.length ? para[tok.end] : '';
+    const isUnder = tok.marker[0] === '_';
+    const intraWordUnder = isUnder && isAsciiWord(prev) && isAsciiWord(next);
+    if (intraWordUnder) continue;
+
+    const canClose = Boolean(prev) && !/\s/.test(prev);
+    const prevIsWordAndNextIsPunct = isCmWordLike(prev) && isCmPunct(next);
+    const canOpen = Boolean(next) && !/\s/.test(next) && !prevIsWordAndNextIsPunct;
+
+    const stack = stacks.get(tok.marker);
+    if (canClose && stack.length > 0) {
+      const openTok = stack.pop();
+      if (tok.start > openTok.end) {
+        ranges.push({ start: openTok.start, end: tok.end });
+      }
+    } else if (canOpen) {
+      stack.push(tok);
     }
   }
-  return false;
+
+  return ranges.sort((a, b) => a.start - b.start || b.end - a.end);
 }
 
 function findBreathingBreakpoints(para) {
   const map = new Map();
-  const record = (pos, priority) => {
-    if (pos <= 0 || pos >= para.length) return;
-    if (!para.slice(pos).trim()) return;
-    const prev = map.get(pos) || 0;
-    if (priority > prev) map.set(pos, priority);
-  };
+  const protectedRanges = computeProtectedInlineRanges(para);
 
-  let quoteDepth = 0;
-  let parenDepth = 0;
-  let inBold = false;
-  let inItalic = false;
-  let inStrike = false;
-  let codeTickLen = 0;
-  let lastQuoteInnerChar = '';
+  const isStrictlyInsideProtected = pos =>
+    protectedRanges.some(r => pos > r.start && pos < r.end);
 
-  const isInlineClean = () => !inBold && !inItalic && !inStrike && codeTickLen === 0;
-
-  const consumeClosingEmphasis = idx => {
+  const advancePastClosingProtected = idx => {
     let cur = idx;
     let progressed = true;
-    while (progressed && cur < para.length) {
+    while (progressed) {
       progressed = false;
-      if (inBold && para.slice(cur, cur + 2) === '**') {
-        inBold = false;
-        cur += 2;
-        progressed = true;
-      } else if (inStrike && para.slice(cur, cur + 2) === '~~') {
-        inStrike = false;
-        cur += 2;
-        progressed = true;
-      } else if (inItalic && para[cur] === '*' && para[cur + 1] !== '*') {
-        inItalic = false;
-        cur += 1;
-        progressed = true;
+      for (const r of protectedRanges) {
+        if (cur > r.start && cur < r.end) {
+          // If only closing delimiters remain before r.end, snap to r.end
+          const tail = para.slice(cur, r.end);
+          if (/^[*_~`]+$/.test(tail)) {
+            cur = r.end;
+            progressed = true;
+          }
+        }
       }
     }
     return cur;
   };
 
+  const record = (pos, priority) => {
+    if (pos <= 0 || pos >= para.length) return;
+    if (!para.slice(pos).trim()) return;
+    if (isStrictlyInsideProtected(pos)) return;
+    const prev = map.get(pos) || 0;
+    if (priority > prev) map.set(pos, priority);
+  };
+
+  let quoteStack = [];
+  let parenDepth = 0;
+  let lastQuoteInnerChar = '';
+
   for (let i = 0; i < para.length; i++) {
     const ch = para[i];
-    if (ch === '`') {
-      let run = 0;
-      while (i + run < para.length && para[i + run] === '`') run++;
-      if (codeTickLen === 0) {
-        if (hasClosingBackticks(para, i + run, run)) {
-          codeTickLen = run;
-        }
-      } else if (run === codeTickLen) {
-        codeTickLen = 0;
-      }
-      i += run - 1;
-      continue;
-    }
-    if (codeTickLen > 0) continue;
+    if (isStrictlyInsideProtected(i)) continue;
 
-    if (ch === '~' && para[i + 1] === '~') {
-      if (inStrike) {
-        inStrike = false;
-      } else if (para.indexOf('~~', i + 2) !== -1) {
-        inStrike = true;
-      }
-      i++;
-      continue;
-    }
-    if (ch === '*' && para[i + 1] === '*') {
-      if (inBold) {
-        inBold = false;
-      } else if (para.indexOf('**', i + 2) !== -1) {
-        inBold = true;
-      }
-      i++;
-      continue;
-    }
-    if (ch === '*') {
-      if (inItalic) {
-        inItalic = false;
-      } else if (hasClosingSingleStar(para, i + 1)) {
-        inItalic = true;
-      }
-      continue;
-    }
     if (ch === '（' || ch === '(') {
       parenDepth++;
       continue;
@@ -295,15 +453,18 @@ function findBreathingBreakpoints(para) {
       parenDepth--;
       continue;
     }
-    if (ch === '“') {
-      if (quoteDepth === 0) lastQuoteInnerChar = '';
-      quoteDepth++;
+    if (OPENING_QUOTES.has(ch)) {
+      const closeCh = QUOTE_PAIRS.get(ch);
+      if (hasClosingQuoteAhead(para, i + 1, ch, closeCh)) {
+        if (quoteStack.length === 0) lastQuoteInnerChar = '';
+        quoteStack.push(closeCh);
+      }
       continue;
     }
-    if (ch === '”') {
-      if (quoteDepth > 0) {
-        quoteDepth--;
-        if (quoteDepth === 0 && parenDepth === 0) {
+    if (CLOSING_QUOTES.has(ch)) {
+      if (quoteStack.length > 0 && quoteStack.at(-1) === ch) {
+        quoteStack.pop();
+        if (quoteStack.length === 0 && parenDepth === 0) {
           let endPos = i + 1;
           let hasEndPunct = QUOTE_END_INNER_CHARS.has(lastQuoteInnerChar);
           while (endPos < para.length && (SENTENCE_END_CHARS.has(para[endPos]) || para[endPos] === '…')) {
@@ -311,11 +472,11 @@ function findBreathingBreakpoints(para) {
             endPos++;
           }
           const afterPunct = endPos;
-          endPos = consumeClosingEmphasis(endPos);
+          endPos = advancePastClosingProtected(endPos);
           let look = endPos;
           while (look < para.length && (para[look] === ' ' || para[look] === '\t' || para[look] === '\n')) look++;
           const nextCh = para[look] || '';
-          if (hasEndPunct && nextCh && !BLOCKING_AFTER_QUOTE_CHARS.has(nextCh) && isInlineClean()) {
+          if (hasEndPunct && nextCh && !BLOCKING_AFTER_QUOTE_CHARS.has(nextCh) && !isStrictlyInsideProtected(endPos)) {
             record(endPos, 2);
           }
           i = Math.max(i, afterPunct - 1);
@@ -325,7 +486,7 @@ function findBreathingBreakpoints(para) {
       continue;
     }
 
-    if (quoteDepth > 0) {
+    if (quoteStack.length > 0) {
       if (!/\s/.test(ch)) lastQuoteInnerChar = ch;
       continue;
     }
@@ -341,14 +502,14 @@ function findBreathingBreakpoints(para) {
         i = endPos - 1;
         continue;
       }
-      const afterEnd = consumeClosingEmphasis(endPos);
-      if (isInlineClean()) {
+      const afterEnd = advancePastClosingProtected(endPos);
+      if (!isStrictlyInsideProtected(afterEnd)) {
         let look = afterEnd;
         while (look < para.length && (para[look] === ' ' || para[look] === '\t' || para[look] === '\n')) look++;
         const startsQuote =
-          para[look] === '“' ||
-          (para.slice(look, look + 2) === '**' && para[look + 2] === '“') ||
-          (para[look] === '*' && para[look + 1] === '“');
+          OPENING_QUOTES.has(para[look]) ||
+          ((para.slice(look, look + 2) === '**' || para.slice(look, look + 2) === '__') && OPENING_QUOTES.has(para[look + 2])) ||
+          ((para[look] === '*' || para[look] === '_') && OPENING_QUOTES.has(para[look + 1]));
         if (startsQuote) {
           record(afterEnd, 2);
         } else if (SENTENCE_END_CHARS.has(ch)) {
@@ -398,26 +559,30 @@ function splitLongSegmentBySentence(seg) {
 }
 
 function splitParagraphForBreathing(para) {
-  if (isProtectedBreathingBlock(para) || !hasCompleteChineseQuote(para)) return para;
-  const breakpoints = findBreathingBreakpoints(para);
-  const quoteCuts = breakpoints.filter(b => b.priority === 2).map(b => b.pos);
+  if (isProtectedBreathingBlock(para)) return para;
+  const hasQuote = hasCompleteChineseQuote(para);
+  if (!hasQuote && para.length <= 260) return para;
 
   let segments = [];
-  let start = 0;
-  for (const pos of quoteCuts) {
-    if (pos <= start) continue;
-    const piece = para.slice(start, pos).trim();
-    const rest = para.slice(pos).trim();
-    const pieceOk = piece.length >= BREATHING_MIN_NARRATIVE_CHUNK || isStandaloneQuoteSegment(piece);
-    const restOk = rest.length >= BREATHING_MIN_NARRATIVE_CHUNK || isStandaloneQuoteSegment(rest);
-    if (piece && rest && pieceOk && restOk) {
-      segments.push(piece);
-      start = pos;
-      while (start < para.length && /\s/.test(para[start])) start++;
+  if (hasQuote) {
+    const breakpoints = findBreathingBreakpoints(para);
+    const quoteCuts = breakpoints.filter(b => b.priority === 2).map(b => b.pos);
+    let start = 0;
+    for (const pos of quoteCuts) {
+      if (pos <= start) continue;
+      const piece = para.slice(start, pos).trim();
+      const rest = para.slice(pos).trim();
+      const pieceOk = piece.length >= BREATHING_MIN_NARRATIVE_CHUNK || isStandaloneQuoteSegment(piece);
+      const restOk = rest.length >= BREATHING_MIN_NARRATIVE_CHUNK || isStandaloneQuoteSegment(rest);
+      if (piece && rest && pieceOk && restOk) {
+        segments.push(piece);
+        start = pos;
+        while (start < para.length && /\s/.test(para[start])) start++;
+      }
     }
+    const tail = para.slice(start).trim();
+    if (tail) segments.push(tail);
   }
-  const tail = para.slice(start).trim();
-  if (tail) segments.push(tail);
   if (segments.length === 0) segments = [para];
 
   const finalSegments = [];
@@ -435,14 +600,22 @@ function splitParagraphForBreathing(para) {
 function enhanceNarrativeBreathing(text) {
   const input = String(text || '');
   if (!input.trim()) return input;
-  const parts = input.split(FENCED_CODE_RE);
-  const processed = parts
-    .map((part, idx) => {
-      if (idx % 2 === 1) return part;
-      const blocks = part.replace(/\r\n?/g, '\n').split(/\n{2,}/);
-      return blocks.map(block => splitParagraphForBreathing(block)).join('\n\n');
-    })
-    .join('');
+  const processed = mapOutsideFencedCode(input, part => {
+    const blocks = part.replace(/\r\n?/g, '\n').split(/\n{2,}/);
+    return blocks
+      .map(block => {
+        const nlIdx = block.indexOf('\n');
+        if (nlIdx > 0) {
+          const firstLine = block.slice(0, nlIdx);
+          const rest = block.slice(nlIdx + 1);
+          if (/^\s*▸\s+/.test(firstLine) && rest.trim()) {
+            return `${firstLine}\n\n${splitParagraphForBreathing(rest)}`;
+          }
+        }
+        return splitParagraphForBreathing(block);
+      })
+      .join('\n\n');
+  });
   if (processed.replace(/\s+/g, '') !== input.replace(/\s+/g, '')) {
     return input;
   }
@@ -450,16 +623,15 @@ function enhanceNarrativeBreathing(text) {
 }
 
 function splitBySceneDividersOutsideFences(text) {
-  const parts = String(text || '').split(FENCED_CODE_RE);
+  const chunks = splitByFencedCode(text);
   const scenes = [];
   let current = '';
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (i % 2 === 1) {
-      current += part;
+  for (const chunk of chunks) {
+    if (chunk.isCode) {
+      current += chunk.text;
       continue;
     }
-    const subParts = part.split(/\n[ \t]*---[ \t]*\n/);
+    const subParts = chunk.text.split(/(?:^|\n)[ \t]*---[ \t]*(?:\n|$)/);
     for (let j = 0; j < subParts.length; j++) {
       if (j > 0) {
         const cleaned = normalizeWhitespace(current);
@@ -474,30 +646,120 @@ function splitBySceneDividersOutsideFences(text) {
   return scenes;
 }
 
+function splitOversizedParagraph(para, maxLen) {
+  if (para.length <= maxLen) return [para];
+  const out = [];
+  let remaining = para;
+  while (remaining.length > maxLen) {
+    let cut = -1;
+    // Prefer newline boundary, then Chinese/ASCII sentence boundary
+    const searchWindow = remaining.slice(0, maxLen);
+    const nl = searchWindow.lastIndexOf('\n');
+    if (nl >= Math.floor(maxLen * 0.4)) {
+      cut = nl;
+    } else {
+      for (let i = maxLen - 1; i >= Math.floor(maxLen * 0.4); i--) {
+        if (SENTENCE_END_CHARS.has(remaining[i])) {
+          let end = i + 1;
+          while (end < remaining.length && CLOSING_PUNCT_CHARS.has(remaining[end]) && end <= maxLen) end++;
+          cut = end;
+          break;
+        }
+      }
+    }
+    if (cut <= 0) cut = maxLen;
+    const piece = remaining.slice(0, cut).trim();
+    if (piece) out.push(piece);
+    remaining = remaining.slice(cut).trim();
+  }
+  if (remaining) out.push(remaining);
+  return out.length > 0 ? out : [para];
+}
+
+function splitOversizedSceneByParagraph(scene, maxLen) {
+  if (scene.length <= maxLen) return [scene];
+  // Split into paragraph units while keeping fenced code blocks atomic
+  const chunks = splitByFencedCode(scene);
+  const units = [];
+  for (const chunk of chunks) {
+    if (chunk.isCode) {
+      const trimmed = chunk.text.trim();
+      if (trimmed) units.push(trimmed);
+    } else {
+      for (const p of chunk.text.split(/\n{2,}/)) {
+        const trimmed = p.trim();
+        if (trimmed) units.push(trimmed);
+      }
+    }
+  }
+  const bubbles = [];
+  let current = '';
+  for (const unit of units) {
+    const pieces = unit.length > maxLen && !/^[ \t]{0,3}(?:`{3,}|~{3,})/.test(unit)
+      ? splitOversizedParagraph(unit, maxLen)
+      : [unit];
+    for (const piece of pieces) {
+      if (!current) {
+        current = piece;
+        continue;
+      }
+      const merged = `${current}\n\n${piece}`;
+      if (merged.length <= maxLen) {
+        current = merged;
+      } else {
+        bubbles.push(current);
+        current = piece;
+      }
+    }
+  }
+  if (current) bubbles.push(current);
+  return bubbles.length > 0 ? bubbles : [scene];
+}
+
 function splitPrimaryBubblesByScene(primaryText, maxLen = WECHAT_PRIMARY_BUBBLE_MAX_CHARS) {
   const text = normalizeWhitespace(primaryText);
   if (!text) return [];
   if (text.length <= maxLen) return [text];
 
   const scenes = splitBySceneDividersOutsideFences(text);
-  if (scenes.length <= 1) return [text];
+  // Never isolate a standalone floor header into its own empty bubble
+  if (scenes.length >= 2 && SCENE_HEADER_ONLY_RE.test(scenes[0].trim())) {
+    const header = scenes.shift();
+    scenes[0] = `${header}\n\n${scenes[0]}`;
+  }
 
+  const normalizedScenes = scenes.length > 0 ? scenes : [text];
   const bubbles = [];
   let current = '';
-  for (const scene of scenes) {
+
+  const flushCurrent = () => {
+    if (!current) return;
+    bubbles.push(...splitOversizedSceneByParagraph(current, maxLen));
+    current = '';
+  };
+
+  for (const scene of normalizedScenes) {
     if (!current) {
-      current = scene;
+      if (scene.length > maxLen) {
+        bubbles.push(...splitOversizedSceneByParagraph(scene, maxLen));
+      } else {
+        current = scene;
+      }
       continue;
     }
     const merged = `${current}\n\n---\n\n${scene}`;
     if (merged.length <= maxLen) {
       current = merged;
     } else {
-      bubbles.push(current);
-      current = scene;
+      flushCurrent();
+      if (scene.length > maxLen) {
+        bubbles.push(...splitOversizedSceneByParagraph(scene, maxLen));
+      } else {
+        current = scene;
+      }
     }
   }
-  if (current) bubbles.push(current);
+  flushCurrent();
   return bubbles.length > 0 ? bubbles : [text];
 }
 
@@ -516,17 +778,26 @@ const EXACT_STATUS_NOISE = new Set([
 
 function extractCustomStatusBlocks(text) {
   const statusBlocks = [];
-  const stripped = String(text || '').replace(STATUS_TAG_RE, (_full, inner) => {
-    const cleaned = String(inner || '').trim();
-    if (cleaned) statusBlocks.push(cleaned);
-    return '\n\n';
+  const stripped = mapOutsideFencedCode(text, seg => {
+    let out = seg.replace(STATUS_TAG_RE, (_full, _tag, inner) => {
+      const cleaned = String(inner || '').trim();
+      if (cleaned) statusBlocks.push(cleaned);
+      return '\n\n';
+    });
+    // Fallback for truncated unclosed <status> / <status_bar> at the tail
+    out = out.replace(UNCLOSED_STATUS_TAIL_RE, (_full, _tag, inner) => {
+      const cleaned = String(inner || '').trim();
+      if (cleaned) statusBlocks.push(cleaned);
+      return '\n\n';
+    });
+    return out;
   });
   return { statusBlocks, stripped };
 }
 
 function isImagePlaceholder(value) {
   const s = String(value || '').trim();
-  if (!s) return true;
+  if (!s) return false;
   if (/^https?:\/\//i.test(s)) return true;
   if (/^(?:your_)?image(?:_url)?$/i.test(s)) return true;
   if (/^(?:avatar|portrait|img)_url$/i.test(s)) return true;
@@ -534,7 +805,7 @@ function isImagePlaceholder(value) {
   return false;
 }
 
-function isStatusPlaceholderNoise(value, { keepParenthetical = false } = {}) {
+function isStatusPlaceholderNoise(value) {
   const s = String(value || '').trim();
   if (!s) return true;
   const lower = s.toLowerCase();
@@ -542,8 +813,8 @@ function isStatusPlaceholderNoise(value, { keepParenthetical = false } = {}) {
   const parenMatch = /^(?:无|暂无|没有)[（(]([^）)]+)[）)]$/.exec(s);
   if (parenMatch) {
     const inner = parenMatch[1].trim();
-    if (!inner || /^(?:男性|女性|男|女|无|暂无)$/.test(inner)) return true;
-    return !keepParenthetical;
+    // Only filter empty or pure gender/empty placeholders; preserve meaningful parenthetical notes
+    return !inner || /^(?:男性|女性|男|女|无|暂无)$/.test(inner);
   }
   return false;
 }
@@ -555,7 +826,7 @@ function sanitizeStatusFieldText(value) {
     .replace(HTML_COMMENT_RE, '')
     .replace(STYLE_OR_SCRIPT_RE, '')
     .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<[^>]+>/g, '');
+    .replace(HTML_REAL_TAG_RE, '');
   out = stripHeadingHashes(out);
   return out.replace(/\s+/g, ' ').trim();
 }
@@ -564,60 +835,87 @@ function inlineCodeSafe(value) {
   return String(value || '').replace(/`/g, "'").trim();
 }
 
+function extractBalancedStatusPipeChunks(merged) {
+  const pipeChunks = [];
+  let remainder = '';
+  let i = 0;
+  while (i < merged.length) {
+    if (merged[i] === '{') {
+      let depth = 1;
+      let j = i + 1;
+      while (j < merged.length && depth > 0) {
+        if (merged[j] === '{') depth++;
+        else if (merged[j] === '}') depth--;
+        j++;
+      }
+      if (depth === 0) {
+        const inner = merged.slice(i + 1, j - 1);
+        if (inner.includes('|')) {
+          pipeChunks.push(inner);
+          remainder += '\n';
+        } else {
+          remainder += merged.slice(i, j);
+        }
+        i = j;
+        continue;
+      }
+    }
+    remainder += merged[i];
+    i++;
+  }
+  return { pipeChunks, remainder };
+}
+
 function renderCustomStatusCard(rawBlocks) {
   if (!Array.isArray(rawBlocks) || rawBlocks.length === 0) return '';
   const merged = rawBlocks.map(b => String(b || '').trim()).filter(Boolean).join('\n');
   if (!merged) return '';
 
   const lines = [];
-  const pipeMatches = [...merged.matchAll(/\{([^{}]+)\}/g)]
-    .map(m => m[1])
-    .filter(chunk => chunk.includes('|'));
+  const { pipeChunks, remainder } = extractBalancedStatusPipeChunks(merged);
 
-  if (pipeMatches.length > 0) {
-    for (const chunk of pipeMatches) {
-      const parts = chunk.split('|').map(p => sanitizeStatusFieldText(p));
-      const rawKey = (parts[0] || '').trim();
-      if (!rawKey) continue;
-      const keyLower = rawKey.toLowerCase();
-      const rawValues = parts.slice(1);
+  for (const chunk of pipeChunks) {
+    const parts = chunk.split('|').map(p => sanitizeStatusFieldText(p));
+    const rawKey = (parts[0] || '').trim();
+    if (!rawKey) continue;
+    const keyLower = rawKey.toLowerCase();
+    const rawValues = parts.slice(1);
 
-      if (keyLower === 'basic_info') {
-        const items = rawValues.filter(v => !isImagePlaceholder(v) && !isStatusPlaceholderNoise(v));
-        if (items.length === 0) continue;
-        const time = items[0] || '';
-        const location = items[1] || '';
-        const identity = items[2] || '';
-        const recent = items.slice(3).join(' · ');
-        const timeLoc = [];
-        if (time) timeLoc.push(`**时间**：\`${inlineCodeSafe(time)}\``);
-        if (location) timeLoc.push(`**地点**：\`${inlineCodeSafe(location)}\``);
-        if (timeLoc.length > 0) lines.push(`- ${timeLoc.join(' · ')}`);
-        if (identity) lines.push(`- **身份**：${identity}`);
-        if (recent) lines.push(`- **近况**：${recent}`);
-        continue;
-      }
-
-      const keepParenthetical = keyLower === 'contract_info';
-      const filtered = rawValues.filter(v => !isStatusPlaceholderNoise(v, { keepParenthetical }));
-      if (filtered.length === 0) continue;
-      const label = STATUS_KEY_LABELS[keyLower] || rawKey;
-      lines.push(`- **${label}**：${filtered.join(' · ')}`);
+    if (keyLower === 'basic_info') {
+      // Strip image URLs first while preserving positional slots for time / location / identity / recent
+      const slots = rawValues.filter(v => !isImagePlaceholder(v));
+      if (slots.length === 0) continue;
+      const time = !isStatusPlaceholderNoise(slots[0]) ? slots[0] : '';
+      const location = !isStatusPlaceholderNoise(slots[1]) ? slots[1] : '';
+      const identity = !isStatusPlaceholderNoise(slots[2]) ? slots[2] : '';
+      const recent = slots.slice(3).filter(v => !isStatusPlaceholderNoise(v)).join(' · ');
+      const timeLoc = [];
+      if (time) timeLoc.push(`**时间**：\`${inlineCodeSafe(time)}\``);
+      if (location) timeLoc.push(`**地点**：\`${inlineCodeSafe(location)}\``);
+      if (timeLoc.length > 0) lines.push(`- ${timeLoc.join(' · ')}`);
+      if (identity) lines.push(`- **身份**：${identity}`);
+      if (recent) lines.push(`- **近况**：${recent}`);
+      continue;
     }
-  } else {
-    const cleaned = stripHeadingHashes(
-      merged
-        .replace(FULL_HTML_DOC_RE, '')
-        .replace(HTML_COMMENT_RE, '')
-        .replace(STYLE_OR_SCRIPT_RE, '')
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<[^>]+>/g, '')
-    );
-    for (const rawLine of cleaned.split(/\r?\n/)) {
-      const item = rawLine.replace(/^\s*[-*•·]+\s*/, '').trim();
-      if (!item || isStatusPlaceholderNoise(item, { keepParenthetical: true })) continue;
-      lines.push(`- ${item}`);
-    }
+
+    const filtered = rawValues.filter(v => !isStatusPlaceholderNoise(v));
+    if (filtered.length === 0) continue;
+    const label = STATUS_KEY_LABELS[keyLower] || rawKey;
+    lines.push(`- **${label}**：${filtered.join(' · ')}`);
+  }
+
+  const cleanedRemainder = stripHeadingHashes(
+    remainder
+      .replace(FULL_HTML_DOC_RE, '')
+      .replace(HTML_COMMENT_RE, '')
+      .replace(STYLE_OR_SCRIPT_RE, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(HTML_REAL_TAG_RE, '')
+  );
+  for (const rawLine of cleanedRemainder.split(/\r?\n/)) {
+    const item = rawLine.replace(/^\s*[-*•·]+\s*/, '').trim();
+    if (!item || isStatusPlaceholderNoise(item)) continue;
+    lines.push(`- ${item}`);
   }
 
   if (lines.length === 0) return '';
@@ -735,10 +1033,15 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
     }
     const statusExtracted = extractCustomStatusBlocks(extracted.stripped);
     let statusBlocks = statusExtracted.statusBlocks;
-    if (statusBlocks.length === 0 && rawSource && rawSource !== extracted.stripped) {
-      statusBlocks = extractCustomStatusBlocks(rawSource).statusBlocks;
+    // Never fall back to scanning raw <thinking> content; only inspect displayNarrative after stripping thinking.
+    if (statusBlocks.length === 0 && rawSource && rawSource !== narrativeSource) {
+      const rawNoThink = typeof formatter?.extractThinkingBlocks === 'function'
+        ? formatter.extractThinkingBlocks(rawSource).stripped
+        : rawSource;
+      statusBlocks = extractCustomStatusBlocks(rawNoThink).statusBlocks;
     }
-    customStatusCard = renderCustomStatusCard(statusBlocks);
+    const hideCustomStatus = format?.includeStats === false;
+    customStatusCard = hideCustomStatus ? '' : renderCustomStatusCard(statusBlocks);
 
     let cleanBody = cleanProseForWeChat(statusExtracted.stripped, formatter, {
       stripHtml: fmt.stripHtmlWidgets !== false,
@@ -751,17 +1054,33 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
   }
 
   const cardSections = [];
+  const mvuBlock = fmt.includeStats && fmt.statsDetail !== 'basic'
+    ? buildWeChatMvuBlock(turn, { userName, charName, mvuFormatter })
+    : '';
+
   if (customStatusCard) {
-    cardSections.push(customStatusCard);
+    if (mvuBlock) {
+      // Avoid duplicating identical lines already shown in the MVU status card
+      const mvuNorm = mvuBlock.replace(/[*`]/g, '');
+      const cardLines = customStatusCard.split('\n');
+      const header = cardLines[0];
+      const kept = cardLines.slice(1).filter(line => {
+        const plain = line.replace(/^\s*-\s*/, '').replace(/[*`]/g, '').trim();
+        if (!plain) return false;
+        return !mvuNorm.includes(plain);
+      });
+      if (kept.length > 0) {
+        cardSections.push(`${header}\n\n${kept.join('\n')}`);
+      }
+    } else {
+      cardSections.push(customStatusCard);
+    }
   }
 
   if (fmt.includeStats) {
-    const mvuBlock = fmt.statsDetail !== 'basic'
-      ? buildWeChatMvuBlock(turn, { userName, charName, mvuFormatter })
-      : '';
     if (mvuBlock) {
       cardSections.push(mvuBlock);
-    } else {
+    } else if (!customStatusCard) {
       const statsLine = buildBasicStatsLine(turn);
       if (statsLine) cardSections.push(statsLine);
     }
@@ -817,6 +1136,8 @@ function normalizeSlashReply(slashCmd, rawText) {
         const cleaned = line
           .slice('输出模式：'.length)
           .replace(/[，,]\s*样式=[^）)]+/g, '')
+          .replace(/([（(])\s*样式=[^，,）)]+[，,]\s*/g, '$1')
+          .replace(/[（(]\s*样式=[^）)]+[）)]/g, '')
           .trim();
         body.push(`- 输出模式：${cleaned}`);
         continue;
@@ -832,12 +1153,22 @@ function normalizeSlashReply(slashCmd, rawText) {
       .replace(/\s*style=(?:prose|embed|plain)\b/gi, '')
       .trim();
     if (text.startsWith('🎨 当前输出配置：')) {
-      const firstLine = stripDiscordStyle(text.split('\n')[0].replace(/^🎨\s*当前输出配置：/, '').trim());
+      const allLines = text.split('\n');
+      const firstLine = stripDiscordStyle(allLines[0].replace(/^🎨\s*当前输出配置：/, '').trim());
       const kv = firstLine.split('|').map(p => p.trim()).filter(Boolean).map(p => {
-        const [k, v] = p.split('=');
-        return v !== undefined ? `- ${k.trim()}：\`${v.trim()}\`` : `- ${p}`;
+        const eqIdx = p.indexOf('=');
+        return eqIdx >= 0
+          ? `- ${p.slice(0, eqIdx).trim()}：\`${p.slice(eqIdx + 1).trim()}\``
+          : `- ${p}`;
       });
-      return `⚪ **当前输出格式**\n\n${kv.join('\n')}\n\n示例：\`/format clean stats=mvu\` · \`/format clean think=on stats=basic\``;
+      const extraLines = allLines
+        .slice(1)
+        .map(l => l.trim())
+        .filter(l => l && !/style=(?:prose|embed|plain)\b/i.test(l))
+        .map(l => stripDiscordStyle(l))
+        .filter(Boolean);
+      const extraBlock = extraLines.length > 0 ? `\n\n${extraLines.join('\n')}` : '';
+      return `⚪ **当前输出格式**\n\n${kv.join('\n')}${extraBlock}\n\n示例：\`/format clean stats=mvu\` · \`/format clean think=on stats=basic\``;
     }
     if (text.startsWith('✅ 已更新输出格式：')) {
       const rest = stripDiscordStyle(text.replace(/^✅\s*已更新输出格式：/, '').trim());
@@ -1349,9 +1680,11 @@ async function main() {
     ctx.storage.saveSession(shared);
     const state = opts['--first-agy-turn'] ? await resetShared(ctx, { sync: true, fork: true }) :
       { card: ctx.storage.getCard(cfg.activeCardId), turns: ctx.log.readTurns(scope(cfg, ctx.resolveStoryKey).storyKey), ...scope(cfg, ctx.resolveStoryKey) };
+    const outputMode = cfg.imBridge?.outputFormat?.mode || 'clean';
+    const layoutGuide = (outputMode === 'raw' || outputMode === 'summary') ? '' : WECHAT_RP_LAYOUT_GUIDE;
     return { ok: true, storyKey: state.storyKey, slotId: state.slotId, cardName: state.card.name,
       beforeCount: state.turns.length, beforeLastTurnId: state.turns.at(-1)?.turnId || '',
-      layoutGuide: WECHAT_RP_LAYOUT_GUIDE };
+      layoutGuide };
   }
   if (command === 'post-turn') {
     const count = Number(opts['--before-count']);

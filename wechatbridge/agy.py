@@ -378,7 +378,7 @@ async def _run_agy_fresh_session_retry(
     )
 
 
-def ensure_gemini_dir() -> str:
+def _ensure_gemini_dir_core() -> str:
     """Ensure per-user .gemini directory with auth token and default persona.
 
     Creates session/.gemini/antigravity-cli/ for agy auth and conversations.
@@ -441,8 +441,31 @@ def ensure_gemini_dir() -> str:
         except OSError as e:
             logger.warning("Failed to copy default GEMINI.md: %s", e)
 
+    return session_dir
+
+
+def ensure_gemini_dir() -> str:
+    """Ensure per-user .gemini directory and sync Tavern runtime (sync wrapper)."""
+    session_dir = _ensure_gemini_dir_core()
     try:
         tavern_rp.ensure_tavern_runtime(session_dir, rp_enabled=tavern_rp.is_rp_mode_active())
+    except (OSError, ValueError) as e:
+        logger.warning("Tavern runtime sync skipped: %s", e)
+    return session_dir
+
+
+_ORIG_ENSURE_GEMINI_DIR = ensure_gemini_dir
+
+
+async def _ensure_gemini_dir_async() -> str:
+    """Async variant that offloads Tavern runtime locking off the event loop."""
+    if ensure_gemini_dir is not _ORIG_ENSURE_GEMINI_DIR:
+        return ensure_gemini_dir()
+    session_dir = _ensure_gemini_dir_core()
+    try:
+        await tavern_rp.ensure_tavern_runtime_async(
+            session_dir, rp_enabled=tavern_rp.is_rp_mode_active()
+        )
     except (OSError, ValueError) as e:
         logger.warning("Tavern runtime sync skipped: %s", e)
     return session_dir
@@ -466,7 +489,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
     if not tavern_rp.is_rp_mode_active():
         return await _run_agy_impl(prompt, timeout)
     try:
-        session_dir = ensure_gemini_dir()
+        session_dir = await _ensure_gemini_dir_async()
         first = is_first_message(session_dir, backend="agy")
         pre = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=first)
         if not pre.get("ok"):
@@ -506,7 +529,14 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                 body = _strip_file_links(post.get("formattedText") or "")
                 extra_texts = ()
             if rp_notices:
-                body = "\n\n".join(rp_notices) + "\n\n" + body
+                notice_block = "\n\n".join(rp_notices)
+                raw_limit = getattr(config, "message_chunk_chars", 2000)
+                limit = raw_limit if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 2000
+                if body and len(notice_block) + 2 + len(body) > limit:
+                    extra_texts = (body, *extra_texts)
+                    body = notice_block
+                else:
+                    body = notice_block + "\n\n" + body if body else notice_block
             return replace(result, text=body, artifacts=[], extra_texts=extra_texts)
         logger.warning(
             "Tavern RP turn completed without new story floor (ok=%s, hasNewTurn=%s)",
@@ -568,7 +598,7 @@ async def _run_agy_impl(
         )
 
     t0 = time.time()
-    session_dir = session_dir or ensure_gemini_dir()
+    session_dir = session_dir or await _ensure_gemini_dir_async()
 
     # Audit logging
     if rp_data_dir:
@@ -616,19 +646,24 @@ async def _run_agy_impl(
     safe_prompt = _sanitize_prompt_at_paths(
         prompt, session_dir, extra_roots=valid_add_dirs
     )
-    effective_prompt = safe_prompt
-    if rp_data_dir:
+    def _build_rp_prompt(pre_state: dict | None) -> str:
+        if not rp_data_dir:
+            return safe_prompt
         wrapped = tavern_rp.wrap_rp_prompt(
             safe_prompt,
-            (rp_pre_state or {}).get("layoutGuide", ""),
+            (pre_state or {}).get("layoutGuide", ""),
         )
         if len(wrapped.encode("utf-8", errors="replace")) <= _MAX_ARG_BYTES:
-            effective_prompt = wrapped
+            return wrapped
+        return safe_prompt
+
+    effective_prompt = _build_rp_prompt(rp_pre_state)
 
     # 内联媒体预算超限自动新会话重试的 argv：在追加 -c 之前构造，确保重试
     # 不含 -c（全新会话），同时保留 --model/--effort/--mode/--add-dir 与
     # 原始 prompt/附件 @路径。
-    fresh_cmd = cmd + ["-p", effective_prompt]
+    fresh_base_cmd = list(cmd)
+    fresh_cmd = fresh_base_cmd + ["-p", effective_prompt]
 
     if first:
         logger.info("First message, running: agy -p ...")
@@ -753,6 +788,7 @@ async def _run_agy_impl(
                         await terminate_process(process, graceful=False, pgid=process.pid)
                         process = None
                         clear_initialized(session_dir, backend="agy")
+                        retry_fresh_cmd = fresh_cmd
                         if rp_data_dir:
                             prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
                             if not prepared.get("ok"):
@@ -760,8 +796,9 @@ async def _run_agy_impl(
                             if rp_pre_state is not None:
                                 rp_pre_state.clear()
                                 rp_pre_state.update(prepared)
+                            retry_fresh_cmd = fresh_base_cmd + ["-p", _build_rp_prompt(prepared)]
                         res = await _run_agy_fresh_session_retry(
-                            _strip_model_effort_args(fresh_cmd),
+                            _strip_model_effort_args(retry_fresh_cmd),
                             env=env,
                             session_dir=session_dir,
                             timeout=timeout,
@@ -801,6 +838,7 @@ async def _run_agy_impl(
                 # Drop ONLY the agy initialized flag: old history, attachments,
                 # prefs.json, mode and other-backend .initialized.* stay.
                 clear_initialized(session_dir, backend="agy")
+                retry_fresh_cmd = fresh_cmd
                 if rp_data_dir:
                     prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
                     if not prepared.get("ok"):
@@ -808,8 +846,9 @@ async def _run_agy_impl(
                     if rp_pre_state is not None:
                         rp_pre_state.clear()
                         rp_pre_state.update(prepared)
+                    retry_fresh_cmd = fresh_base_cmd + ["-p", _build_rp_prompt(prepared)]
                 return await _run_agy_fresh_session_retry(
-                    fresh_cmd,
+                    retry_fresh_cmd,
                     env=env,
                     session_dir=session_dir,
                     timeout=timeout,
@@ -888,6 +927,7 @@ async def _run_agy_impl(
                         await terminate_process(process, graceful=False, pgid=process.pid)
                         process = None
                         clear_initialized(session_dir, backend="agy")
+                        retry_fresh_cmd = fresh_cmd
                         if rp_data_dir:
                             prepared = await tavern_rp.prepare_rp_turn(session_dir, first_agy_turn=True)
                             if not prepared.get("ok"):
@@ -895,8 +935,9 @@ async def _run_agy_impl(
                             if rp_pre_state is not None:
                                 rp_pre_state.clear()
                                 rp_pre_state.update(prepared)
+                            retry_fresh_cmd = fresh_base_cmd + ["-p", _build_rp_prompt(prepared)]
                         return await _run_agy_fresh_session_retry(
-                            fresh_cmd,
+                            retry_fresh_cmd,
                             env=env,
                             session_dir=session_dir,
                             timeout=timeout,
