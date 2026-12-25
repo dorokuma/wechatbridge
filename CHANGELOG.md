@@ -5,6 +5,18 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.23.1] - 2026-12-25
+
+### Changed
+
+- **酒馆 RP 微信原生 Markdown 排版升级**：
+  - 剧情楼层（`post-turn`）与 `/last` 统一接入微信 Markdown 渲染器（`formatWeChatTurnOutput`）：以 `✦ **角色名** · \`#楼层\`` 为楼层头，保护围栏代码块并将 `<b>`/`<i>`/`<s>`/`<code>` 等 HTML 强调标签转换为 Markdown，逐行闭合行内样式防 2000 字符分片炸版，降级裸 `#` 标题为粗体；思考过程与本轮摘要以独立引用块呈现（自动剥离引用内围栏代码块），MVU 实时状态与可选行动采用 `---` 分隔的紧凑列表（零 Markdown 表格、零裸 HTML），完整保留 `imBridge.outputFormat` 开关。
+  - 酒馆斜杠命令与媒体导入回复全面对齐 Style-B 卡片规范（`⚪/🟢/🟡/🔴 **标题**`、反引号高亮命令与状态标签、角色卡开场白预览独立引用块与 HTML→MD 转换），并剔除 `/ping` 与 `/format` 中遗留的 AGY/Discord 提示文案。
+
+### Fixed
+
+- **Python 3.10 测试兼容**：`tests/test_tavern_rp.py` 对 `tomllib` 增加 `ModuleNotFoundError` 降级校验，修复 Python 3.10 环境下 CI 单测导入失败问题。
+
 ## [1.23.0] - 2026-12-25
 
 ### Added
