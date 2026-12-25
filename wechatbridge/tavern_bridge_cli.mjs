@@ -25,11 +25,32 @@ const UPDATE_BLOCK_RE = /<update(?:variable)?>[\s\S]*?<\/update(?:variable)?>/gi
 const FENCED_CODE_RE = /(```[\s\S]*?```)/g;
 const STATUS_TAG_RE = /<status(?:_bar)?\b[^>]*>([\s\S]*?)<\/status(?:_bar)?>/gi;
 const WECHAT_RP_LAYOUT_GUIDE = [
-  '[微信端排版提示（仅优化展示格式，不影响剧情与角色卡规则）]',
-  '- 正文适度使用 **加粗**（关键动作、重要物品、剧情转折）、*斜体*（心理独白、低语）、> 引用（旁白提示、信件、告示）、---（场景切换），对话独立成段以方便手机阅读。',
-  '- 严禁使用 #/##/### 标题语法与 Markdown 表格。',
-  '- 完整保留角色卡原有文风、叙事节奏与 <status> 等自定义标签格式不变。',
+  '[微信端排版提示｜方案A轻小说/剧本分层风（仅优化展示，不改角色卡规则）]',
+  '- 篇幅控制：单轮剧情正文控制在 1200~1800 字左右，饱满不敷衍，稳稳装进单个微信 2000 字气泡内。',
+  '- 视觉分层：',
+  '  1. 场景/时间切镜顶行用胶囊：▸ `时间 · 地点`。',
+  '  2. 动作与对话（主线黑字）：短段化（每段 ≤ 4 行 / ~120 字），人物对话尽量独立成段；仅核心动作爆点或情绪转折用 **加粗**（每段最多 1~2 处），低语/轻声可偶用 *斜体*；道具/招式/关键数值变动用 `胶囊`。',
+  '  3. 环境氛围、内心独白与旁白（降噪灰字层）：放入 `> ` 引用块。',
+  '  4. 场景或节奏大转折用 `---` 分幕。',
+  '- 严格约束：严禁使用 #/##/### 标题语法、禁用 Markdown 表格、禁用 HTML 标签、引用块内不嵌围栏代码块；完整保留角色卡原有文风与 <status> 等自定义标签输出格式。',
+  '- 排版示范：',
+  '▸ `深秋清晨 · 橡木镇酒馆`',
+  '> 炉火劈啪作响，松木与麦芽酒的暖意混在晨雾里，门外的霜还没化透。',
+  '她推开木门，随手把 `半旧皮甲` 扣紧，目光**骤然停在**柜台后的黑匣上。',
+  '“老板，这东西你从哪儿收来的？”',
+  '> *看来昨晚那场风波，比预想中来得更快。*',
 ].join('\n');
+
+const BREATHING_MIN_PARA_CHARS = 180;
+const BREATHING_TARGET_CHARS = 140;
+const BREATHING_MIN_NARRATIVE_CHUNK = 24;
+const BREATHING_MIN_FALLBACK_CHUNK = 40;
+const WECHAT_PRIMARY_BUBBLE_MAX_CHARS = 1900;
+const PROTECTED_LINE_RE = /^\s*(?:>|```|(?:---+|\*\*\*+|___+)\s*$|[-*+•·]\s+|\d+[.)]\s+|#{1,6}\s+|▸\s+)/;
+const SENTENCE_END_CHARS = new Set(['。', '！', '？', '!', '?']);
+const QUOTE_END_INNER_CHARS = new Set(['。', '！', '？', '!', '?', '…']);
+const BLOCKING_AFTER_QUOTE_CHARS = new Set(['，', '、', '；', '：', ',', ';', ':', '）', ')', '》', '】', '」', '』']);
+const CLOSING_PUNCT_CHARS = new Set(['”', '’', '」', '』', '）', ')', '》', '】']);
 
 function normalizeWhitespace(input) {
   return String(input || '')
@@ -121,6 +142,363 @@ function cleanProseForWeChat(text, formatter, { stripHtml = true, stripCustom = 
     out = formatter.stripCustomXmlTags(out);
   }
   return normalizeWhitespace(out);
+}
+
+function isProtectedBreathingBlock(block) {
+  if (!block || block.length <= BREATHING_MIN_PARA_CHARS) return true;
+  if (block.includes('```')) return true;
+  for (const line of block.split('\n')) {
+    if (PROTECTED_LINE_RE.test(line)) return true;
+  }
+  return false;
+}
+
+function hasCompleteChineseQuote(para) {
+  let depth = 0;
+  let innerLen = 0;
+  for (let i = 0; i < para.length; i++) {
+    const ch = para[i];
+    if (ch === '“') {
+      if (depth === 0) innerLen = 0;
+      depth++;
+    } else if (ch === '”') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && innerLen >= 2) return true;
+      }
+    } else if (depth > 0 && !/\s/.test(ch)) {
+      innerLen++;
+    }
+  }
+  return false;
+}
+
+function isStandaloneQuoteSegment(seg) {
+  const s = String(seg || '').trim();
+  return /^(?:\*{1,2})?“[^“”]+”(?:\*{1,2})?$/.test(s);
+}
+
+function hasClosingSingleStar(str, fromIdx) {
+  for (let j = fromIdx; j < str.length; j++) {
+    if (str[j] === '*') {
+      if (str[j + 1] === '*') {
+        j++;
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasClosingBackticks(str, fromIdx, tickLen) {
+  for (let j = fromIdx; j < str.length; j++) {
+    if (str[j] === '`') {
+      let run = 0;
+      while (j + run < str.length && str[j + run] === '`') run++;
+      if (run === tickLen) return true;
+      j += run - 1;
+    }
+  }
+  return false;
+}
+
+function findBreathingBreakpoints(para) {
+  const map = new Map();
+  const record = (pos, priority) => {
+    if (pos <= 0 || pos >= para.length) return;
+    if (!para.slice(pos).trim()) return;
+    const prev = map.get(pos) || 0;
+    if (priority > prev) map.set(pos, priority);
+  };
+
+  let quoteDepth = 0;
+  let parenDepth = 0;
+  let inBold = false;
+  let inItalic = false;
+  let inStrike = false;
+  let codeTickLen = 0;
+  let lastQuoteInnerChar = '';
+
+  const isInlineClean = () => !inBold && !inItalic && !inStrike && codeTickLen === 0;
+
+  const consumeClosingEmphasis = idx => {
+    let cur = idx;
+    let progressed = true;
+    while (progressed && cur < para.length) {
+      progressed = false;
+      if (inBold && para.slice(cur, cur + 2) === '**') {
+        inBold = false;
+        cur += 2;
+        progressed = true;
+      } else if (inStrike && para.slice(cur, cur + 2) === '~~') {
+        inStrike = false;
+        cur += 2;
+        progressed = true;
+      } else if (inItalic && para[cur] === '*' && para[cur + 1] !== '*') {
+        inItalic = false;
+        cur += 1;
+        progressed = true;
+      }
+    }
+    return cur;
+  };
+
+  for (let i = 0; i < para.length; i++) {
+    const ch = para[i];
+    if (ch === '`') {
+      let run = 0;
+      while (i + run < para.length && para[i + run] === '`') run++;
+      if (codeTickLen === 0) {
+        if (hasClosingBackticks(para, i + run, run)) {
+          codeTickLen = run;
+        }
+      } else if (run === codeTickLen) {
+        codeTickLen = 0;
+      }
+      i += run - 1;
+      continue;
+    }
+    if (codeTickLen > 0) continue;
+
+    if (ch === '~' && para[i + 1] === '~') {
+      if (inStrike) {
+        inStrike = false;
+      } else if (para.indexOf('~~', i + 2) !== -1) {
+        inStrike = true;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '*' && para[i + 1] === '*') {
+      if (inBold) {
+        inBold = false;
+      } else if (para.indexOf('**', i + 2) !== -1) {
+        inBold = true;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '*') {
+      if (inItalic) {
+        inItalic = false;
+      } else if (hasClosingSingleStar(para, i + 1)) {
+        inItalic = true;
+      }
+      continue;
+    }
+    if (ch === '（' || ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if ((ch === '）' || ch === ')') && parenDepth > 0) {
+      parenDepth--;
+      continue;
+    }
+    if (ch === '“') {
+      if (quoteDepth === 0) lastQuoteInnerChar = '';
+      quoteDepth++;
+      continue;
+    }
+    if (ch === '”') {
+      if (quoteDepth > 0) {
+        quoteDepth--;
+        if (quoteDepth === 0 && parenDepth === 0) {
+          let endPos = i + 1;
+          let hasEndPunct = QUOTE_END_INNER_CHARS.has(lastQuoteInnerChar);
+          while (endPos < para.length && (SENTENCE_END_CHARS.has(para[endPos]) || para[endPos] === '…')) {
+            hasEndPunct = true;
+            endPos++;
+          }
+          const afterPunct = endPos;
+          endPos = consumeClosingEmphasis(endPos);
+          let look = endPos;
+          while (look < para.length && (para[look] === ' ' || para[look] === '\t' || para[look] === '\n')) look++;
+          const nextCh = para[look] || '';
+          if (hasEndPunct && nextCh && !BLOCKING_AFTER_QUOTE_CHARS.has(nextCh) && isInlineClean()) {
+            record(endPos, 2);
+          }
+          i = Math.max(i, afterPunct - 1);
+          if (endPos > afterPunct) i = endPos - 1;
+        }
+      }
+      continue;
+    }
+
+    if (quoteDepth > 0) {
+      if (!/\s/.test(ch)) lastQuoteInnerChar = ch;
+      continue;
+    }
+    if (parenDepth > 0) continue;
+
+    const isEllipsisEnd = ch === '…' && para[i + 1] !== '…';
+    if (SENTENCE_END_CHARS.has(ch) || isEllipsisEnd) {
+      let endPos = i + 1;
+      while (endPos < para.length && (SENTENCE_END_CHARS.has(para[endPos]) || para[endPos] === '…')) {
+        endPos++;
+      }
+      if (endPos < para.length && CLOSING_PUNCT_CHARS.has(para[endPos])) {
+        i = endPos - 1;
+        continue;
+      }
+      const afterEnd = consumeClosingEmphasis(endPos);
+      if (isInlineClean()) {
+        let look = afterEnd;
+        while (look < para.length && (para[look] === ' ' || para[look] === '\t' || para[look] === '\n')) look++;
+        const startsQuote =
+          para[look] === '“' ||
+          (para.slice(look, look + 2) === '**' && para[look + 2] === '“') ||
+          (para[look] === '*' && para[look + 1] === '“');
+        if (startsQuote) {
+          record(afterEnd, 2);
+        } else if (SENTENCE_END_CHARS.has(ch)) {
+          record(afterEnd, 1);
+        }
+      }
+      i = afterEnd - 1;
+    }
+  }
+
+  return [...map.entries()]
+    .map(([pos, priority]) => ({ pos, priority }))
+    .sort((a, b) => a.pos - b.pos);
+}
+
+function splitLongSegmentBySentence(seg) {
+  if (seg.length <= BREATHING_MIN_PARA_CHARS) return [seg];
+  const points = findBreathingBreakpoints(seg).map(p => p.pos);
+  if (points.length === 0) return [seg];
+
+  const out = [];
+  let start = 0;
+  while (seg.length - start > BREATHING_MIN_PARA_CHARS) {
+    const minPos = start + BREATHING_MIN_FALLBACK_CHUNK;
+    const maxPos = seg.length - BREATHING_MIN_FALLBACK_CHUNK;
+    const target = start + BREATHING_TARGET_CHARS;
+    let best = -1;
+    let bestDist = Infinity;
+    for (const pos of points) {
+      if (pos < minPos || pos > maxPos) continue;
+      const dist = Math.abs(pos - target);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = pos;
+      }
+    }
+    if (best < 0) break;
+    const piece = seg.slice(start, best).trim();
+    if (!piece) break;
+    out.push(piece);
+    start = best;
+    while (start < seg.length && /\s/.test(seg[start])) start++;
+  }
+  const tail = seg.slice(start).trim();
+  if (tail) out.push(tail);
+  return out.length > 0 ? out : [seg];
+}
+
+function splitParagraphForBreathing(para) {
+  if (isProtectedBreathingBlock(para) || !hasCompleteChineseQuote(para)) return para;
+  const breakpoints = findBreathingBreakpoints(para);
+  const quoteCuts = breakpoints.filter(b => b.priority === 2).map(b => b.pos);
+
+  let segments = [];
+  let start = 0;
+  for (const pos of quoteCuts) {
+    if (pos <= start) continue;
+    const piece = para.slice(start, pos).trim();
+    const rest = para.slice(pos).trim();
+    const pieceOk = piece.length >= BREATHING_MIN_NARRATIVE_CHUNK || isStandaloneQuoteSegment(piece);
+    const restOk = rest.length >= BREATHING_MIN_NARRATIVE_CHUNK || isStandaloneQuoteSegment(rest);
+    if (piece && rest && pieceOk && restOk) {
+      segments.push(piece);
+      start = pos;
+      while (start < para.length && /\s/.test(para[start])) start++;
+    }
+  }
+  const tail = para.slice(start).trim();
+  if (tail) segments.push(tail);
+  if (segments.length === 0) segments = [para];
+
+  const finalSegments = [];
+  for (const seg of segments) {
+    finalSegments.push(...splitLongSegmentBySentence(seg));
+  }
+  const joined = finalSegments.join('\n\n');
+  // Lossless guard: never alter, drop, or inject any non-whitespace character.
+  if (joined.replace(/\s+/g, '') !== para.replace(/\s+/g, '')) {
+    return para;
+  }
+  return joined;
+}
+
+function enhanceNarrativeBreathing(text) {
+  const input = String(text || '');
+  if (!input.trim()) return input;
+  const parts = input.split(FENCED_CODE_RE);
+  const processed = parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part;
+      const blocks = part.replace(/\r\n?/g, '\n').split(/\n{2,}/);
+      return blocks.map(block => splitParagraphForBreathing(block)).join('\n\n');
+    })
+    .join('');
+  if (processed.replace(/\s+/g, '') !== input.replace(/\s+/g, '')) {
+    return input;
+  }
+  return processed;
+}
+
+function splitBySceneDividersOutsideFences(text) {
+  const parts = String(text || '').split(FENCED_CODE_RE);
+  const scenes = [];
+  let current = '';
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i % 2 === 1) {
+      current += part;
+      continue;
+    }
+    const subParts = part.split(/\n[ \t]*---[ \t]*\n/);
+    for (let j = 0; j < subParts.length; j++) {
+      if (j > 0) {
+        const cleaned = normalizeWhitespace(current);
+        if (cleaned) scenes.push(cleaned);
+        current = '';
+      }
+      current += subParts[j];
+    }
+  }
+  const tail = normalizeWhitespace(current);
+  if (tail) scenes.push(tail);
+  return scenes;
+}
+
+function splitPrimaryBubblesByScene(primaryText, maxLen = WECHAT_PRIMARY_BUBBLE_MAX_CHARS) {
+  const text = normalizeWhitespace(primaryText);
+  if (!text) return [];
+  if (text.length <= maxLen) return [text];
+
+  const scenes = splitBySceneDividersOutsideFences(text);
+  if (scenes.length <= 1) return [text];
+
+  const bubbles = [];
+  let current = '';
+  for (const scene of scenes) {
+    if (!current) {
+      current = scene;
+      continue;
+    }
+    const merged = `${current}\n\n---\n\n${scene}`;
+    if (merged.length <= maxLen) {
+      current = merged;
+    } else {
+      bubbles.push(current);
+      current = scene;
+    }
+  }
+  if (current) bubbles.push(current);
+  return bubbles.length > 0 ? bubbles : [text];
 }
 
 const STATUS_KEY_LABELS = {
@@ -369,7 +747,7 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
     if (!cleanBody && statusExtracted.stripped) {
       cleanBody = normalizeWhitespace(statusExtracted.stripped.replace(UPDATE_BLOCK_RE, ''));
     }
-    if (cleanBody) primarySections.push(cleanBody);
+    if (cleanBody) primarySections.push(enhanceNarrativeBreathing(cleanBody));
   }
 
   const cardSections = [];
@@ -399,9 +777,10 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
   }
 
   const primaryText = normalizeWhitespace(primarySections.filter(Boolean).join('\n\n'));
+  const primaryBubbles = splitPrimaryBubblesByScene(primaryText);
   const cardText = normalizeWhitespace(cardSections.filter(Boolean).join('\n\n---\n\n'));
-  const messages = [primaryText, cardText].filter(Boolean);
-  const formattedText = normalizeWhitespace(messages.join('\n\n---\n\n'));
+  const messages = [...primaryBubbles, cardText].filter(Boolean);
+  const formattedText = normalizeWhitespace([primaryText, cardText].filter(Boolean).join('\n\n---\n\n'));
   return { primaryText, cardText, messages, formattedText };
 }
 

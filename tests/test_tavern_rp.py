@@ -595,7 +595,8 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
                 cmd_args = create.await_args.args
                 prompt_arg = cmd_args[cmd_args.index("-p") + 1]
                 if expect_guide:
-                    self.assertIn("微信端排版提示", prompt_arg)
+                    self.assertIn("方案A轻小说/剧本分层风", prompt_arg)
+                    self.assertIn("1200~1800 字", prompt_arg)
                     self.assertIn("<status>", prompt_arg)
                     self.assertIn("严禁使用 #/##/###", prompt_arg)
                 else:
@@ -1573,6 +1574,168 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertIsNone(re.search(r"<[a-zA-Z][^>]*>", b2))
         last = await self.cli("slash", "--text", "/last")
         self.assertEqual(last["formattedMessages"], msgs)
+
+    async def test_style_a_layout_guide_prompt_and_length_constraints(self):
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        guide = p.get("layoutGuide", "")
+        self.assertEqual(guide, tavern_rp.WECHAT_RP_LAYOUT_GUIDE)
+        for token in (
+            "方案A轻小说/剧本分层风",
+            "1200~1800 字",
+            "2000 字气泡",
+            "▸ `时间 · 地点`",
+            "主线黑字",
+            "**加粗**",
+            "*斜体*",
+            "`胶囊`",
+            "`> ` 引用块",
+            "`---` 分幕",
+            "严禁使用 #/##/###",
+            "禁用 Markdown 表格",
+            "禁用 HTML 标签",
+            "引用块内不嵌围栏代码块",
+            "<status>",
+            "排版示范：",
+            "▸ `深秋清晨 · 橡木镇酒馆`",
+            "> 炉火劈啪作响",
+            "“老板，这东西你从哪儿收来的？”",
+        ):
+            self.assertIn(token, guide)
+
+    async def test_enhance_narrative_breathing_lossless_and_markdown_safe(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p["storyKey"])
+
+        brick = (
+            "酒馆大堂的木地板在夜风里发出轻微的吱呀声，炉火把墙上的影子拉得细长，桌上的麦芽酒沫早已散尽，"
+            "她慢条斯理地拂去斗篷上的霜花，手指顺势扣紧了腰间的旧皮带，目光越过几张空桌落在柜台后的暗格上。"
+            "“老板，昨晚那位穿灰袍的客人把黑匣留在你这儿了？”"
+            "掌柜的动作猛地一僵，擦拭酒杯的抹布停在半空，浑浊的眼里闪过一丝不易察觉的慌乱，他下意识往后退了半步。"
+            "“姑娘，你怕是认错地方了，这儿只卖麦芽酒。”"
+            "她轻轻笑了一声，把一枚刻着北境徽记的银币按在木台上，清脆的声响让大堂瞬间安静下来。"
+        )
+        bold_span = (
+            "**"
+            + "她猛地拔出腰间的长剑，寒光在昏暗的酒馆大堂里一闪而过，木桌上的烛火被剑风压得剧烈摇晃。" * 4
+            + "她压低重心向前踏出半步，靴底在松木地板上磨出刺耳的声响。**"
+            + "“站住，把柜台后面的黑匣交出来！”"
+            + "她身后的门帘猛地被人掀开，一阵夹着雪粒的冷风灌进屋里。"
+        )
+        inline_code_para = (
+            "她低头翻找着背包里的各种补给物品，寒风吹得她的披风猎猎作响，手指因为极度的寒冷而微微发抖，"
+            "好不容易才摸到那枚冰冷的铁簇，又抬头看了看远处的哨塔，火把的光芒正在一点点逼近，形势越来越危急了，"
+            "她赶紧从暗袋里摸出那件珍藏已久的`破甲箭矢！紧急备用。`随后压低身形贴着潮湿的石墙慢慢向镇口挪动，"
+            "每一步都踩在积雪边缘，尽量不发出任何声响，以免惊动巡逻的守卫，终于来到了马厩旁边，解开缰绳翻身上马。"
+            "“没时间了，快上马！”他一把拉住缰绳。"
+        )
+        quote_block = (
+            "> "
+            + "夜雾顺着橡木镇的石板路一路漫进酒馆门廊，远处的钟楼敲响了第十下，空气里混杂着松脂与冷铁的气息。" * 3
+            + "“别回头，一直往前走。”"
+            + "这句话在她耳边反复回响，仿佛从未散去。"
+        )
+        code_block = (
+            "```text\n"
+            + "代码日志记录：巡逻队在北门发现了不明脚印，随后向哨塔发出警报信号。" * 4
+            + "“收到，立即封锁北门！”"
+            + "系统将在十秒后自动归档本条记录。\n"
+            + "```"
+        )
+        list_block = (
+            "- "
+            + "第一条线索记录在旧账本的夹页里，字迹潦草却仍能辨认出日期与人名，似乎指向城外的废弃磨坊。" * 3
+            + "“明天一早去磨坊查清楚。”"
+            + "她在纸页边缘画了个记号。"
+        )
+        narrative = "\n\n".join([brick, bold_span, inline_code_para, quote_block, code_block, list_block])
+        turn = {"turnId": "br-1", "index": 1, "narrative": narrative}
+        (self.data / "stories" / (safe_key + ".jsonl")).write_text(
+            json.dumps(turn, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+        post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        msgs = post["formattedMessages"]
+        self.assertEqual(len(msgs), 1)
+        out = msgs[0]
+        body = out.split("\n\n", 1)[1]
+
+        # Lossless guarantee: non-whitespace characters (including all Chinese characters) are 100% identical.
+        self.assertEqual(re.sub(r"\s+", "", body), re.sub(r"\s+", "", narrative))
+        # Brick paragraph was split into multiple breathing paragraphs with standalone dialogue.
+        self.assertIn("\n\n“老板，昨晚那位穿灰袍的客人把黑匣留在你这儿了？”\n\n", body)
+        self.assertIn("\n\n“姑娘，你怕是认错地方了，这儿只卖麦芽酒。”\n\n", body)
+        # Protected blocks (quote, fenced code, list) remain intact without internal blank-line splits.
+        self.assertIn(quote_block, body)
+        self.assertIn(code_block, body)
+        self.assertIn(list_block, body)
+        # Inline Markdown (**bold** and `code`) is never torn across paragraphs.
+        body_outside_fences = re.sub(r"```[\s\S]*?```", "", body)
+        for para in body_outside_fences.split("\n\n"):
+            self.assertEqual(len(re.findall(r"\*\*", para)) % 2, 0, msg=f"torn bold in: {para}")
+            self.assertEqual(para.count("`") % 2, 0, msg=f"torn inline code in: {para}")
+
+    async def test_scene_bubble_chunking_threshold_and_status_tail(self):
+        import re
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        p = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = re.sub(r"[^a-zA-Z0-9_\-一-龥]", "_", p["storyKey"])
+        status_tag = (
+            "<status>"
+            "{basic_info|深秋清晨 08:10|橡木镇酒馆|行商|准备出发}"
+            "{equipment_info|半旧皮甲|骑兵宽剑}"
+            "</status>"
+        )
+
+        # Case 1: primary prose <= 1900 chars even with --- stays in a single primary bubble + 1 status bubble.
+        short_scene_a = "▸ `深秋清晨 · 橡木镇酒馆`\n\n" + "炉火噼啪作响，晨雾沿着木窗边缘缓缓散开，大堂里弥漫着麦芽酒与松木的暖香。" * 15
+        short_scene_b = "▸ `深秋清晨 · 镇口石桥`\n\n" + "石桥下的溪水冒着淡淡白气，马车轮子碾过霜冻的石板路，发出低沉而有节奏的声响。" * 15
+        short_narrative = f"{short_scene_a}\n\n---\n\n{short_scene_b}\n\n{status_tag}"
+        self.assertLessEqual(len(short_scene_a) + len(short_scene_b) + 40, 1900)
+        turn1 = {"turnId": "sc-1", "index": 1, "narrative": short_narrative}
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+        story_file.write_text(json.dumps(turn1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        post1 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        msgs1 = post1["formattedMessages"]
+        self.assertEqual(len(msgs1), 2)
+        self.assertIn("橡木镇酒馆", msgs1[0])
+        self.assertIn("镇口石桥", msgs1[0])
+        self.assertIn("---", msgs1[0])
+        self.assertTrue(msgs1[1].startswith("📋 **状态栏**"))
+
+        # Case 2: primary prose > 1900 chars with --- splits by scene into multiple primary bubbles + tail status bubble,
+        # while a --- inside a fenced code block is never treated as a scene divider.
+        scene1 = "▸ `第一幕 · 酒馆暗室`\n\n" + "暗室里的油灯微微晃动，墙壁上挂着泛黄的北境地形图，木桌上摊开着几封尚未拆封的密信。" * 24
+        scene2 = (
+            "▸ `第二幕 · 密道机关`\n\n"
+            + "石壁后面传出低沉的齿轮转动声，碎石顺着缝隙簌簌落下，通道深处吹来一阵潮湿而冰冷的穿堂风。" * 24
+            + "\n\n```text\n密文上段\n---\n密文下段\n```"
+        )
+        scene3 = "▸ `第三幕 · 镇外松林`\n\n" + "松针在霜雪中泛着冷光，远处的钟声穿过薄雾传进林间，她勒住缰绳回望了一眼渐渐远去的橡木镇。" * 24
+        long_narrative = f"{scene1}\n\n---\n\n{scene2}\n\n---\n\n{scene3}\n\n{status_tag}"
+        self.assertGreater(len(scene1) + len(scene2) + len(scene3), 1900)
+        turn2 = {"turnId": "sc-2", "index": 2, "narrative": long_narrative}
+        story_file.write_text(
+            json.dumps(turn1, ensure_ascii=False) + "\n" + json.dumps(turn2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        post2 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "1", "--before-turn-id", "sc-1")
+        msgs2 = post2["formattedMessages"]
+        self.assertEqual(len(msgs2), 4)
+        self.assertIn("第一幕 · 酒馆暗室", msgs2[0])
+        self.assertIn("第二幕 · 密道机关", msgs2[1])
+        self.assertIn("```text\n密文上段\n---\n密文下段\n```", msgs2[1])
+        self.assertIn("第三幕 · 镇外松林", msgs2[2])
+        self.assertTrue(msgs2[3].startswith("📋 **状态栏**"))
+        for primary_bubble in msgs2[:-1]:
+            self.assertLessEqual(len(primary_bubble), 1900)
+
+        last = await self.cli("slash", "--text", "/last")
+        self.assertEqual(last["formattedMessages"], msgs2)
 
 if __name__ == "__main__":
     unittest.main()
