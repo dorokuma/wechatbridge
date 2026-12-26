@@ -38,7 +38,7 @@ from .prefs import (
     normalize_prefs, apply_memory_to_active, _default_backend, default_prefs,
 )
 from .ref_index import lookup_ref_message, record_ref_message, record_ref_messages
-from .slash_meta import _HANDLED, _handle_slash
+from .slash_meta import _HANDLED, _SLASH_FLOW_CTX, _handle_slash
 from .result import RunResult
 
 
@@ -1651,13 +1651,23 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
             # on media never reaches this branch (the media cases above win).
             if rec is not None:
                 rec.is_control_cmd = True
-            handled = await _handle_slash(
-                client,
-                text,
-                context_token,
-                stopped=bool(msg.get("_stopped_active_run")),
-                stopped_queued=int(msg.get("_stopped_queued_count") or 0),
+            _slash_ctx_tok = _SLASH_FLOW_CTX.set(
+                {
+                    "from_user": from_user,
+                    "get_session_dir": _get_session_dir,
+                    "run_llm_with_guard": _run_llm_with_guard,
+                }
             )
+            try:
+                handled = await _handle_slash(
+                    client,
+                    text,
+                    context_token,
+                    stopped=bool(msg.get("_stopped_active_run")),
+                    stopped_queued=int(msg.get("_stopped_queued_count") or 0),
+                )
+            finally:
+                _SLASH_FLOW_CTX.reset(_slash_ctx_tok)
             if handled is _HANDLED:
                 return
             if handled is None:
@@ -1668,7 +1678,10 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 reply, artifacts = result
                 extra_texts = _extract_extra_texts(result)
             elif isinstance(handled, (tuple, RunResult)):
-                # /agent 等元指令经确认门后的执行结果
+                # /agent、/retry 等指令返回的执行结果（支持多气泡 extra_texts）
+                if rec is not None and isinstance(handled, RunResult) and rec.run_result is None:
+                    rec.run_result = handled
+                    rec.backend = handled.backend or rec.backend
                 reply, artifacts = handled
                 extra_texts = _extract_extra_texts(handled)
             else:

@@ -1085,8 +1085,8 @@ function extractCustomStatusBlocksFromTurn(turn, formatter) {
 
 const OPTION_XML_TAG_RE = /<\/?options?\b[^>]*>/gi;
 const OPTION_ITEM_TAG_RE = /<option\b[^>]*>([\s\S]*?)<\/option>/gi;
-const LEADING_OPTION_EMOJI_RE = /^((?:[\p{Extended_Pictographic}\u2600-\u27BF]\uFE0F?(?:\u200D[\p{Extended_Pictographic}\u2600-\u27BF]\uFE0F?)*))\s*/u;
-const LEADING_OPTION_NUM_RE = /^\s*(?:\d{1,2})\s*(?:[.、．)）]|:(?!\d)|：(?!\d))\s*/;
+const LEADING_OPTION_EMOJI_RE = /^((?:[\p{Extended_Pictographic}\u2600-\u27BF](?:\uFE0F|\p{Emoji_Modifier})*(?:\u200D[\p{Extended_Pictographic}\u2600-\u27BF](?:\uFE0F|\p{Emoji_Modifier})*)*))\s*/u;
+const LEADING_OPTION_NUM_RE = /^\s*(?:\*\*\s*(?:\d{1,2})\s*(?:[.、．)）]|:(?!\d)|：(?!\d))\s*\*\*|(?:\d{1,2})\s*(?:[.、．)）]|:(?!\d)|：(?!\d)))\s*/;
 const GENERIC_OPTION_LABEL_RE = /^(?:选项\s*\d+|行动)$/;
 
 function stripOptionXmlTags(value) {
@@ -1150,8 +1150,19 @@ function parseRawOptionLine(rawLine) {
   const em = LEADING_OPTION_EMOJI_RE.exec(cleaned);
   if (em) {
     const afterEmoji = cleaned.slice(em[0].length).trim();
-    // Keep emoji as prefix when followed by a bracketed/bold label; otherwise keep inside text
-    if (/^(?:\*\*|\[|【)/.test(afterEmoji)) {
+    let afterEmojiNoNum = afterEmoji.replace(/^[-*•]\s+/, '').trim();
+    let strippedNumAfterEmoji = false;
+    for (let i = 0; i < 3; i++) {
+      const next = afterEmojiNoNum.replace(LEADING_OPTION_NUM_RE, '').trim();
+      if (next === afterEmojiNoNum) break;
+      afterEmojiNoNum = next;
+      strippedNumAfterEmoji = true;
+    }
+    if (strippedNumAfterEmoji && afterEmojiNoNum) {
+      emoji = em[1].trim();
+      cleaned = afterEmojiNoNum;
+    } else if (/^(?:\*\*|\[|【)/.test(afterEmoji)) {
+      // Keep emoji as prefix when followed by a bracketed/bold label; otherwise keep inside text
       emoji = em[1].trim();
       cleaned = afterEmoji;
     }
@@ -1219,11 +1230,11 @@ function sanitizeWeChatOptionEntry(entry) {
   }
   if (!text) return null;
 
-  // Check if text itself starts with an inline [label] / 【label】 / **[label]** (with optional emoji)
+  // Check if text itself starts with an inline [label] / 【label】 / **[label]** (or emoji + number prefix)
   const parsedFromText = parseRawOptionLine(text);
-  if (parsedFromText && parsedFromText.label) {
+  if (parsedFromText && (parsedFromText.label || (!label && parsedFromText.emoji && parsedFromText.text !== text))) {
     if (!label || label === parsedFromText.label) {
-      label = parsedFromText.label;
+      label = parsedFromText.label || label;
       if (!emoji && parsedFromText.emoji) emoji = parsedFromText.emoji;
       text = parsedFromText.text;
     }
@@ -2018,11 +2029,361 @@ async function assetSlash(ctx, text) {
   return { ...reply(replyText), resetAgySession: true };
 }
 
+function unwrapRecordedUserInput(rawUserMessage) {
+  let s = String(rawUserMessage ?? '').trim();
+  if (!s) return '';
+  if (s.includes(WECHAT_RP_LAYOUT_GUIDE)) {
+    s = s.replace(WECHAT_RP_LAYOUT_GUIDE, '').trim();
+  }
+  s = s.replace(/\n*\[微信端排版提示｜[\s\S]*$/, '').trim();
+  const selectedMatch = /^([^\r\n]+)\r?\n【已选行动】([\s\S]*)$/.exec(s);
+  if (selectedMatch) {
+    const action = selectedMatch[2].trim();
+    return action || selectedMatch[1].trim();
+  }
+  return s;
+}
+
+function resolveStoryJsonlPath(ctx, storyKey) {
+  if (typeof ctx?.log?.filePath === 'function') {
+    return ctx.log.filePath(storyKey);
+  }
+  if (typeof ctx?.log?.p === 'function') {
+    return ctx.log.p(storyKey);
+  }
+  const safe = String(storyKey || 'default').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+  return path.join(dataDir, 'stories', `${safe}.jsonl`);
+}
+
+function writeStoryTurnsAtomic(ctx, storyKey, turns) {
+  const normalized = turns.map((t, i) => ({ ...t, index: i + 1 }));
+  if (typeof ctx?.log?.replaceTurns === 'function') {
+    return ctx.log.replaceTurns(storyKey, normalized);
+  }
+  const file = resolveStoryJsonlPath(ctx, storyKey);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const body = normalized.map(t => JSON.stringify(t)).join('\n') + (normalized.length ? '\n' : '');
+  const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
+  const tmp = `${file}.${nonce}.tmp`;
+  fs.writeFileSync(tmp, body, 'utf8');
+  fs.renameSync(tmp, file);
+  return normalized;
+}
+
+function rollbackStoryTurns(ctx, storyKey, turns, steps) {
+  const firstRemoved = turns[turns.length - steps];
+  const hasUniqueTurnId = Boolean(
+    firstRemoved?.turnId &&
+    turns.filter(t => t?.turnId === firstRemoved.turnId).length === 1
+  );
+  if (typeof ctx?.log?.rollbackToTurn === 'function' && hasUniqueTurnId) {
+    ctx.log.rollbackToTurn(storyKey, firstRemoved.turnId, false);
+    return ctx.log.readTurns(storyKey);
+  }
+  const kept = turns.slice(0, turns.length - steps);
+  writeStoryTurnsAtomic(ctx, storyKey, kept);
+  return ctx.log.readTurns(storyKey);
+}
+
+async function syncSessionAfterRollback(ctx, remainingTurns) {
+  const session = ctx.storage.getSession('default');
+  if (remainingTurns.length > 0) {
+    const lastRemaining = remainingTurns[remainingTurns.length - 1];
+    const deps = await loadTurnRenderDeps(ctx);
+    const hasLastStatData = Boolean(
+      lastRemaining?.statData &&
+      typeof lastRemaining.statData === 'object' &&
+      !Array.isArray(lastRemaining.statData) &&
+      (lastRemaining.statDataReplaced || Object.keys(lastRemaining.statData).length > 0)
+    );
+    session.statData = hasLastStatData
+      ? JSON.parse(JSON.stringify(lastRemaining.statData))
+      : {};
+    session.state = {
+      ...ctx.types.createDefaultState(),
+      ...(lastRemaining?.statsSnapshot || {}),
+    };
+    session.latestOptions = lastRemaining?.userOnly
+      ? []
+      : extractWeChatOptions(lastRemaining, deps.formatter);
+    session.turnCount = remainingTurns.length;
+    session.directorTurnState = 'idle';
+    session.lastCommittedMvuSignature = undefined;
+    ctx.storage.saveSession(session);
+    if (hasLastStatData) {
+      await resetShared(ctx, { sync: false, fork: true });
+    } else {
+      await resetShared(ctx, { sync: true, fork: true });
+      const postSync = ctx.storage.getSession('default');
+      postSync.latestOptions = lastRemaining?.userOnly
+        ? []
+        : extractWeChatOptions(lastRemaining, deps.formatter);
+      postSync.turnCount = remainingTurns.length;
+      ctx.storage.saveSession(postSync);
+    }
+  } else {
+    session.statData = {};
+    session.state = ctx.types.createDefaultState();
+    session.latestOptions = [];
+    session.turnCount = 0;
+    session.directorTurnState = 'idle';
+    session.lastCommittedMvuSignature = undefined;
+    ctx.storage.saveSession(session);
+    await resetShared(ctx, { sync: true, fork: true });
+  }
+}
+
+async function handleRollbackSlash(ctx, cfg, rawArg) {
+  const arg = String(rawArg || '').trim();
+  let steps = 1;
+  if (arg) {
+    if (!/^[1-9]\d*$/.test(arg)) {
+      return {
+        ok: true,
+        handled: true,
+        replyText: '🟡 **无法撤回**\n\n撤回步数必须为 `1`~`50` 之间的正整数（无参默认撤回 1 楼），例如 `/rollback` 或 `/rollback 3`。',
+        resetAgySession: false,
+      };
+    }
+    steps = Number(arg);
+    if (!Number.isSafeInteger(steps) || steps < 1 || steps > 50) {
+      return {
+        ok: true,
+        handled: true,
+        replyText: '🟡 **无法撤回**\n\n单次最多支持撤回 `1`~`50` 楼，请输入 `1`~`50` 之间的正整数。',
+        resetAgySession: false,
+      };
+    }
+  }
+
+  const { storyKey } = scope(cfg, ctx.resolveStoryKey);
+  const turns = ctx.log.readTurns(storyKey);
+  if (turns.length === 0) {
+    return {
+      ok: true,
+      handled: true,
+      replyText: '🟡 **无法撤回**\n\n当前存档暂无可撤回的楼层。',
+      resetAgySession: false,
+    };
+  }
+  if (steps > turns.length) {
+    return {
+      ok: true,
+      handled: true,
+      replyText: `🟡 **无法撤回**\n\n当前存档共有 #${turns.length} 楼，最多可撤回 ${turns.length} 步（输入 \`/rollback ${turns.length}\` 可撤回全部楼层）。`,
+      resetAgySession: false,
+    };
+  }
+
+  const firstRemoved = turns[turns.length - steps];
+  const lastRemoved = turns[turns.length - 1];
+  const firstIdx = firstRemoved?.index ?? (turns.length - steps + 1);
+  const lastIdx = lastRemoved?.index ?? turns.length;
+
+  const remainingTurns = rollbackStoryTurns(ctx, storyKey, turns, steps);
+  await syncSessionAfterRollback(ctx, remainingTurns);
+
+  const rangeText = steps === 1 || firstIdx === lastIdx
+    ? `\`#${firstIdx}\``
+    : `\`#${firstIdx}\` ~ \`#${lastIdx}\``;
+  const currentFloorText = remainingTurns.length > 0
+    ? `\`#${remainingTurns[remainingTurns.length - 1]?.index ?? remainingTurns.length}\``
+    : '`#0`（开场白）';
+
+  const lines = [
+    `🟢 **已撤回 ${steps} 楼**`,
+    '',
+    `- 撤回楼层：${rangeText}`,
+    `- 当前所在楼层：${currentFloorText}`,
+  ];
+
+  const cleanUserMsg = unwrapRecordedUserInput(firstRemoved?.userMessage);
+  if (cleanUserMsg) {
+    const quoted = quoteLines(cleanUserMsg);
+    if (quoted) {
+      lines.push('', '原输入参考（可直接复制修改）：', '', quoted);
+    }
+  }
+
+  return {
+    ok: true,
+    handled: true,
+    replyText: normalizeWhitespace(lines.join('\n')),
+    resetAgySession: true,
+  };
+}
+
+async function prepareRetry(ctx, payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return fail('INVALID_ARGUMENT');
+  }
+  if (payload.overrideInput !== undefined && payload.overrideInput !== null && typeof payload.overrideInput !== 'string') {
+    return fail('INVALID_ARGUMENT');
+  }
+  const cfg = ctx.storage.getConfig();
+  if (cfg.enabled !== true) {
+    return {
+      ok: false,
+      code: 'RP_DISABLED',
+      message: '仅在角色扮演模式（`/rp on`）下可用。',
+    };
+  }
+  const card = cfg.activeCardId ? ctx.storage.getCard(cfg.activeCardId) : null;
+  if (!cfg.activeCardId || !card) {
+    return {
+      ok: false,
+      code: 'NO_ACTIVE_CARD',
+      message: '当前未激活角色卡，请先发送角色卡 PNG/JSON 或使用 /cards 切换角色卡。',
+      cardCount: ctx.storage.listCards().length,
+    };
+  }
+  const { slotId, storyKey } = scope(cfg, ctx.resolveStoryKey);
+  const turns = ctx.log.readTurns(storyKey);
+  if (turns.length === 0) {
+    return {
+      ok: false,
+      code: 'NO_TURN_TO_RETRY',
+      message: '当前存档暂无可重试的楼层。',
+    };
+  }
+
+  const removedTurn = JSON.parse(JSON.stringify(turns[turns.length - 1]));
+  const previousSession = JSON.parse(JSON.stringify(ctx.storage.getSession('default') || {}));
+  const overrideTrimmed = typeof payload.overrideInput === 'string' ? payload.overrideInput.trim() : '';
+  const effectiveUserInput = overrideTrimmed || unwrapRecordedUserInput(removedTurn.userMessage);
+  if (!effectiveUserInput) {
+    return {
+      ok: false,
+      code: 'EMPTY_LAST_INPUT',
+      message: '上一楼缺少原始用户输入，请使用 `/retry <新内容>` 指定请求。',
+    };
+  }
+
+  const expectedTurnCount = turns.length - 1;
+  const remainingTurns = rollbackStoryTurns(ctx, storyKey, turns, 1);
+  await syncSessionAfterRollback(ctx, remainingTurns);
+
+  return {
+    ok: true,
+    storyKey,
+    slotId,
+    expectedCardId: card.id,
+    expectedTurnCount,
+    effectiveUserInput,
+    removedTurn,
+    previousSession,
+  };
+}
+
+async function restoreRetryTurn(ctx, payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return fail('INVALID_ARGUMENT');
+  }
+  const requestedStoryKey = typeof payload.storyKey === 'string' ? payload.storyKey.trim() : '';
+  const expectedTurnCount = payload.expectedTurnCount;
+  const removedTurn = payload.removedTurn;
+  const previousSession = payload.previousSession;
+  const expectedCardId = typeof payload.expectedCardId === 'string' ? payload.expectedCardId.trim() : '';
+
+  if (
+    !requestedStoryKey ||
+    !Number.isInteger(expectedTurnCount) ||
+    expectedTurnCount < 0 ||
+    !removedTurn ||
+    typeof removedTurn !== 'object' ||
+    Array.isArray(removedTurn) ||
+    (previousSession !== undefined && previousSession !== null && (typeof previousSession !== 'object' || Array.isArray(previousSession)))
+  ) {
+    return fail('INVALID_ARGUMENT');
+  }
+
+  const cfg = ctx.storage.getConfig();
+  const scoped = scope(cfg, ctx.resolveStoryKey);
+  if (
+    cfg.enabled !== true ||
+    scoped.storyKey !== requestedStoryKey ||
+    (expectedCardId && cfg.activeCardId !== expectedCardId)
+  ) {
+    return {
+      ok: false,
+      code: 'STALE_RESTORE',
+      message: '角色卡、存档或 RP 状态已变更，已跳过原楼层恢复。',
+    };
+  }
+
+  const currentTurns = ctx.log.readTurns(scoped.storyKey);
+  if (currentTurns.length !== expectedTurnCount) {
+    return {
+      ok: false,
+      code: 'STALE_RESTORE',
+      message: '当前存档楼层已发生变化，已跳过原楼层恢复。',
+    };
+  }
+
+  const turnToRestore = {
+    ...JSON.parse(JSON.stringify(removedTurn)),
+    index: expectedTurnCount + 1,
+  };
+  const restoredTurns = [...currentTurns, turnToRestore];
+  writeStoryTurnsAtomic(ctx, scoped.storyKey, restoredTurns);
+
+  const hasPreviousSession = Boolean(
+    previousSession &&
+    typeof previousSession === 'object' &&
+    !Array.isArray(previousSession) &&
+    Object.keys(previousSession).length > 0
+  );
+  if (!hasPreviousSession) {
+    await syncSessionAfterRollback(ctx, restoredTurns);
+  } else {
+    const restoredSession = JSON.parse(JSON.stringify(previousSession));
+    if (
+      (!restoredSession.statData || Object.keys(restoredSession.statData).length === 0) &&
+      turnToRestore.statData &&
+      typeof turnToRestore.statData === 'object' &&
+      Object.keys(turnToRestore.statData).length > 0
+    ) {
+      restoredSession.statData = JSON.parse(JSON.stringify(turnToRestore.statData));
+    }
+    if (!restoredSession.state || typeof restoredSession.state !== 'object') {
+      restoredSession.state = {
+        ...ctx.types.createDefaultState(),
+        ...(turnToRestore.statsSnapshot || {}),
+      };
+    }
+    if (!Array.isArray(restoredSession.latestOptions) || restoredSession.latestOptions.length === 0) {
+      const deps = await loadTurnRenderDeps(ctx);
+      const extractedOpts = turnToRestore.userOnly
+        ? []
+        : extractWeChatOptions(turnToRestore, deps.formatter);
+      if (!Array.isArray(restoredSession.latestOptions) || extractedOpts.length > 0) {
+        restoredSession.latestOptions = extractedOpts;
+      }
+    }
+    restoredSession.turnCount = expectedTurnCount + 1;
+    ctx.storage.saveSession(restoredSession);
+    await resetShared(ctx, { sync: false, fork: true });
+  }
+
+  return {
+    ok: true,
+    storyKey: scoped.storyKey,
+    restoredTurnIndex: turnToRestore.index,
+    turnCount: expectedTurnCount + 1,
+  };
+}
+
 async function slash(ctx, text) {
   const local = await assetSlash(ctx, text);
   if (local) return local;
   const before = ctx.storage.getConfig();
-  const slashCmd = text.trim().split(/\s+/)[0].toLowerCase().replace(/@[^\s]+$/, '');
+  const trimmedText = text.trim();
+  const firstToken = trimmedText.split(/\s+/)[0] || '';
+  const slashCmd = firstToken.toLowerCase().replace(/@[^\s]+$/, '');
+  if (slashCmd === '/rollback') {
+    const rawArg = trimmedText.slice(firstToken.length).trim();
+    return handleRollbackSlash(ctx, before, rawArg);
+  }
   if (slashCmd === '/last') {
     const { storyKey } = scope(before, ctx.resolveStoryKey);
     const turns = ctx.log.readTurns(storyKey);
@@ -2089,9 +2450,6 @@ async function slash(ctx, text) {
       }
     }
   }
-  const beforeRollbackCount = slashCmd === '/rollback'
-    ? ctx.log.readTurns(scope(before, ctx.resolveStoryKey).storyKey).length
-    : null;
   const captured = [];
   let runtime = {};
   const proxy = new Proxy(ctx.storage, {
@@ -2142,11 +2500,8 @@ async function slash(ctx, text) {
     provider: 'telegram', chatId: 'wechat-local', text, receivedAt: new Date().toISOString(), id: 'wechat-local',
   }, captureFetch);
   const after = ctx.storage.getConfig();
-  const rolledBack = slashCmd === '/rollback' && beforeRollbackCount !== null &&
-    ctx.log.readTurns(scope(after, ctx.resolveStoryKey).storyKey).length < beforeRollbackCount;
   const resetAgySession = handled && (before.activeCardId !== after.activeCardId ||
-    JSON.stringify(before.activeChatSlots || {}) !== JSON.stringify(after.activeChatSlots || {}) ||
-    rolledBack);
+    JSON.stringify(before.activeChatSlots || {}) !== JSON.stringify(after.activeChatSlots || {}));
   if (resetAgySession) await resetShared(ctx, { sync: true, fork: true });
   return { ok: true, handled, replyText: normalizeSlashReply(slashCmd, captured.join('\n\n')), resetAgySession };
 }
@@ -3256,6 +3611,8 @@ async function assembleDirectMessages(ctx, payload) {
   return {
     ok: true,
     storyKey,
+    expectedCardId: card.id,
+    expectedTurnCount: turns.length,
     cardName: card.name,
     slotId,
     resolvedUserInput,
@@ -3274,11 +3631,18 @@ async function commitDirectTurn(ctx, payload) {
   const scoped = scope(cfg, ctx.resolveStoryKey);
   const requestedStoryKey = typeof payload.storyKey === 'string' ? payload.storyKey.trim() : '';
   const expectedCardId = typeof payload.expectedCardId === 'string' ? payload.expectedCardId.trim() : '';
+  const hasExpectedTurnCount = payload.expectedTurnCount !== undefined && payload.expectedTurnCount !== null;
+  const expectedTurnCountValid = !hasExpectedTurnCount || (
+    Number.isInteger(payload.expectedTurnCount) &&
+    payload.expectedTurnCount >= 0 &&
+    ctx.log.readTurns(scoped.storyKey).length === payload.expectedTurnCount
+  );
   if (
     cfg.enabled !== true ||
     !requestedStoryKey ||
     requestedStoryKey !== scoped.storyKey ||
-    (expectedCardId && cfg.activeCardId !== expectedCardId)
+    (expectedCardId && cfg.activeCardId !== expectedCardId) ||
+    !expectedTurnCountValid
   ) {
     return {
       ok: false,
@@ -3566,7 +3930,12 @@ async function main() {
     const formattedMessages = renderedTurns.flatMap(r => r.messages).filter(Boolean);
     return { ok: true, hasNewTurn: added.length > 0, floorIndex: added.at(-1)?.index || 0, formattedText, formattedMessages };
   }
-  if (command === 'assemble-direct-messages') {
+  if (
+    command === 'assemble-direct-messages' ||
+    command === 'commit-direct-turn' ||
+    command === 'prepare-retry' ||
+    command === 'restore-retry-turn'
+  ) {
     let payload;
     try {
       payload = await readStdinJson();
@@ -3576,19 +3945,10 @@ async function main() {
       }
       throw err;
     }
-    return assembleDirectMessages(ctx, payload);
-  }
-  if (command === 'commit-direct-turn') {
-    let payload;
-    try {
-      payload = await readStdinJson();
-    } catch (err) {
-      if (err && err.code === 'PAYLOAD_TOO_LARGE') {
-        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: '输入数据超过 16MB 上限，已拒绝处理。' };
-      }
-      throw err;
-    }
-    return commitDirectTurn(ctx, payload);
+    if (command === 'assemble-direct-messages') return assembleDirectMessages(ctx, payload);
+    if (command === 'commit-direct-turn') return commitDirectTurn(ctx, payload);
+    if (command === 'prepare-retry') return prepareRetry(ctx, payload);
+    return restoreRetryTurn(ctx, payload);
   }
   return fail('UNKNOWN_COMMAND');
 }

@@ -719,6 +719,181 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("OLD_LAYOUT_GUIDE", retry_prompt)
             self.assertEqual(rp_pre_state["layoutGuide"], "REFRESHED_LAYOUT_GUIDE")
 
+    async def test_v1260_non_rp_mode_blocks_retry_and_reroll_and_rp_help_lists_commands(self):
+        self.enable(False)
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call_mock:
+            for raw_cmd in ("/retry", "/retry 改词重试", "/reroll", "/reroll 换个方向"):
+                reply = await slash_meta._handle_slash(None, raw_cmd, "ctx")
+                self.assertEqual(
+                    reply,
+                    format_info("酒馆 RP", "仅在角色扮演模式（`/rp on`）下可用。"),
+                )
+            call_mock.assert_not_called()
+
+        self.enable(True)
+        with mock.patch.object(config.config, "memory_enabled", False), \
+             mock.patch.object(agy, "handle_slash_command", new=mock.AsyncMock(return_value=agy._cmd_help())), \
+             mock.patch.object(slash_meta, "_main_attr", return_value=lambda: "agy"):
+            rp_help = await slash_meta._handle_slash(None, "/help", "ctx")
+        self.assertIn("/rollback [步数]", rp_help)
+        self.assertIn("/retry [新内容]", rp_help)
+        self.assertIn("/reroll", rp_help)
+
+    async def test_v1260_agy_retry_dangerous_gate_pre_and_post_prepare(self):
+        from wechatbridge import main as wb_main
+
+        self.enable(True)
+        # 1) Pre-prepare gate: dangerous override input must be blocked BEFORE prepare-retry pops any floor
+        with mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call_mock:
+            blocked = await slash_meta._handle_slash(None, "/retry sudo rm -rf /tmp/test_target", "ctx")
+            call_mock.assert_not_called()
+        self.assertIn("危险操作已拦截", blocked)
+        self.assertIn("/rollback", blocked)
+
+        # Facade override on wechatbridge.main.is_dangerous must also be honored
+        with mock.patch.object(wb_main, "is_dangerous", side_effect=lambda s: "CUSTOM_HIGH_RISK" in s), \
+             mock.patch.object(tavern_rp, "call_tavern", new=mock.AsyncMock()) as call_mock:
+            blocked_custom = await tavern_rp.execute_rp_retry(
+                "请执行 CUSTOM_HIGH_RISK 指令",
+                str(self.session),
+                mock.AsyncMock(),
+            )
+            call_mock.assert_not_called()
+        self.assertIn("危险操作已拦截", blocked_custom)
+
+        # 2) Post-prepare gate: no-arg /retry restoring a historical dangerous prompt must restore floor & block
+        calls = []
+
+        async def fake_call_tavern(cmd, *args, **kwargs):
+            calls.append((cmd, kwargs.get("stdin_payload")))
+            if cmd == "prepare-retry":
+                return {
+                    "ok": True,
+                    "storyKey": "card-danger",
+                    "slotId": "default",
+                    "expectedCardId": "card-danger",
+                    "expectedTurnCount": 1,
+                    "effectiveUserInput": "sudo rm -rf /var/tmp/danger",
+                    "removedTurn": {"turnId": "t-2", "index": 2, "narrative": "原楼层"},
+                    "previousSession": {"conversationId": "default", "turnCount": 2},
+                }
+            if cmd == "restore-retry-turn":
+                return {"ok": True, "storyKey": "card-danger", "restoredTurnIndex": 2, "turnCount": 2}
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        agy_runner = mock.AsyncMock()
+        marker = self.session / ".initialized.agy"
+        marker.write_text("1", encoding="utf-8")
+        with mock.patch.object(tavern_rp, "call_tavern", side_effect=fake_call_tavern):
+            blocked_hist = await tavern_rp.execute_rp_retry("", str(self.session), agy_runner)
+        self.assertIn("危险操作已拦截", blocked_hist)
+        agy_runner.assert_not_called()
+        self.assertEqual([c[0] for c in calls], ["prepare-retry", "restore-retry-turn"])
+        self.assertEqual(calls[1][1]["removedTurn"]["turnId"], "t-2")
+        self.assertFalse(marker.exists())
+
+    async def test_v1260_rollback_clears_agy_initialized_only_on_actual_reset(self):
+        self.enable(True)
+        marker = self.session / ".initialized.agy"
+        marker.write_text("init", encoding="utf-8")
+
+        with mock.patch.object(
+            tavern_rp,
+            "call_tavern",
+            new=mock.AsyncMock(
+                return_value={
+                    "ok": True,
+                    "handled": True,
+                    "replyText": "🟡 **无法撤回**\n\n当前存档共有 #2 楼，最多可撤回 2 步。",
+                    "resetAgySession": False,
+                }
+            ),
+        ):
+            res_reject = await tavern_rp.handle_rp_slash_command("/rollback 5", str(self.session))
+        self.assertIn("无法撤回", res_reject)
+        self.assertTrue(marker.exists())
+
+        with mock.patch.object(
+            tavern_rp,
+            "call_tavern",
+            new=mock.AsyncMock(
+                return_value={
+                    "ok": True,
+                    "handled": True,
+                    "replyText": "🟢 **已撤回 2 楼**\n\n- 撤回楼层：`#1` ~ `#2`",
+                    "resetAgySession": True,
+                }
+            ),
+        ):
+            res_ok = await tavern_rp.handle_rp_slash_command("/rollback 2", str(self.session))
+        self.assertIn("已撤回 2 楼", res_ok)
+        self.assertFalse(marker.exists())
+
+    async def test_v1260_agy_retry_success_and_uncommitted_floor_auto_restore(self):
+        self.enable(True)
+        marker = self.session / ".initialized.agy"
+        marker.write_text("init", encoding="utf-8")
+        seen_cmds = []
+
+        async def fake_call_ok(cmd, *args, **kwargs):
+            seen_cmds.append(cmd)
+            if cmd == "prepare-retry":
+                return {
+                    "ok": True,
+                    "storyKey": "card-1",
+                    "expectedCardId": "card-1",
+                    "expectedTurnCount": 1,
+                    "effectiveUserInput": "推开暗门探查",
+                    "removedTurn": {"turnId": "t2", "index": 2},
+                    "previousSession": {"turnCount": 2},
+                }
+            raise AssertionError(f"unexpected {cmd}")
+
+        runner_ok = mock.AsyncMock(
+            return_value=RunResult(
+                text="✦ **星辰老板** · `#2`\n\n暗门缓缓打开。",
+                extra_texts=("🎯 **可选行动**\n\n1. 走进去",),
+                backend="agy",
+            )
+        )
+        with mock.patch.object(tavern_rp, "call_tavern", side_effect=fake_call_ok):
+            res = await tavern_rp.execute_rp_retry("", str(self.session), runner_ok)
+        self.assertFalse(marker.exists())
+        runner_ok.assert_awaited_once_with("推开暗门探查")
+        self.assertEqual(seen_cmds, ["prepare-retry"])
+        self.assertIn("暗门缓缓打开", res.text)
+        self.assertEqual(len(res.extra_texts), 1)
+
+        seen_cmds.clear()
+
+        async def fake_call_restore(cmd, *args, **kwargs):
+            seen_cmds.append(cmd)
+            if cmd == "prepare-retry":
+                return {
+                    "ok": True,
+                    "storyKey": "card-1",
+                    "expectedCardId": "card-1",
+                    "expectedTurnCount": 1,
+                    "effectiveUserInput": "推开暗门探查",
+                    "removedTurn": {"turnId": "t2", "index": 2},
+                    "previousSession": {"turnCount": 2},
+                }
+            if cmd == "restore-retry-turn":
+                return {"ok": True, "storyKey": "card-1", "restoredTurnIndex": 2, "turnCount": 2}
+            raise AssertionError(f"unexpected {cmd}")
+
+        runner_no_floor = mock.AsyncMock(
+            return_value=RunResult(
+                text="⚪ **酒馆 RP**\n本轮未能生成有效剧情楼层，请重试或查看 `/last`。",
+                backend="agy",
+            )
+        )
+        with mock.patch.object(tavern_rp, "call_tavern", side_effect=fake_call_restore):
+            res_restored = await tavern_rp.execute_rp_retry("", str(self.session), runner_no_floor)
+        self.assertEqual(seen_cmds, ["prepare-retry", "restore-retry-turn"])
+        self.assertIn("已为你自动恢复原楼层，历史进度未丢失", res_restored.text)
+
+
 class TavernRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -2412,6 +2587,294 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertIn("手弩速射、战场侦察", state_text)
         for bad in ("<div", "style=", "<span>", "&nbsp;", "HTML 装饰卡片内容"):
             self.assertNotIn(bad, state_text)
+
+    async def test_v1260_turn21_emoji_before_number_option_sanitization(self):
+        p = self.card_json()
+        await self.cli("import-card", "--file", str(p), "--name", "fixture-card.json", "--kind", "file")
+        await self.cli("rp-on")
+
+        p0 = await self.cli("pre-turn")
+        safe_key = "".join(
+            ch if (ch.isalnum() or ch in "_-" or "\u4e00" <= ch <= "\u9fa5") else "_"
+            for ch in p0["storyKey"]
+        )
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        turn21 = {
+            "turnId": "turn-21",
+            "index": 21,
+            "options": [
+                {"label": "", "category": "行动", "text": "😏 1. [先探储油间]：拎着火把先去左侧储油间搜刮物资"},
+                {"label": "", "category": "行动", "text": "🧐 2. [细查双头蛇]：蹲下检查石台上的双头蛇浮雕凹槽"},
+                {"label": "", "category": "行动", "text": "🗣️ 3. [压低声音试探]：拉住同伴低声确认刚才门后的响动"},
+            ],
+            "narrative": (
+                "油灯微光映出石室两侧的岔路。\n\n"
+                "<options>\n"
+                "<option>😏 1. [先探储油间]：拎着火把先去左侧储油间搜刮物资</option>\n"
+                "<option>🧐 2. [细查双头蛇]：蹲下检查石台上的双头蛇浮雕凹槽</option>\n"
+                "<option>🗣️ 3. [压低声音试探]：拉住同伴低声确认刚才门后的响动</option>\n"
+                "</options>"
+            ),
+        }
+        story_file.write_text(json.dumps(turn21, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        post21 = await self.cli("post-turn", "--story-key", p0["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        self.assertEqual(len(post21["formattedMessages"]), 2)
+        body21, card21 = post21["formattedMessages"]
+        self.assertIn("油灯微光映出石室两侧的岔路", body21)
+        self.assertNotIn("<option", body21)
+        self.assertIn("1. **😏 [先探储油间]** 拎着火把先去左侧储油间搜刮物资", card21)
+        self.assertIn("2. **🧐 [细查双头蛇]** 蹲下检查石台上的双头蛇浮雕凹槽", card21)
+        self.assertIn("3. **🗣️ [压低声音试探]** 拉住同伴低声确认刚才门后的响动", card21)
+        for bad in ("1. 😏 1.", "2. 🧐 2.", "3. 🗣️ 3.", "1. 1.", "2. 2.", "3. 3.", "<option", "</option>"):
+            self.assertNotIn(bad, card21)
+
+        p21 = await self.cli("pre-turn")
+        self.assertEqual(
+            p21.get("latestOptions"),
+            [
+                "😏 [先探储油间]：拎着火把先去左侧储油间搜刮物资",
+                "🧐 [细查双头蛇]：蹲下检查石台上的双头蛇浮雕凹槽",
+                "🗣️ [压低声音试探]：拉住同伴低声确认刚才门后的响动",
+            ],
+        )
+
+    async def test_v1260_node_rollback_single_multistep_mvu_options_initvar_and_bounds(self):
+        p = self.card_json()
+        await self.cli("import-card", "--file", str(p), "--name", "fixture-card.json", "--kind", "file")
+        await self.cli("rp-on")
+
+        # 0-floor rollback must be rejected safely with resetAgySession=False
+        empty_rb = await self.cli("slash", "--text", "/rollback")
+        self.assertTrue(empty_rb["ok"] and empty_rb["handled"])
+        self.assertFalse(empty_rb["resetAgySession"])
+        self.assertIn("当前存档暂无可撤回的楼层", empty_rb["replyText"])
+
+        p0 = await self.cli("pre-turn")
+        safe_key = "".join(
+            ch if (ch.isalnum() or ch in "_-" or "\u4e00" <= ch <= "\u9fa5") else "_"
+            for ch in p0["storyKey"]
+        )
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        turns = [
+            {
+                "turnId": "t-1",
+                "index": 1,
+                "userMessage": "踏入酒馆大堂",
+                "narrative": "第一楼剧情\n<options>\n<option>1. [观察]：环顾四周</option>\n</options>",
+                "statData": {"hp": 100, "gold": 10},
+                "statDataReplaced": True,
+                "statsSnapshot": {"location": "大堂", "affection": 5},
+            },
+            {
+                "turnId": "t-2",
+                "index": 2,
+                "userMessage": "1\n【已选行动】环顾四周",
+                "narrative": "第二楼剧情\n<options>\n<option>1. [攀谈]：走向吧台</option>\n<option>2. [上楼]：查看二楼</option>\n</options>",
+                "statData": {"hp": 85, "gold": 25},
+                "statDataReplaced": True,
+                "statsSnapshot": {"location": "吧台旁", "affection": 12},
+            },
+            {
+                "turnId": "t-3",
+                "index": 3,
+                "userMessage": "2\n【已选行动】查看二楼",
+                "narrative": "第三楼剧情\n<options>\n<option>😏 1. [先探储油间]：推开左侧木门</option>\n</options>",
+                "statData": {"hp": 70, "gold": 40},
+                "statDataReplaced": True,
+                "statsSnapshot": {"location": "二楼走廊", "affection": 18},
+            },
+            {
+                "turnId": "t-4",
+                "index": 4,
+                "userMessage": "1\n【已选行动】😏 [先探储油间]：推开左侧木门\n\n[微信端排版提示｜系统附注：测试]",
+                "narrative": "第四楼剧情",
+                "statData": {"hp": 55, "gold": 60},
+                "statDataReplaced": True,
+                "statsSnapshot": {"location": "储油间", "affection": 20},
+            },
+        ]
+        story_file.write_text(
+            "\n".join(json.dumps(t, ensure_ascii=False) for t in turns) + "\n",
+            encoding="utf-8",
+        )
+
+        # Invalid arguments and out-of-bounds N > turns.length must all reject with resetAgySession=False
+        for bad_arg in ("0", "-1", "51", "999999", "NaN", "1.5", "1 2", "5"):
+            res_bad = await self.cli("slash", "--text", f"/rollback {bad_arg}")
+            self.assertTrue(res_bad["ok"] and res_bad["handled"], bad_arg)
+            self.assertFalse(res_bad["resetAgySession"], bad_arg)
+            self.assertIn("🟡 **无法撤回**", res_bad["replyText"], bad_arg)
+        self.assertEqual(len(story_file.read_text(encoding="utf-8").splitlines()), 4)
+
+        # 1) Single-step /rollback: removes #4, lands on #3, syncs MVU statData & latestOptions
+        rb1 = await self.cli("slash", "--text", "/rollback")
+        self.assertTrue(rb1["ok"] and rb1["handled"] and rb1["resetAgySession"])
+        self.assertIn("🟢 **已撤回 1 楼**", rb1["replyText"])
+        self.assertIn("`#4`", rb1["replyText"])
+        self.assertIn("`#3`", rb1["replyText"])
+        self.assertIn("> 😏 [先探储油间]：推开左侧木门", rb1["replyText"])
+        self.assertNotIn("【已选行动】", rb1["replyText"])
+        self.assertNotIn("微信端排版提示", rb1["replyText"])
+
+        sess_after_1 = json.loads((self.data / "sessions" / "default.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess_after_1["statData"], {"hp": 70, "gold": 40})
+        self.assertEqual(sess_after_1["state"]["location"], "二楼走廊")
+        self.assertEqual(sess_after_1["turnCount"], 3)
+        self.assertEqual(sess_after_1["latestOptions"], [{"emoji": "😏", "label": "先探储油间", "category": "先探储油间", "text": "推开左侧木门"}])
+        self.assertEqual((await self.cli("pre-turn"))["latestOptions"], ["😏 [先探储油间]：推开左侧木门"])
+        self.assertTrue((self.data / "pending-fork.json").exists())
+
+        # 2) Multi-step partial /rollback 2: removes #2 ~ #3, lands on #1, quotes #2 unwrapped action
+        rb2 = await self.cli("slash", "--text", "/rollback 2")
+        self.assertTrue(rb2["ok"] and rb2["handled"] and rb2["resetAgySession"])
+        self.assertIn("🟢 **已撤回 2 楼**", rb2["replyText"])
+        self.assertIn("`#2` ~ `#3`", rb2["replyText"])
+        self.assertIn("`#1`", rb2["replyText"])
+        self.assertIn("> 环顾四周", rb2["replyText"])
+        self.assertNotIn("【已选行动】", rb2["replyText"])
+
+        sess_after_2 = json.loads((self.data / "sessions" / "default.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess_after_2["statData"], {"hp": 100, "gold": 10})
+        self.assertEqual(sess_after_2["state"]["location"], "大堂")
+        self.assertEqual(sess_after_2["turnCount"], 1)
+        self.assertEqual(sess_after_2["latestOptions"], [{"label": "观察", "category": "观察", "text": "环顾四周"}])
+        self.assertEqual((await self.cli("pre-turn"))["latestOptions"], ["[观察]：环顾四周"])
+
+        # 3) Rollback remaining 1 floor down to #0: re-runs [initvar] (fixture merges {hp:1} + {hp:2} -> {hp:2})
+        rb0 = await self.cli("slash", "--text", "/rollback 1")
+        self.assertTrue(rb0["ok"] and rb0["handled"] and rb0["resetAgySession"])
+        self.assertIn("`#0`（开场白）", rb0["replyText"])
+        sess_after_0 = json.loads((self.data / "sessions" / "default.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess_after_0["statData"], {"hp": 2})
+        self.assertEqual(sess_after_0["latestOptions"], [])
+        self.assertEqual(sess_after_0["turnCount"], 0)
+        self.assertEqual(story_file.read_text(encoding="utf-8"), "")
+
+    async def test_v1260_node_prepare_and_restore_retry_gates_unwrap_empty_session_and_stale(self):
+        await self.cli("rp-on")
+        no_card = await self.cli_stdin("prepare-retry", {})
+        self.assertFalse(no_card["ok"])
+        self.assertEqual(no_card["code"], "NO_ACTIVE_CARD")
+
+        p = self.card_json()
+        await self.cli("import-card", "--file", str(p), "--name", "fixture-card.json", "--kind", "file")
+        await self.cli("rp-on")
+
+        no_turn = await self.cli_stdin("prepare-retry", {})
+        self.assertFalse(no_turn["ok"])
+        self.assertEqual(no_turn["code"], "NO_TURN_TO_RETRY")
+
+        p0 = await self.cli("pre-turn")
+        safe_key = "".join(
+            ch if (ch.isalnum() or ch in "_-" or "\u4e00" <= ch <= "\u9fa5") else "_"
+            for ch in p0["storyKey"]
+        )
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        empty_input_turn = {
+            "turnId": "t-empty",
+            "index": 1,
+            "userMessage": "",
+            "narrative": "无用户输入楼层",
+            "statData": {"hp": 90},
+            "statDataReplaced": True,
+        }
+        story_file.write_text(json.dumps(empty_input_turn, ensure_ascii=False) + "\n", encoding="utf-8")
+        empty_prep = await self.cli_stdin("prepare-retry", {})
+        self.assertFalse(empty_prep["ok"])
+        self.assertEqual(empty_prep["code"], "EMPTY_LAST_INPUT")
+        self.assertEqual(len(story_file.read_text(encoding="utf-8").splitlines()), 1)
+
+        seeded_turns = [
+            {
+                "turnId": "t-101",
+                "index": 1,
+                "createdAt": "2026-12-26T01:00:00.000Z",
+                "userMessage": "进入石室",
+                "narrative": "石室第一楼\n<options>\n<option>1. [潜行]：悄悄潜入储油间</option>\n</options>",
+                "statData": {"hp": 95, "keys": 1},
+                "statDataReplaced": True,
+            },
+            {
+                "turnId": "t-102",
+                "index": 2,
+                "createdAt": "2026-12-26T01:05:00.000Z",
+                "userMessage": "1\n【已选行动】悄悄潜入储油间\n\n[微信端排版提示｜系统附注：保持简洁]",
+                "narrative": "石室第二楼\n<options>\n<option>1. [开箱]：撬开木箱</option>\n</options>",
+                "statData": {"hp": 72, "keys": 0},
+                "statDataReplaced": True,
+            },
+        ]
+        story_file.write_text(
+            "\n".join(json.dumps(t, ensure_ascii=False) for t in seeded_turns) + "\n",
+            encoding="utf-8",
+        )
+
+        # P0 regression: when RP is disabled, prepare-retry MUST return RP_DISABLED and leave turns untouched
+        await self.cli("rp-off")
+        disabled_prep = await self.cli_stdin("prepare-retry", {})
+        self.assertFalse(disabled_prep["ok"])
+        self.assertEqual(disabled_prep["code"], "RP_DISABLED")
+        self.assertEqual(len(story_file.read_text(encoding="utf-8").splitlines()), 2)
+        await self.cli("rp-on")
+
+        # 1) No-arg prepare-retry unwraps action text and pops turn #2
+        prep = await self.cli_stdin("prepare-retry", {})
+        self.assertTrue(prep["ok"], prep)
+        self.assertEqual(prep["effectiveUserInput"], "悄悄潜入储油间")
+        self.assertEqual(prep["expectedTurnCount"], 1)
+        self.assertEqual(prep["removedTurn"]["turnId"], "t-102")
+        self.assertEqual(prep["removedTurn"]["createdAt"], "2026-12-26T01:05:00.000Z")
+        sess_mid = json.loads((self.data / "sessions" / "default.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess_mid["statData"], {"hp": 95, "keys": 1})
+        self.assertEqual(sess_mid["turnCount"], 1)
+
+        # 2) restore-retry-turn with empty previousSession={} (P2 regression) still rebuilds session cleanly
+        restored_empty_sess = await self.cli_stdin(
+            "restore-retry-turn",
+            {
+                "storyKey": prep["storyKey"],
+                "expectedCardId": prep["expectedCardId"],
+                "expectedTurnCount": prep["expectedTurnCount"],
+                "removedTurn": prep["removedTurn"],
+                "previousSession": {},
+            },
+        )
+        self.assertTrue(restored_empty_sess["ok"], restored_empty_sess)
+        disk_turns = [json.loads(line) for line in story_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(disk_turns), 2)
+        self.assertEqual(disk_turns[1]["turnId"], "t-102")
+        self.assertEqual(disk_turns[1]["createdAt"], "2026-12-26T01:05:00.000Z")
+        self.assertEqual(disk_turns[1]["statData"], {"hp": 72, "keys": 0})
+        sess_rebuilt = json.loads((self.data / "sessions" / "default.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess_rebuilt["statData"], {"hp": 72, "keys": 0})
+        self.assertEqual(sess_rebuilt["turnCount"], 2)
+        self.assertEqual(sess_rebuilt["latestOptions"], [{"label": "开箱", "category": "开箱", "text": "撬开木箱"}])
+        self.assertEqual((await self.cli("pre-turn"))["latestOptions"], ["[开箱]：撬开木箱"])
+
+        # 3) Override prepare-retry + STALE_RESTORE when switching card mid-flight
+        prep_override = await self.cli_stdin("prepare-retry", {"overrideInput": "  改词：直接举火把推门  "})
+        self.assertTrue(prep_override["ok"], prep_override)
+        self.assertEqual(prep_override["effectiveUserInput"], "改词：直接举火把推门")
+
+        card2 = self.root / "second-card.json"
+        card2.write_text('{"spec":"chara_card_v2","data":{"name":"第二角色","description":"测试","first_mes":"你好"}}', encoding="utf-8")
+        await self.cli("import-card", "--file", str(card2), "--name", "second-card.json", "--kind", "file")
+        stale = await self.cli_stdin(
+            "restore-retry-turn",
+            {
+                "storyKey": prep_override["storyKey"],
+                "expectedCardId": prep_override["expectedCardId"],
+                "expectedTurnCount": prep_override["expectedTurnCount"],
+                "removedTurn": prep_override["removedTurn"],
+                "previousSession": prep_override["previousSession"],
+            },
+        )
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["code"], "STALE_RESTORE")
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,20 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.26.0] - 2026-12-26
+
+### Added
+
+- **酒馆 RP 多步撤回 `/rollback [N]` 与无损原话/改词重刷 `/retry [新内容]`（别名 `/reroll`）**：
+  - `wechatbridge/tavern_bridge_cli.mjs`：原生接管 `/rollback [N]`（支持 `1`~`50` 正整数步数校验、`N > turns.length` 防手滑清空保护、末楼 MVU `statData`/`statsSnapshot`/`latestOptions` 精确回退、撤至 `#0` 楼重跑世界书与开场白 `[initvar]`，并自动剥离 `1\n【已选行动】...` 包装展示原输入参考）；新增 `prepare-retry` 与 `restore-retry-turn` 协议命令（支持 `RP_DISABLED`/`NO_ACTIVE_CARD`/`NO_TURN_TO_RETRY`/`EMPTY_LAST_INPUT` 前置校验、快捷数字行动解包、字节级无损楼层写回及切卡/切槽/并发楼层变更 `STALE_RESTORE` 防串卡保护）；`assemble-direct-messages` 与 `commit-direct-turn` 补齐 `expectedTurnCount` 与 `expectedCardId` 并发一致性校验。
+  - `wechatbridge/tavern_rp.py` & `wechatbridge/slash_meta.py` & `wechatbridge/message_flow.py` & `wechatbridge/rp_direct.py`：新增 `/retry [新内容]`（别名 `/reroll`）闭环，运行于 `_serial_worker` / `_active_run` 执行槽位以原生支持 `/stop` 即时中断与多气泡严格保序；`prepare-retry` 与 `restore-retry-turn` 全程采用独立任务 + 循环 `asyncio.shield` 防二次取消撕裂，在 LLM 报错、`EMPTY_REPLY` 或 `/stop` 取消时 100% 自动无损恢复原楼层；`agy` 引擎内置前置 + 还原后双重 `is_dangerous` 高危指令安全门控，非 RP 模式下安全拦截 `/retry`。
+
+### Fixed
+
+- **酒馆 RP 选项 emoji 前置数字序号重复清洗修复**：
+  - `wechatbridge/tavern_bridge_cli.mjs`：`parseRawOptionLine` 与 `sanitizeWeChatOptionEntry` 支持识别并剥离「emoji 在数字序号之前」前缀（如 `😏 1. [先探储油间]：...`），保留前导 emoji 与动作标签，消除微信渲染卡片中 `1. 😏 1.` 重复序号。
+  - `tests/test_tavern_rp.py` & `tests/test_rp_direct.py`：补齐单步/多步 `/rollback`、`/retry` 原话解包与改词重刷、报错与 `/stop` 取消无损恢复、跨卡 `STALE_RESTORE`/`STALE_TURN`、`agy` 危险指令门控及 `😏 1.` 选项清洗回归单测。
+
 ## [1.25.1] - 2026-12-25
 
 ### Fixed
