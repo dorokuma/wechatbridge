@@ -596,8 +596,9 @@ class TavernGateTests(TavernFixture, unittest.IsolatedAsyncioTestCase):
                 prompt_arg = cmd_args[cmd_args.index("-p") + 1]
                 if expect_guide:
                     self.assertIn("方案A轻小说/剧本分层风", prompt_arg)
-                    self.assertIn("1200~1800 字", prompt_arg)
-                    self.assertIn("<status>", prompt_arg)
+                    self.assertIn("500 字左右（400~600 字）", prompt_arg)
+                    self.assertNotIn("1200~1800 字", prompt_arg)
+                    self.assertIn("不要输出 <status>...</status>", prompt_arg)
                     self.assertIn("严禁使用 #/##/###", prompt_arg)
                 else:
                     self.assertEqual(prompt_arg, "推开门")
@@ -1789,7 +1790,9 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertIn("---", txt)
         self.assertIn("```html\n", txt)
         self.assertNotIn("**keep-literal**", txt)
-        self.assertIn("> **状态** · 时辰 `子时` · 地点 `大堂` · 情绪 `平和`", txt)
+        self.assertNotIn("> **状态**", txt)
+        self.assertNotIn("📋 **状态速览**", txt)
+        self.assertNotIn("**实时状态**", txt)
         self.assertIn("**可选行动**", txt)
         self.assertIn("1. **[落座]** 坐到吧台前", txt)
         self.assertIn("> **本轮摘要**", txt)
@@ -1843,26 +1846,25 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
 
         post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
         msgs = post["formattedMessages"]
-        self.assertEqual(len(msgs), 2)
-        b1, b2 = msgs
+        self.assertEqual(len(msgs), 1)
+        b1 = msgs[0]
         self.assertIn("✦ **星辰老板** · `#1`", b1)
         self.assertIn("大堂的壁炉噼啪作响", b1)
-        self.assertNotIn("<status>", b1)
-        self.assertNotIn("basic_info", b1)
+        for leaked in (
+            "<status>",
+            "</status>",
+            "basic_info",
+            "📋 **状态速览**",
+            "**实时状态**",
+            "深秋清晨 07:50",
+            "野猪旅馆大堂",
+            "退伍边防军官",
+            "custom_mood",
+            "YOUR_IMAGE_URL",
+        ):
+            self.assertNotIn(leaked, b1)
 
-        self.assertTrue(b2.startswith("📋 **状态速览**"))
-        self.assertIn("- `深秋清晨 07:50` · `野猪旅馆大堂`", b2)
-        self.assertIn("- **身份**：退伍边防军官", b2)
-        self.assertIn("- **近况**：初到橡木镇", b2)
-        self.assertIn("- **关键持有**：半旧皮甲 · 骑兵宽剑", b2)
-        self.assertIn("- **custom_mood**：警觉 · 冷静", b2)
-        self.assertIn("> 发送 `/state` 查看完整状态", b2)
-        for hidden in ("基础剑术", "手弩射击", "呼吸略显急促", "野猪旅馆口头周租约定"):
-            self.assertNotIn(hidden, b2)
-        for noise in ("YOUR_IMAGE_URL", "cdn.example.com", "portrait.webp", "无（男性）", "无异状", "完好无异感", "empty_section"):
-            self.assertNotIn(noise, b2)
-
-        # /state returns full status card with hidden fields restored.
+        # /state still parses full status card on demand with noise filtered out.
         full_state = await self.cli("slash", "--text", "/state")
         self.assertTrue(full_state["handled"])
         st_text = full_state["replyText"]
@@ -1875,6 +1877,8 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         self.assertIn("- **身体状态**：呼吸略显急促", st_text)
         self.assertIn("- **契约**：无（仅有野猪旅馆口头周租约定）", st_text)
         self.assertIn("- **custom_mood**：警觉 · 冷静", st_text)
+        for noise in ("YOUR_IMAGE_URL", "cdn.example.com", "portrait.webp", "无（男性）", "无异状", "完好无异感", "empty_section"):
+            self.assertNotIn(noise, st_text)
         for bubble in msgs:
             self.assertIsNone(re.search(r"(?m)^#{1,6}\s", bubble))
             self.assertIsNone(re.search(r"(?m)^\|.*\|$", bubble))
@@ -1915,19 +1919,24 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         (self.data / "stories" / (safe_key + ".jsonl")).write_text(json.dumps(turn, ensure_ascii=False) + "\n", encoding="utf-8")
         post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
         msgs = post["formattedMessages"]
-        self.assertEqual(len(msgs), 2)
-        b1, b2 = msgs
+        self.assertEqual(len(msgs), 1)
+        b1 = msgs[0]
         self.assertIn("雾气漫过石阶", b1)
-        self.assertNotIn("status_bar", b1)
-        self.assertTrue(b2.startswith("📋 **状态速览**"))
-        self.assertIn("- 当前状态", b2)
-        self.assertIn("- 体力：80/100", b2)
-        self.assertIn("- 理智：稳定", b2)
-        self.assertNotIn("无异状", b2)
-        self.assertIsNone(re.search(r"(?m)^#{1,6}\s", b2))
-        self.assertIsNone(re.search(r"<[a-zA-Z][^>]*>", b2))
+        for leaked in ("status_bar", "📋 **状态速览**", "**实时状态**", "当前状态", "体力：80/100", "理智：稳定", "<div>"):
+            self.assertNotIn(leaked, b1)
         last = await self.cli("slash", "--text", "/last")
         self.assertEqual(last["formattedMessages"], msgs)
+
+        full = await self.cli("slash", "--text", "/state")
+        self.assertTrue(full["handled"])
+        st_text = full["replyText"]
+        self.assertTrue(st_text.startswith("📋 **完整状态栏**"))
+        self.assertIn("- 当前状态", st_text)
+        self.assertIn("- 体力：80/100", st_text)
+        self.assertIn("- 理智：稳定", st_text)
+        self.assertNotIn("无异状", st_text)
+        self.assertIsNone(re.search(r"(?m)^#{1,6}\s", st_text))
+        self.assertIsNone(re.search(r"<[a-zA-Z][^>]*>", st_text))
 
     async def test_style_a_layout_guide_prompt_and_length_constraints(self):
         await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
@@ -1935,9 +1944,11 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         guide = p.get("layoutGuide", "")
         self.assertEqual(guide, tavern_rp.WECHAT_RP_LAYOUT_GUIDE)
         for token in (
-            "方案A轻小说/剧本分层风",
-            "1200~1800 字",
-            "2000 字气泡",
+            "方案A轻小说/剧本分层风（最高优先级输出约束）",
+            "500 字左右（400~600 字）",
+            "1000 字以上字数要求，一律以本条 500 字约束为准",
+            "禁输出状态栏（最高优先级）",
+            "不要输出 <status>...</status>、<status_bar>...</status_bar> 或任何状态栏块",
             "▸ `时间 · 地点`",
             "主线黑字",
             "**加粗**",
@@ -1949,13 +1960,14 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
             "禁用 Markdown 表格",
             "禁用 HTML 标签",
             "引用块内不嵌围栏代码块",
-            "<status>",
             "排版示范：",
             "▸ `深秋清晨 · 橡木镇酒馆`",
             "> 炉火劈啪作响",
             "“老板，这东西你从哪儿收来的？”",
         ):
             self.assertIn(token, guide)
+        for obsolete in ("1200~1800 字", "2000 字气泡", "每轮剧情与 <status> 之后"):
+            self.assertNotIn(obsolete, guide)
 
     async def test_enhance_narrative_breathing_lossless_and_markdown_safe(self):
         import re
@@ -2054,13 +2066,14 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
 
         post1 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
         msgs1 = post1["formattedMessages"]
-        self.assertEqual(len(msgs1), 2)
+        self.assertEqual(len(msgs1), 1)
         self.assertIn("橡木镇酒馆", msgs1[0])
         self.assertIn("镇口石桥", msgs1[0])
         self.assertIn("---", msgs1[0])
-        self.assertTrue(msgs1[1].startswith("📋 **状态速览**"))
+        for leaked in ("<status>", "basic_info", "准备出发", "骑兵宽剑", "📋 **状态速览**"):
+            self.assertNotIn(leaked, msgs1[0])
 
-        # Case 2: primary prose > 1900 chars with --- splits by scene into multiple primary bubbles + tail status bubble,
+        # Case 2: primary prose > 1900 chars with --- splits by scene into multiple primary bubbles (status silently stripped),
         # while a --- inside a fenced code block is never treated as a scene divider.
         scene1 = "▸ `第一幕 · 酒馆暗室`\n\n" + "暗室里的油灯微微晃动，墙壁上挂着泛黄的北境地形图，木桌上摊开着几封尚未拆封的密信。" * 24
         scene2 = (
@@ -2079,14 +2092,15 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
 
         post2 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "1", "--before-turn-id", "sc-1")
         msgs2 = post2["formattedMessages"]
-        self.assertEqual(len(msgs2), 4)
+        self.assertEqual(len(msgs2), 3)
         self.assertIn("第一幕 · 酒馆暗室", msgs2[0])
         self.assertIn("第二幕 · 密道机关", msgs2[1])
         self.assertIn("```text\n密文上段\n---\n密文下段\n```", msgs2[1])
         self.assertIn("第三幕 · 镇外松林", msgs2[2])
-        self.assertTrue(msgs2[3].startswith("📋 **状态速览**"))
-        for primary_bubble in msgs2[:-1]:
+        for primary_bubble in msgs2:
             self.assertLessEqual(len(primary_bubble), 1900)
+            for leaked in ("<status>", "basic_info", "准备出发", "骑兵宽剑", "📋 **状态速览**"):
+                self.assertNotIn(leaked, primary_bubble)
 
         last = await self.cli("slash", "--text", "/last")
         self.assertEqual(last["formattedMessages"], msgs2)
@@ -2115,29 +2129,28 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         story_file.write_text(json.dumps(t1, ensure_ascii=False) + "\n", encoding="utf-8")
         post1 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
         msgs1 = post1["formattedMessages"]
-        self.assertEqual(len(msgs1), 2)
-        body1, card1 = msgs1[0], msgs1[1]
+        self.assertEqual(len(msgs1), 1)
+        body1 = msgs1[0]
 
         # quoteLines keeps inline ``` text intact inside blockquote
         self.assertIn("> 行内含 ```关键代码``` 文本不能丢", body1)
         # CommonMark spacing around CJK punctuation adjacent to ** and *
         self.assertIn("她低声喊道 **“停下！”** 随后快步转身", body1)
         self.assertIn("又说 *（别出声）* 继续前行", body1)
-        # ~~~ fenced block completely preserved
+        # ~~~ fenced block completely preserved while outside <status> is silently stripped
         self.assertIn("~~~markdown\n# 围栏内标题\n<b>保留标签</b>\n<status>{basic_info|假的|假的}</status>\n---\n~~~", body1)
-        # basic_info empty slot does not shift location into time or recent into identity
-        self.assertTrue(card1.startswith("📋 **状态速览**"))
-        self.assertIn("- `橡木镇酒馆`", card1)
-        self.assertIn("**近况**：准备出发", card1)
-        self.assertNotIn("**身份**：准备出发", card1)
+        for leaked in ("橡木镇酒馆", "准备出发", "{红药水}x2", "生命 < 50", "📋 **状态速览**"):
+            self.assertNotIn(leaked, body1)
+        # Explicit /state still preserves empty slot alignment, nested braces & angle brackets
         full_state_1 = await self.cli("slash", "--text", "/state")
         self.assertIn("**地点**：`橡木镇酒馆`", full_state_1["replyText"])
         self.assertNotIn("**时间**：`橡木镇酒馆`", full_state_1["replyText"])
-        # nested braces & angle brackets & mixed plain lines preserved
-        self.assertIn("{红药水}x2", card1)
-        self.assertIn("生命 < 50 且 魔力 > 10", card1)
+        self.assertIn("**近况**：准备出发", full_state_1["replyText"])
+        self.assertNotIn("**身份**：准备出发", full_state_1["replyText"])
+        self.assertIn("{红药水}x2", full_state_1["replyText"])
+        self.assertIn("生命 < 50 且 魔力 > 10", full_state_1["replyText"])
 
-        # 2. Unclosed <status> tail fallback
+        # 2. Unclosed <status> tail fallback is silently stripped from per-turn output
         narrative_2 = "夜色渐深，她推开木门走入风雪之中。\n\n<status>{basic_info|子夜|北门哨塔|斥候|潜伏观察}"
         t2 = {"turnId": "h-2", "index": 2, "narrative": narrative_2}
         story_file.write_text(
@@ -2145,9 +2158,9 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
             encoding="utf-8",
         )
         post2 = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "1", "--before-turn-id", "h-1")
-        self.assertEqual(len(post2["formattedMessages"]), 2)
-        self.assertNotIn("<status>", post2["formattedMessages"][0])
-        self.assertIn("北门哨塔", post2["formattedMessages"][1])
+        self.assertEqual(len(post2["formattedMessages"]), 1)
+        for leaked in ("<status>", "basic_info", "北门哨塔", "潜伏观察", "📋 **状态速览**"):
+            self.assertNotIn(leaked, post2["formattedMessages"][0])
 
         # 3. customStatusCard never leaks <thinking> draft status, and respects includeStats:false
         narrative_3 = (
@@ -2278,31 +2291,22 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
 
         post = await self.cli("post-turn", "--story-key", p["storyKey"], "--before-count", "0", "--before-turn-id", "")
         msgs = post["formattedMessages"]
-        self.assertEqual(len(msgs), 2)
-        body, card = msgs
+        self.assertEqual(len(msgs), 1)
+        body = msgs[0]
 
-        self.assertNotIn("<status>", body)
-        self.assertTrue(card.startswith("📋 **状态速览**"))
-        self.assertIn("- `深秋夜 22:15` · `橡木镇酒馆二楼`", card)
-        self.assertIn("- **身份**：北境斥候队长", card)
-        self.assertIn("- **近况**：", card)
-        self.assertIn("- **关键持有**：", card)
-        self.assertIn("- **契约**：", card)
-        self.assertIn("> 发送 `/state` 查看完整状态", card)
-        for hidden in ("潜行追踪", "近身格斗", "左肩轻微擦伤", "体力 82/100", "内衬防刺铁片", "化名行商", "身穿：", "随身："):
-            self.assertNotIn(hidden, card)
-        for line in card.splitlines():
-            if line.startswith("- **近况**："):
-                val = line.split("：", 1)[1]
-                self.assertLessEqual(len(val), 60)
-                self.assertTrue(val.endswith("…"))
-            elif line.startswith("- **关键持有**："):
-                val = line.split("：", 1)[1]
-                self.assertLessEqual(len(val), 70)
-                self.assertTrue(val.endswith("…"))
-            elif line.startswith("- **契约**："):
-                val = line.split("：", 1)[1]
-                self.assertLessEqual(len(val), 60)
+        self.assertIn("雨点敲打在酒馆木窗上", body)
+        for leaked in (
+            "<status>",
+            "</status>",
+            "basic_info",
+            "📋 **状态速览**",
+            "**实时状态**",
+            "深秋夜 22:15",
+            "北境斥候队长",
+            "潜行追踪",
+            "发送 `/state` 查看完整状态",
+        ):
+            self.assertNotIn(leaked, body)
 
         last = await self.cli("slash", "--text", "/last")
         self.assertEqual(last["formattedMessages"], msgs)
@@ -2357,11 +2361,25 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         body, card = msgs
 
         self.assertIn("她轻轻推开柜台旁的暗门", body)
-        for leaked in ("<options>", "</options>", "按住柜台逼问老板黑匣来历", "装作闲聊套出卖家的去向", "可选行动"):
+        for leaked in (
+            "<options>",
+            "</options>",
+            "按住柜台逼问老板黑匣来历",
+            "装作闲聊套出卖家的去向",
+            "可选行动",
+            "<status>",
+            "</status>",
+            "basic_info",
+            "酒馆暗室",
+            "发现密道",
+            "📋 **状态速览**",
+            "**实时状态**",
+        ):
             self.assertNotIn(leaked, body)
 
-        self.assertIn("📋 **状态速览**", card)
-        self.assertIn("**可选行动**（回复数字或直接输入）", card)
+        for no_status in ("📋 **状态速览**", "**实时状态**", "> **状态**", "basic_info", "酒馆暗室", "发现密道"):
+            self.assertNotIn(no_status, card)
+        self.assertTrue(card.startswith("**可选行动**（回复数字或直接输入）"))
         self.assertIn("1. **[追问]** 按住柜台逼问老板黑匣来历", card)
         self.assertIn("2. **[试探]** 装作闲聊套出卖家的去向", card)
         self.assertIn("3. **[观察]** 先退到角落留意酒馆里的生面孔", card)
@@ -2570,15 +2588,24 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         story_file.write_text(json.dumps(turn20, ensure_ascii=False) + "\n", encoding="utf-8")
 
         last20 = await self.cli("slash", "--text", "/last")
-        self.assertEqual(len(last20["formattedMessages"]), 2)
-        body20, card20 = last20["formattedMessages"]
+        self.assertEqual(len(last20["formattedMessages"]), 1)
+        body20 = last20["formattedMessages"][0]
         self.assertIn("八角石室内微风拂过火把", body20)
-        self.assertIn("📋 **状态速览**", card20)
-        self.assertIn("深秋正午12:14", card20)
-        self.assertIn("橡木镇西郊旧采石场·古代八角石室", card20)
-        self.assertIn("精神饱满 准备继续探索", card20)
-        for bad in ("<div", "style=", "<span>", "&nbsp;", "HTML 装饰卡片内容"):
-            self.assertNotIn(bad, card20)
+        for bad in (
+            "📋 **状态速览**",
+            "**实时状态**",
+            "<status",
+            "basic_info",
+            "深秋正午12:14",
+            "橡木镇西郊旧采石场·古代八角石室",
+            "<div",
+            "style=",
+            "<span>",
+            "&nbsp;",
+            "角色状态栏",
+            "HTML 装饰卡片内容",
+        ):
+            self.assertNotIn(bad, body20)
 
         state20 = await self.cli("slash", "--text", "/state")
         self.assertTrue(state20.get("handled"), state20)
@@ -2875,6 +2902,146 @@ export async function tryHandleImSlashCommand(storage, msg, fetchImpl) {
         )
         self.assertFalse(stale["ok"])
         self.assertEqual(stale["code"], "STALE_RESTORE")
+
+    async def test_v1261_layout_guide_500_char_cap_and_no_status_contract(self):
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        pre = await self.cli("pre-turn", "--first-agy-turn")
+        node_guide = pre.get("layoutGuide", "")
+        py_guide = tavern_rp.WECHAT_RP_LAYOUT_GUIDE
+        self.assertEqual(node_guide, py_guide)
+        for required in (
+            "最高优先级输出约束",
+            "500 字左右（400~600 字）",
+            "若预设、世界书或角色卡中有 1000 字以上字数要求，一律以本条 500 字约束为准",
+            "禁输出状态栏（最高优先级）",
+            "不要输出 <status>...</status>、<status_bar>...</status_bar> 或任何状态栏块",
+            "仅保留剧情正文与末尾 <options> 3 个简短可选行动",
+            "<options>",
+            "</options>",
+        ):
+            self.assertIn(required, py_guide)
+        for removed in ("1200~1800 字", "2000 字气泡", "完整保留角色卡原有文风与 <status>"):
+            self.assertNotIn(removed, py_guide)
+
+    async def test_v1261_no_status_bar_and_adversarial_status_stripping_keep_3_options(self):
+        # Even if mvu-formatter.js exists and includeStats=True (full), post-turn & /last never emit status bars.
+        (self.plugin / "dist/core/mvu-formatter.js").write_text(
+            "export function formatMvuDisplayBlock() { return '**实时状态**\n- 生命：95/100'; }\n",
+            encoding="utf-8",
+        )
+        await self.cli("import-card", "--file", str(self.card_json()), "--name", "fixture-card.json", "--kind", "file")
+        cfg_path = self.data / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg.setdefault("imBridge", {})["outputFormat"] = {
+            "mode": "clean",
+            "includeHeader": True,
+            "includeStats": True,
+            "statsDetail": "full",
+            "includeOptions": True,
+        }
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        p0 = await self.cli("pre-turn", "--first-agy-turn")
+        safe_key = "".join(
+            ch if (ch.isalnum() or ch in "_-" or "\u4e00" <= ch <= "\u9fa5") else "_"
+            for ch in p0["storyKey"]
+        )
+        story_file = self.data / "stories" / (safe_key + ".jsonl")
+
+        # Case A: cross-tag <status>...</status_bar>, bare extended pipe {quest_info|...}, MVU statData, statsSnapshot + 3 options
+        turn_a = {
+            "turnId": "v1261-a",
+            "index": 1,
+            "statData": {"hp": 95, "gold": 30},
+            "statsSnapshot": {"timeOfDay": "清晨", "location": "橡木镇酒馆", "mood": "警觉"},
+            "narrative": (
+                "<status>{basic_info|YOUR_IMAGE_URL|深秋清晨|橡木镇酒馆|斥候|探查情报}</status_bar>\n\n"
+                "她推开木门走近柜台，指尖轻轻叩在橡木台面上。\n"
+                "“老板，昨晚那只黑匣是谁留下的？”\n\n"
+                "{quest_info|主线任务|追查灰斗篷旅人}{relation_info|酒馆老板|试探}\n"
+                "<status>{basic_info|截断未闭合尾部|北门哨塔|潜伏}\n"
+                "<options>\n"
+                "1. [追问]：按住柜台逼问老板黑匣来历\n"
+                "2. [试探]：装作闲聊套出卖家的去向\n"
+                "3. [观察]：先退到角落留意酒馆里的生面孔\n"
+                "</options>"
+            ),
+        }
+        story_file.write_text(json.dumps(turn_a, ensure_ascii=False) + "\n", encoding="utf-8")
+        post_a = await self.cli("post-turn", "--story-key", p0["storyKey"], "--before-count", "0", "--before-turn-id", "")
+        self.assertEqual(len(post_a["formattedMessages"]), 2)
+        body_a, card_a = post_a["formattedMessages"]
+        self.assertIn("她推开木门走近柜台", body_a)
+        self.assertIn("“老板，昨晚那只黑匣是谁留下的？”", body_a)
+        for leaked in (
+            "📋 **状态速览**",
+            "**实时状态**",
+            "> **状态**",
+            "<status",
+            "status_bar",
+            "basic_info",
+            "quest_info",
+            "relation_info",
+            "探查情报",
+            "追查灰斗篷旅人",
+            "截断未闭合尾部",
+            "北门哨塔",
+        ):
+            self.assertNotIn(leaked, body_a)
+            self.assertNotIn(leaked, card_a)
+        self.assertTrue(card_a.startswith("**可选行动**（回复数字或直接输入）"))
+        self.assertIn("1. **[追问]** 按住柜台逼问老板黑匣来历", card_a)
+        self.assertIn("2. **[试探]** 装作闲聊套出卖家的去向", card_a)
+        self.assertIn("3. **[观察]** 先退到角落留意酒馆里的生面孔", card_a)
+        last_a = await self.cli("slash", "--text", "/last")
+        self.assertEqual(last_a["formattedMessages"], post_a["formattedMessages"])
+
+        # Case B: nested outer prose container (<div class="mes-wrap"> & <div class="novel-body">) with embedded HTML status widgets
+        nested_display = (
+            '<div class="novel-body" style="line-height:1.8">'
+            "<p>时间：深秋清晨 | 地点：橡木镇酒馆</p>"
+            "<p>老板低声答道：“……折合金币：三十枚。”她心中记下目标：追查灰斗篷旅人。</p>"
+            '<div class="rp_status_card"><p>Lv.5 斥候 / 30G</p></div>'
+            '<article class="charStatusCard">HP 95 / MP 50</article>'
+            '<div style="border:1px solid #ccc"><h3>角色状态栏</h3>'
+            "<p>时间：清晨 | 地点：酒馆 | 生命：95</p>"
+            "<p>人物心声：“哼，这个不知天高地厚的外乡人，居然敢在我的酒馆里打听黑匣的下落……”</p>"
+            "</div>"
+            "</div>"
+            "<options>\n"
+            "1. [追问]：继续追问灰斗篷的去向\n"
+            "2. [付钱]：拍下银币买下情报\n"
+            "3. [离开]：起身离开酒馆跟上脚印\n"
+            "</options>"
+        )
+        turn_b = {
+            "turnId": "v1261-b",
+            "index": 2,
+            "narrative": nested_display,
+            "displayNarrative": nested_display,
+        }
+        story_file.write_text(json.dumps(turn_b, ensure_ascii=False) + "\n", encoding="utf-8")
+        last_b = await self.cli("slash", "--text", "/last")
+        self.assertEqual(len(last_b["formattedMessages"]), 2)
+        body_b, card_b = last_b["formattedMessages"]
+        self.assertIn("老板低声答道：“……折合金币：三十枚。”", body_b)
+        self.assertIn("她心中记下目标：追查灰斗篷旅人。", body_b)
+        for leaked in (
+            "Lv.5 斥候",
+            "HP 95 / MP 50",
+            "角色状态栏",
+            "不知天高地厚的外乡人",
+            "<div",
+            "<article",
+            "📋 **状态速览**",
+            "**实时状态**",
+        ):
+            self.assertNotIn(leaked, body_b)
+            self.assertNotIn(leaked, card_b)
+        self.assertIn("1. **[追问]** 继续追问灰斗篷的去向", card_b)
+        self.assertIn("2. **[付钱]** 拍下银币买下情报", card_b)
+        self.assertIn("3. **[离开]** 起身离开酒馆跟上脚印", card_b)
+
 
 if __name__ == "__main__":
     unittest.main()

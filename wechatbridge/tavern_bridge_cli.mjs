@@ -23,20 +23,32 @@ const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 const STYLE_OR_SCRIPT_RE = /<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const DETAILS_BLOCK_RE = /<details\b[^>]*>[\s\S]*?<\/details>/gi;
 const UPDATE_BLOCK_RE = /<update(?:variable)?>[\s\S]*?<\/update(?:variable)?>/gi;
-const STATUS_TAG_RE = /<(status(?:_bar)?)\b[^>]*>([\s\S]*?)<\/\1>/gi;
-const UNCLOSED_STATUS_TAIL_RE = /<(status(?:_bar)?)\b[^>]*>([\s\S]+)$/i;
+const STATUS_TAG_RE = /<(status(?:[_-]?bar)?)\b[^>]*>([\s\S]*?)<\/status(?:[_-]?bar)?\s*>/gi;
+const UNCLOSED_STATUS_TAIL_RE = /<(status(?:[_-]?bar)?)\b[^>]*>([\s\S]*)$/i;
+const ORPHAN_STATUS_CLOSE_RE = /<\/status(?:[_-]?bar)?\s*>/gi;
+const STATUS_PLACEHOLDER_TAG_RE = /<StatusPlaceHolderImpl\b[^>]*>[\s\S]*?<\/StatusPlaceHolderImpl>|<StatusPlaceHolderImpl\b[^>]*\/?>/gi;
+const BARE_STATUS_PIPE_TAG_SOURCE = '\\{(?:[a-z][a-z0-9_]{1,24}_(?:info|status|state|bar|list|data))\\|';
+const BARE_STATUS_PIPE_START_RE = new RegExp(BARE_STATUS_PIPE_TAG_SOURCE, 'i');
+const HTML_STATUS_CONTAINER_FAST_RE = /<(?:div|section|aside|table|article|header|footer|fieldset|nav)\b/i;
+const HTML_STATUS_CONTAINER_TOKEN_RE = /<(\/?)(div|section|aside|table|article|header|footer|fieldset|nav)\b([^>]*)>/gi;
+const HTML_STATUS_ATTR_PAIR_RE = /(?<=^|[\s"'`;])(?:class|id|name|role|aria-label|data-[a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
+const HTML_STATUS_TITLE_RE = /(?:角色|人物|当前|实时|完整|个人|冒险者|主角|回合|世界|队伍)?\s*状态(?:栏|速览|面板|卡片|信息|概览|汇总)|\bstatus\s*(?:bar|panel|card|overview|summary|board)\b/i;
+const HTML_STATUS_FIELD_KEY_RE = /(?:时间|时辰|日期|地点|位置|当前位置|区域|身份|职业|等级|境界|冒险家等级|生命|生命值|体力|精力|耐力|魔力|法力|理智|精神|好感|好感度|关系|装备|外衫|内衬|内衣|服装|衣着|重要物品|道具|背包|技能|习得技能|身体状态|特殊状态|状态|近况|契约|任务|当前任务|主线|目标|金钱|金币|财富|负债|人物心声|心声|评语|评价|备注|\bhp|\bmp|\bsp|\blv|\blevel|\bgold|\blocation|\btime|\bmood|\boutfit|\baffection)\s*[：:|｜]/gi;
+const RESIDUAL_HTML_BLOCK_CLOSE_RE = /<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article|header|footer|aside|table|fieldset|legend|nav)>/gi;
+const RESIDUAL_KNOWN_HTML_TAG_RE = /<\/?(?:p|div|span|a|img|table|thead|tbody|tr|td|th|ul|ol|li|h[1-6]|blockquote|section|article|header|footer|aside|main|nav|fieldset|legend|dl|dt|dd|figure|figcaption|button|input|label|form|svg|path|iframe|hr|strong|em|b|i|u|s|del|code|pre|font|center|small|big|sub|sup)\b[^>]*\/?>/gi;
 const OPTION_TAG_RE = /<(wave_options|options?|choices?|actions?|branches?|suggestions?|action_options|next_actions|choice_list|user_options|player_options|story_options|prompt_options)\b[^>]*>([\s\S]*?)<\/\1>/gi;
 const UNCLOSED_OPTION_TAIL_RE = /<(wave_options|options?|choices?|actions?|branches?|suggestions?|action_options|next_actions|choice_list|user_options|player_options|story_options|prompt_options)\b[^>]*>([\s\S]+)$/i;
 const WECHAT_RP_LAYOUT_GUIDE = [
-  '[微信端排版提示｜方案A轻小说/剧本分层风（仅优化展示，不改角色卡规则）]',
-  '- 篇幅控制：单轮剧情正文控制在 1200~1800 字左右，饱满不敷衍，稳稳装进单个微信 2000 字气泡内。',
+  '[微信端排版提示｜方案A轻小说/剧本分层风（最高优先级输出约束）]',
+  '- 篇幅硬约束（最高优先级）：单轮剧情正文严格控制在 500 字左右（400~600 字）！聚焦当前动作与即时反应，推进一小步即停在玩家决策点，禁止水字数或跨阶段推进（若预设、世界书或角色卡中有 1000 字以上字数要求，一律以本条 500 字约束为准！）。',
+  '- 禁输出状态栏（最高优先级）：不要输出 <status>...</status>、<status_bar>...</status_bar> 或任何状态栏块（仅保留剧情正文与末尾 <options> 3 个简短可选行动）。',
   '- 视觉分层：',
   '  1. 场景/时间切镜顶行用胶囊：▸ `时间 · 地点`，后空一行再接正文。',
-  '  2. 动作与对话（主线黑字）：短段化（每段 ≤ 4 行 / ~120 字），人物对话尽量独立成段；仅核心动作爆点或情绪转折用 **加粗**（每段最多 1~2 处，避免中文全角标点紧贴 ** 或 * 导致无法闭合），低语/轻声可偶用 *斜体*；道具/招式/关键数值变动用 `胶囊`。',
+  '  2. 动作与对话（主线黑字）：短段化（每段 ≤ 4 行 / ~100 字），人物对话尽量独立成段；仅核心动作爆点或情绪转折用 **加粗**（每段最多 1~2 处，避免中文全角标点紧贴 ** 或 * 导致无法闭合），低语/轻声可偶用 *斜体*；道具/招式/关键数值变动用 `胶囊`。',
   '  3. 环境氛围、内心独白与旁白（降噪灰字层）：放入 `> ` 引用块。',
   '  4. 场景或节奏大转折用 `---` 分幕。',
-  '- 严格约束：严禁使用 #/##/### 标题语法、禁用 Markdown 表格、禁用 HTML 标签、引用块内不嵌围栏代码块；完整保留角色卡原有文风与 <status> 等自定义标签输出格式，但 <status> 字段尽量精炼，减少冗长括号解释与重复废话。',
-  '- 行动选项：每轮剧情与 <status> 之后，务必在末尾附带一个 <options>...</options> 块，给出 3 个不同方向的简短具体可选行动（每条 ≤ 28 字，格式 `1. [标签]：具体行动`，标签 2~4 字），供用户直接回复数字 1/2/3 或自由输入。',
+  '- 严格约束：严禁使用 #/##/### 标题语法、禁用 Markdown 表格、禁用 HTML 标签、引用块内不嵌围栏代码块；完整保留角色卡人设与原有文风。',
+  '- 行动选项：每轮剧情正文之后，务必在末尾附带一个 <options>...</options> 块，给出 3 个不同方向的简短具体可选行动（每条 ≤ 28 字，格式 `1. [标签]：具体行动`，标签 2~4 字），供用户直接回复数字 1/2/3 或自由输入。',
   '- 排版示范：',
   '▸ `深秋清晨 · 橡木镇酒馆`',
   '> 炉火劈啪作响，松木与麦芽酒的暖意混在晨雾里，门外的霜还没化透。',
@@ -267,14 +279,28 @@ function htmlEmphasisToMarkdown(rawText) {
 
 function cleanProseForWeChat(text, formatter, { stripHtml = true, stripCustom = true } = {}) {
   let out = String(text || '');
+  if (stripCustom) {
+    out = stripStatusBlocksForWeChat(out, { stripHtml: false });
+  }
   if (stripHtml) {
+    out = mapOutsideFencedCode(out, seg => stripHtmlStatusWidgets(seg.replace(STATUS_PLACEHOLDER_TAG_RE, '')));
     out = htmlEmphasisToMarkdown(out);
     if (typeof formatter?.stripHtmlWidgetsFromText === 'function') {
       out = mapOutsideFencedCode(out, seg => formatter.stripHtmlWidgetsFromText(seg), { preserveEdges: true });
     }
+    out = mapOutsideFencedCode(out, seg =>
+      seg
+        .replace(STATUS_PLACEHOLDER_TAG_RE, '')
+        .replace(RESIDUAL_HTML_BLOCK_CLOSE_RE, '\n')
+        .replace(RESIDUAL_KNOWN_HTML_TAG_RE, '')
+        .replace(/&nbsp;/gi, ' ')
+    );
   }
-  if (stripCustom && typeof formatter?.stripCustomXmlTags === 'function') {
-    out = mapOutsideFencedCode(out, seg => formatter.stripCustomXmlTags(seg), { preserveEdges: true });
+  if (stripCustom) {
+    if (typeof formatter?.stripCustomXmlTags === 'function') {
+      out = mapOutsideFencedCode(out, seg => formatter.stripCustomXmlTags(seg), { preserveEdges: true });
+    }
+    out = stripStatusBlocksForWeChat(out, { stripHtml: false });
   }
   return normalizeWhitespace(out);
 }
@@ -785,6 +811,277 @@ const EXACT_STATUS_NOISE = new Set([
   '完好', '完好无异感', '完好无损', '正常', '一切正常', '无特殊状态',
 ]);
 
+function stripBareStatusPipeChunks(segment) {
+  const input = String(segment || '');
+  if (!BARE_STATUS_PIPE_START_RE.test(input)) return input;
+  const startRe = new RegExp(BARE_STATUS_PIPE_TAG_SOURCE, 'gi');
+  let out = '';
+  let cursor = 0;
+  let match;
+  while ((match = startRe.exec(input)) !== null) {
+    const start = match.index;
+    if (start < cursor) continue;
+    out += input.slice(cursor, start);
+    let depth = 1;
+    let j = start + 1;
+    while (j < input.length && depth > 0) {
+      if (input[j] === '{') depth++;
+      else if (input[j] === '}') depth--;
+      j++;
+    }
+    cursor = j;
+    startRe.lastIndex = cursor;
+  }
+  out += input.slice(cursor);
+  return out;
+}
+
+function hasHtmlStatusAttr(attrs) {
+  const s = String(attrs || '');
+  if (!s) return false;
+  HTML_STATUS_ATTR_PAIR_RE.lastIndex = 0;
+  let m;
+  while ((m = HTML_STATUS_ATTR_PAIR_RE.exec(s)) !== null) {
+    const val = m[1] ?? m[2] ?? m[3] ?? '';
+    if (!val) continue;
+    const tokens = val
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+    if (
+      tokens.includes('status') ||
+      tokens.includes('statusbar') ||
+      tokens.includes('statbar') ||
+      tokens.includes('statcard') ||
+      tokens.includes('statpanel') ||
+      tokens.includes('statbox') ||
+      tokens.includes('statgrid')
+    ) {
+      return true;
+    }
+    for (let i = 0; i < tokens.length - 1; i++) {
+      if (
+        tokens[i] === 'stat' &&
+        ['bar', 'card', 'panel', 'box', 'widget', 'grid', 'block', 'info', 'table', 'view', 'wrap', 'wrapper'].includes(tokens[i + 1])
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function extractPlainFromHtml(html) {
+  return String(html || '')
+    .replace(HTML_COMMENT_RE, ' ')
+    .replace(STYLE_OR_SCRIPT_RE, ' ')
+    .replace(HTML_REAL_TAG_RE, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function classifyOwnHtmlStatusNode(
+  tag,
+  attrs,
+  ownHtml,
+  { removedAnyStatusChild = false, removedLeadingTitleChild = false } = {}
+) {
+  const attrStr = String(attrs || '');
+  const bodyStr = String(ownHtml || '');
+  if (hasHtmlStatusAttr(attrStr)) {
+    return { isStatus: true, isPureTitleHeader: false };
+  }
+
+  if (BARE_STATUS_PIPE_START_RE.test(bodyStr) || /<StatusPlaceHolderImpl\b/i.test(bodyStr)) {
+    const withoutPipes = stripBareStatusPipeChunks(bodyStr).replace(STATUS_PLACEHOLDER_TAG_RE, '');
+    if (!extractPlainFromHtml(withoutPipes)) {
+      return { isStatus: true, isPureTitleHeader: false };
+    }
+  }
+
+  const ownPlain = extractPlainFromHtml(bodyStr);
+  if (!ownPlain) {
+    if (removedAnyStatusChild) {
+      return { isStatus: true, isPureTitleHeader: false };
+    }
+    return { isStatus: false, isPureTitleHeader: false };
+  }
+
+  const isStyledOrSemanticContainer =
+    tag === 'table' ||
+    tag === 'aside' ||
+    tag === 'fieldset' ||
+    tag === 'footer' ||
+    tag === 'header' ||
+    /\b(?:style|class)\s*=/i.test(attrStr) ||
+    /<(?:table|style|h[1-6]|svg|progress|meter)\b/i.test(bodyStr);
+  if (!isStyledOrSemanticContainer) {
+    return { isStatus: false, isPureTitleHeader: false };
+  }
+
+  HTML_STATUS_FIELD_KEY_RE.lastIndex = 0;
+  const firstField = HTML_STATUS_FIELD_KEY_RE.exec(ownPlain);
+  const allFields = ownPlain.match(HTML_STATUS_FIELD_KEY_RE) || [];
+  const fieldCount = allFields.length;
+  const hasDialogueQuotes = /“[^“”]+”|「[^「」]+」/.test(ownPlain);
+  const sentenceEndCount = (ownPlain.match(/[。！？!?]/g) || []).length;
+
+  const titleMatch = HTML_STATUS_TITLE_RE.exec(ownPlain);
+  if (titleMatch && titleMatch.index <= 48) {
+    const restAfterTitle = (
+      ownPlain.slice(0, titleMatch.index) +
+      ownPlain.slice(titleMatch.index + titleMatch[0].length)
+    )
+      .replace(/[\s·•|｜\-—:：✦★☆【】\[\]()（）]+/g, '')
+      .trim();
+    const isPureTitle = restAfterTitle.length <= 12;
+    if (isPureTitle) {
+      return { isStatus: true, isPureTitleHeader: true };
+    }
+    if (fieldCount >= 1 && ownPlain.length <= 1200) {
+      return { isStatus: true, isPureTitleHeader: false };
+    }
+    if (ownPlain.length <= 320 && !hasDialogueQuotes && sentenceEndCount <= 2) {
+      return { isStatus: true, isPureTitleHeader: false };
+    }
+  }
+
+  if (removedLeadingTitleChild) {
+    if (fieldCount >= 1 && ownPlain.length <= 1200) {
+      return { isStatus: true, isPureTitleHeader: false };
+    }
+    if (ownPlain.length <= 320 && !hasDialogueQuotes && sentenceEndCount <= 1) {
+      return { isStatus: true, isPureTitleHeader: false };
+    }
+  }
+
+  if (
+    firstField &&
+    firstField.index <= 48 &&
+    fieldCount >= 3 &&
+    !hasDialogueQuotes &&
+    sentenceEndCount <= 2 &&
+    ownPlain.length <= Math.min(400, fieldCount * 45)
+  ) {
+    return { isStatus: true, isPureTitleHeader: false };
+  }
+
+  return { isStatus: false, isPureTitleHeader: false };
+}
+
+function stripHtmlStatusWidgets(segment) {
+  const input = String(segment || '');
+  if (!HTML_STATUS_CONTAINER_FAST_RE.test(input)) return input;
+
+  const root = { type: 'root', parts: [] };
+  const stack = [root];
+  let cursor = 0;
+  HTML_STATUS_CONTAINER_TOKEN_RE.lastIndex = 0;
+  let tok;
+  while ((tok = HTML_STATUS_CONTAINER_TOKEN_RE.exec(input)) !== null) {
+    const tokStart = tok.index;
+    const fullTok = tok[0];
+    const isClosing = tok[1] === '/';
+    const tag = tok[2].toLowerCase();
+    const attrs = tok[3] || '';
+    if (tokStart > cursor) {
+      stack[stack.length - 1].parts.push({ type: 'text', value: input.slice(cursor, tokStart) });
+    }
+    cursor = tokStart + fullTok.length;
+
+    if (!isClosing) {
+      const isSelfClosing = /\/\s*>$/.test(fullTok);
+      if (isSelfClosing) {
+        if (hasHtmlStatusAttr(attrs)) {
+          stack[stack.length - 1].parts.push({ type: 'text', value: '\n\n' });
+        } else {
+          stack[stack.length - 1].parts.push({ type: 'text', value: fullTok });
+        }
+      } else {
+        const node = { type: 'node', tag, attrs, openTag: fullTok, closeTag: '', parts: [] };
+        stack[stack.length - 1].parts.push(node);
+        stack.push(node);
+      }
+    } else {
+      let matchIdx = -1;
+      for (let k = stack.length - 1; k >= 1; k--) {
+        if (stack[k].tag === tag) {
+          matchIdx = k;
+          break;
+        }
+      }
+      if (matchIdx >= 1) {
+        while (stack.length - 1 > matchIdx) {
+          stack.pop();
+        }
+        const closedNode = stack.pop();
+        closedNode.closeTag = fullTok;
+      } else {
+        stack[stack.length - 1].parts.push({ type: 'text', value: fullTok });
+      }
+    }
+  }
+  if (cursor < input.length) {
+    stack[stack.length - 1].parts.push({ type: 'text', value: input.slice(cursor) });
+  }
+
+  const evalNode = node => {
+    let ownHtml = '';
+    let hasVisibleBefore = false;
+    let removedAnyStatusChild = false;
+    let removedLeadingTitleChild = false;
+
+    for (const part of node.parts) {
+      if (part.type === 'text') {
+        ownHtml += part.value;
+        if (!hasVisibleBefore && extractPlainFromHtml(part.value)) {
+          hasVisibleBefore = true;
+        }
+      } else {
+        const childRes = evalNode(part);
+        if (childRes.removed) {
+          removedAnyStatusChild = true;
+          if (!hasVisibleBefore && childRes.isPureTitleHeader) {
+            removedLeadingTitleChild = true;
+          }
+          ownHtml += '\n\n';
+        } else {
+          ownHtml += childRes.html;
+          if (!hasVisibleBefore && extractPlainFromHtml(childRes.html)) {
+            hasVisibleBefore = true;
+          }
+        }
+      }
+    }
+
+    if (node.type === 'root') {
+      return { removed: false, isPureTitleHeader: false, html: ownHtml };
+    }
+
+    const decision = classifyOwnHtmlStatusNode(node.tag, node.attrs, ownHtml, {
+      removedAnyStatusChild,
+      removedLeadingTitleChild,
+    });
+    if (decision.isStatus) {
+      return {
+        removed: true,
+        isPureTitleHeader: decision.isPureTitleHeader,
+        html: '\n\n',
+      };
+    }
+    return {
+      removed: false,
+      isPureTitleHeader: false,
+      html: `${node.openTag}${ownHtml}${node.closeTag}`,
+    };
+  };
+
+  return evalNode(root).html;
+}
+
 function extractCustomStatusBlocks(text) {
   const statusBlocks = [];
   const stripped = mapOutsideFencedCode(text, seg => {
@@ -793,15 +1090,32 @@ function extractCustomStatusBlocks(text) {
       if (cleaned) statusBlocks.push(cleaned);
       return '\n\n';
     });
-    // Fallback for truncated unclosed <status> / <status_bar> at the tail
+    // Fallback for truncated unclosed <status> / <status_bar> / <statusbar> at the tail
     out = out.replace(UNCLOSED_STATUS_TAIL_RE, (_full, _tag, inner) => {
-      const cleaned = String(inner || '').trim();
-      if (cleaned) statusBlocks.push(cleaned);
+      const withoutTrailingOptions = String(inner || '')
+        .replace(OPTION_TAG_RE, '')
+        .replace(UNCLOSED_OPTION_TAIL_RE, '')
+        .trim();
+      if (withoutTrailingOptions) statusBlocks.push(withoutTrailingOptions);
       return '\n\n';
     });
+    out = out
+      .replace(ORPHAN_STATUS_CLOSE_RE, '')
+      .replace(STATUS_PLACEHOLDER_TAG_RE, '');
     return out;
   });
   return { statusBlocks, stripped };
+}
+
+function stripStatusBlocksForWeChat(text, { stripHtml = true } = {}) {
+  const { stripped } = extractCustomStatusBlocks(String(text || ''));
+  return mapOutsideFencedCode(stripped, seg => {
+    let out = stripBareStatusPipeChunks(seg);
+    if (stripHtml !== false) {
+      out = stripHtmlStatusWidgets(out);
+    }
+    return out;
+  });
 }
 
 function isImagePlaceholder(value) {
@@ -1439,7 +1753,7 @@ async function loadTurnRenderDeps(ctx) {
   return { formatter, mvuFormatter, types: ctx.types };
 }
 
-function formatWeChatTurnMessages({ turn, charName, userName, format, formatter, mvuFormatter, types }) {
+function formatWeChatTurnMessages({ turn, charName, format, formatter, types }) {
   const defaults = typeof types?.createDefaultImOutputFormat === 'function'
     ? types.createDefaultImOutputFormat()
     : {
@@ -1454,8 +1768,10 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
         stripCustomTags: true,
       };
   const fmt = { ...defaults, ...(format || {}) };
-  const rawSource = String(turn.displayNarrative ?? turn.narrative ?? '').trim();
-  const narrativeSource = String(turn.narrative ?? turn.displayNarrative ?? '').trim();
+  const narrTrimmed = typeof turn.narrative === 'string' ? turn.narrative.trim() : '';
+  const dispTrimmed = typeof turn.displayNarrative === 'string' ? turn.displayNarrative.trim() : '';
+  const rawSource = dispTrimmed || narrTrimmed;
+  const narrativeSource = narrTrimmed || dispTrimmed;
 
   const sourceForThinking = fmt.mode === 'raw' ? rawSource : narrativeSource;
   const extracted = typeof formatter?.extractThinkingBlocks === 'function'
@@ -1472,7 +1788,6 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
     primarySections.push(`✦ **${who}** · \`#${turn.index}\``);
   }
 
-  let customStatusCard = '';
   if (fmt.mode === 'raw') {
     const rawBody = normalizeWhitespace(rawSource);
     if (fmt.includeThinking && turn.thought?.trim() && !rawSource.includes(turn.thought.trim())) {
@@ -1484,9 +1799,13 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
     if (summary) {
       primarySections.push(summary);
     } else {
-      const { stripped: withoutStatus } = extractCustomStatusBlocks(extracted.stripped);
-      const fallback = cleanProseForWeChat(withoutStatus, formatter, {
-        stripHtml: fmt.stripHtmlWidgets !== false,
+      const stripHtml = fmt.stripHtmlWidgets !== false;
+      const withoutMeta = stripStatusBlocksForWeChat(
+        stripOptionBlocksForWeChat(extracted.stripped),
+        { stripHtml }
+      );
+      const fallback = cleanProseForWeChat(withoutMeta, formatter, {
+        stripHtml,
         stripCustom: fmt.stripCustomTags !== false,
       });
       if (fallback) {
@@ -1497,62 +1816,20 @@ function formatWeChatTurnMessages({ turn, charName, userName, format, formatter,
     if (fmt.includeThinking && allThinking.length > 0) {
       primarySections.push(quoteLines(allThinking.join('\n\n'), '思考过程'));
     }
-    const statusExtracted = extractCustomStatusBlocks(extracted.stripped);
-    const statusBlocks = extractCustomStatusBlocksFromTurn(turn, formatter);
-    const hideCustomStatus = format?.includeStats === false;
-    customStatusCard = hideCustomStatus ? '' : parseCustomStatusToMarkdown(statusBlocks, { compact: true });
-
-    const proseWithoutOptions = stripOptionBlocksForWeChat(statusExtracted.stripped);
-    let cleanBody = cleanProseForWeChat(proseWithoutOptions, formatter, {
-      stripHtml: fmt.stripHtmlWidgets !== false,
+    const stripHtml = fmt.stripHtmlWidgets !== false;
+    const proseWithoutMeta = stripStatusBlocksForWeChat(
+      stripOptionBlocksForWeChat(extracted.stripped),
+      { stripHtml }
+    );
+    const cleanBody = cleanProseForWeChat(proseWithoutMeta, formatter, {
+      stripHtml,
       stripCustom: fmt.stripCustomTags !== false,
     });
-    if (!cleanBody && proseWithoutOptions) {
-      cleanBody = normalizeWhitespace(proseWithoutOptions.replace(UPDATE_BLOCK_RE, ''));
-    }
     if (cleanBody) primarySections.push(enhanceNarrativeBreathing(cleanBody));
   }
 
+  // Per-turn replies never render any status bar block (no custom <status> card, no MVU block, no basic stats line).
   const cardSections = [];
-  const mvuBlock = fmt.includeStats && fmt.statsDetail !== 'basic'
-    ? buildWeChatMvuBlock(turn, { userName, charName, mvuFormatter })
-    : '';
-
-  if (customStatusCard) {
-    if (mvuBlock) {
-      // Avoid duplicating identical lines already shown in the MVU status card
-      const mvuNorm = mvuBlock.replace(/[*`]/g, '');
-      const cardLines = customStatusCard.split('\n');
-      const header = cardLines[0];
-      const kept = cardLines.slice(1).filter(line => {
-        const trimmed = line.trim();
-        if (!trimmed) return false;
-        if (trimmed.startsWith('> ')) return true;
-        const plain = trimmed.replace(/^\s*-\s*/, '').replace(/[*`]/g, '').trim();
-        if (!plain) return false;
-        return !mvuNorm.includes(plain);
-      });
-      if (kept.some(line => !line.trim().startsWith('> '))) {
-        const bodyLines = kept.filter(line => !line.trim().startsWith('> '));
-        const hintLines = kept.filter(line => line.trim().startsWith('> '));
-        const bodyPart = bodyLines.join('\n');
-        const hintPart = hintLines.length > 0 ? `\n\n${hintLines.join('\n')}` : '';
-        cardSections.push(`${header}\n\n${bodyPart}${hintPart}`);
-      }
-    } else {
-      cardSections.push(customStatusCard);
-    }
-  }
-
-  if (fmt.includeStats) {
-    if (mvuBlock) {
-      cardSections.push(mvuBlock);
-    } else if (!customStatusCard) {
-      const statsLine = buildBasicStatsLine(turn);
-      if (statsLine) cardSections.push(statsLine);
-    }
-  }
-
   if (fmt.includeOptions !== false) {
     const optBlock = buildWeChatOptionsBlock(turn, formatter);
     if (optBlock) cardSections.push(optBlock);
@@ -3087,7 +3364,7 @@ function sanitizeAiHistoryForDirectPrompt(narrative, regexScripts, depth, macroC
       macroCtx,
     });
   }
-  return regexEngine.stripPromptOptionBlocks(text).trim();
+  return stripStatusBlocksForWeChat(regexEngine.stripPromptOptionBlocks(text)).trim();
 }
 
 async function assembleDirectMessages(ctx, payload) {
@@ -3316,7 +3593,9 @@ async function assembleDirectMessages(ctx, payload) {
           macroCtx,
         })
       : cleanedGreetingBase;
-    const sanitizedGreeting = regexEngine.stripPromptOptionBlocks(regexCleanedGreeting).trim();
+    const sanitizedGreeting = stripStatusBlocksForWeChat(
+      regexEngine.stripPromptOptionBlocks(regexCleanedGreeting)
+    ).trim();
     if (sanitizedGreeting) {
       chatMessages.push({ role: 'assistant', content: sanitizedGreeting });
     }

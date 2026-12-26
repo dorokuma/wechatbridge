@@ -1903,5 +1903,158 @@ class TestSpresetRuntime(DirectRpFixture):
         self.assertIn("让莱拉退到十步外，自己凑近门缝用火把窥探内部", assembled2.get("resolvedUserInput", ""))
         self.assertNotIn("<option", assembled2.get("resolvedUserInput", ""))
 
+    async def test_v1261_direct_layout_guide_500_chars_and_greeting_history_status_stripping(self):
+        self._seed_card_and_preset()
+        # Seed card firstMessage with <status> & HTML status card, plus a prior turn with <status>{basic_info|...}
+        card_path = self.data / "cards/knight-card.json"
+        card_obj = json.loads(card_path.read_text(encoding="utf-8"))
+        card_obj["firstMessage"] = (
+            "暮色降临，艾琳娜收起长剑望向你。\n"
+            "<status>{basic_info|黄昏|王城广场|女骑士|整备出发}</status>\n"
+            '<div class="rp_status_card"><p>HP 100 / Gold 50</p></div>'
+        )
+        raw_card_json = json.dumps(card_obj, ensure_ascii=False)
+        card_path.write_text(raw_card_json, encoding="utf-8")
+
+        (self.data / "stories").mkdir(parents=True, exist_ok=True)
+        story_path = self.data / "stories/knight-card.jsonl"
+        prior_turn = {
+            "index": 1,
+            "userMessage": "向艾琳娜点头致意",
+            "userName": "旅人",
+            "narrative": (
+                "艾琳娜递出一枚王室徽记。\n\n"
+                "<status>{basic_info|入夜|王城东门|女骑士|秘密接头}{quest_info|主线|护送密信}</status>\n"
+                "<options>\n"
+                "1. [接过]：收好王室徽记\n"
+                "2. [询问]：低声追问接头暗号\n"
+                "3. [警戒]：留意四周巡逻卫兵\n"
+                "</options>"
+            ),
+        }
+        raw_story_jsonl = json.dumps(prior_turn, ensure_ascii=False) + "\n"
+        story_path.write_text(raw_story_jsonl, encoding="utf-8")
+
+        assembled = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "询问接头路线"},
+        )
+        self.assertTrue(assembled.get("ok"), assembled)
+        msgs = assembled["messages"]
+
+        # 1) System layout guide matches WECHAT_RP_LAYOUT_GUIDE with ~500-char cap and no-<status> rule
+        layout_msgs = [m["content"] for m in msgs if m["role"] == "system" and "微信端排版提示" in m["content"]]
+        self.assertEqual(len(layout_msgs), 1)
+        self.assertEqual(layout_msgs[0], tavern_rp.WECHAT_RP_LAYOUT_GUIDE)
+        self.assertIn("500 字左右（400~600 字）", layout_msgs[0])
+        self.assertIn("不要输出 <status>...</status>", layout_msgs[0])
+        self.assertNotIn("1200~1800 字", layout_msgs[0])
+
+        # 2) Assistant greeting (Turn #0) and history (Turn #1) have status & options stripped in prompt without mutating disk
+        assistant_NonPrefill = [
+            m["content"] for m in msgs
+            if m["role"] == "assistant" and m["content"] != "<story_start>"
+        ]
+        self.assertEqual(len(assistant_NonPrefill), 2)
+        self.assertIn("暮色降临，艾琳娜收起长剑望向你。", assistant_NonPrefill[0])
+        self.assertIn("艾琳娜递出一枚王室徽记。", assistant_NonPrefill[1])
+        joined_assistant = "\n".join(assistant_NonPrefill)
+        for stripped_tok in ("<status", "basic_info", "quest_info", "HP 100", "rp_status_card", "秘密接头", "<options>"):
+            self.assertNotIn(stripped_tok, joined_assistant)
+        self.assertEqual(card_path.read_text(encoding="utf-8"), raw_card_json)
+        self.assertEqual(story_path.read_text(encoding="utf-8"), raw_story_jsonl)
+
+    async def test_v1261_direct_commit_and_last_strip_status_keep_mvu_and_3_options(self):
+        self._seed_card_and_preset()
+        plugin_root = self.session / ".gemini" / "config" / "plugins" / "tavern-in-agy"
+        (plugin_root / "dist/core/mvu-formatter.js").write_text(
+            "export function formatMvuDisplayBlock() { return '**实时状态**\n- 好感度：40'; }\n",
+            encoding="utf-8",
+        )
+        cfg_path = self.data / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["imBridge"] = {
+            "outputFormat": {
+                "mode": "clean",
+                "includeHeader": True,
+                "includeThinking": False,
+                "includeStats": True,
+                "statsDetail": "full",
+                "includeOptions": True,
+                "style": "prose",
+            }
+        }
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        assembled0 = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "检查哨所密信"},
+        )
+        self.assertTrue(assembled0.get("ok"), assembled0)
+
+        committed = await tavern_rp.call_tavern(
+            "commit-direct-turn",
+            session_dir=str(self.session),
+            stdin_payload={
+                "storyKey": assembled0["storyKey"],
+                "expectedBeforeCount": 0,
+                "expectedBeforeTurnId": "",
+                "userInput": "检查哨所密信",
+                "rawReply": (
+                    "▸ `子夜 · 边境哨所`\n\n"
+                    "艾琳娜借着烛光展开羊皮卷，指尖点在北门暗渠的标记上。\n\n"
+                    "<status>{basic_info|YOUR_IMAGE_URL|子夜|边境哨所|女骑士|研读密信}{equipment_info|银白长剑|王室火漆信}</status>\n"
+                    "<UpdateVariable>_.assign('好感度', 40); _.assign('金币', 120)</UpdateVariable>\n"
+                    "<options>\n"
+                    "1. [潜入]：立刻沿北门暗渠潜入城内\n"
+                    "2. [销毁]：记下路线后当场烧毁密信\n"
+                    "3. [留守]：先在哨所观察卫兵换防规律\n"
+                    "</options>"
+                ),
+            },
+        )
+        self.assertTrue(committed.get("ok"), committed)
+        bubbles = committed["formattedMessages"]
+        self.assertEqual(len(bubbles), 2)
+        body, card = bubbles
+        self.assertIn("艾琳娜借着烛光展开羊皮卷", body)
+        for no_leak in (
+            "📋 **状态速览**",
+            "**实时状态**",
+            "> **状态**",
+            "<status",
+            "</status>",
+            "basic_info",
+            "equipment_info",
+            "研读密信",
+            "银白长剑",
+            "UpdateVariable",
+        ):
+            self.assertNotIn(no_leak, body)
+            self.assertNotIn(no_leak, card)
+        self.assertTrue(card.startswith("**可选行动**（回复数字或直接输入）"))
+        self.assertIn("1. **[潜入]** 立刻沿北门暗渠潜入城内", card)
+        self.assertIn("2. **[销毁]** 记下路线后当场烧毁密信", card)
+        self.assertIn("3. **[留守]** 先在哨所观察卫兵换防规律", card)
+
+        # /last matches commit-direct-turn bubbles (zero status bar, 3 clean options)
+        last_res = await tavern_rp.call_tavern("slash", "--text", "/last", session_dir=str(self.session))
+        self.assertEqual(last_res["formattedMessages"], bubbles)
+
+        # Background MVU statData & numeric option expansion remain intact
+        sess = json.loads((self.data / "sessions/default.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess["statData"]["好感度"], 40)
+        self.assertEqual(sess["statData"]["金币"], 120)
+        assembled1 = await tavern_rp.call_tavern(
+            "assemble-direct-messages",
+            session_dir=str(self.session),
+            stdin_payload={"userInput": "2"},
+        )
+        self.assertTrue(assembled1.get("ok"), assembled1)
+        self.assertIn("记下路线后当场烧毁密信", assembled1.get("resolvedUserInput", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
