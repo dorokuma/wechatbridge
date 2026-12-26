@@ -5,6 +5,22 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.26.2] - 2026-12-26
+
+### Security & Fixed
+
+- **敏感凭据扫描与四端 CLI 输出脱敏加固**：`wechatbridge/security.py`、`wechatbridge/codex.py`、`wechatbridge/grok.py`、`wechatbridge/dsh.py`、`wechatbridge/pig.py` 新增扫描 `CODEX_API_KEY`、`XAI_API_KEY` 与 `.ilink_state.json` `bot_token`，支持对 `auth.json`/`.credentials.yaml`/`prefs.json`/`.ilink_state.json` 做结构化凭据字段提取；将非机密人设/`AGENTS`/`GEMINI` 文档移出内容子串黑名单（同时保留路径拦截）；对 `codex`/`grok`/`dsh`/`pig` 展示输出统一应用 `redact_sensitive_text`。
+- **持久记忆 SQLite 事务原子性与重索引线程连接回收**：`wechatbridge/memory.py`、`wechatbridge/memory_store.py`、`wechatbridge/memory_vector.py` 将媒体归档与 dhash 计算前置到单一 `BEGIN IMMEDIATE` 事务内原子写入 `turns`/`media`/`turn_media`；孤儿媒体清理改在 `BEGIN IMMEDIATE` 内条件删库后再 unlink 磁盘文件；重索引工作线程在 `finally` 中可靠关闭并反注册线程本地连接。
+- **会话鉴权提升安全校验**：`wechatbridge/codex.py` 与 `wechatbridge/grok.py` 的 `_promote_session_auth` 在覆盖宿主 `auth.json` 前严格校验 JSON 字典结构与凭据字段，拒绝损坏或非凭据内容。
+- **iLink 协议规范化、媒体下载防护与优雅停机**：`wechatbridge/ilink.py` 与 `wechatbridge/main.py` 在 `poll_qrcode_status` 和 `ILinkState.load` 中统一规范化 `baseurl`（缺失回退 `ILINK_BASE`、去除尾部斜杠、强制 `https://`）；`download_and_decrypt_media` 显式发送 `Accept-Encoding: identity`、拒绝压缩响应并施加单调时钟总超时；安全持久化 `get_updates_buf` 并捕获 `SIGTERM` 在退出前排空 `_inbox`。
+- **子进程组级无条件回收**：`wechatbridge/proc.py`、`wechatbridge/codex.py`、`wechatbridge/grok.py`、`wechatbridge/dsh.py` 在子进程拉起时立即记录 `pgid`，并在 `finally` 中无条件终止整个进程组（覆盖重试与子命令路径），消除孤儿进程残留。
+- **Outbox 多分段切片独立入队**：`wechatbridge/outbox.py` 与 `wechatbridge/main.py` 将未发送的多分段切片逐片独立入队，防止重新合并破坏 Markdown 代码围栏。
+- **入站媒体落盘安全加固**：`wechatbridge/inbound_media.py` 启用落盘扩展名白名单校验，并使用 `O_NOFOLLOW | O_CREAT | O_EXCL` 与 `0600` 权限原子写入入站图片与文件。
+- **记忆召回头部精确剥离**：`wechatbridge/memory.py` 仅剥离前导注入的召回上下文块，完整保留其后的用户正文。
+- **Runner 输入约束与产物根目录白名单预过滤**：`wechatbridge/grok.py`、`wechatbridge/dsh.py`、`wechatbridge/codex.py`、`wechatbridge/outbound_artifacts.py`、`wechatbridge/runner_common.py` 将 `grok` 人设上限约束为 8000 字符、拒绝空 prompt 与超长 argv（含 `--rules`）；在 `codex`/`grok`/`dsh` 产物解析前按 `allowed_roots` 预过滤，并在 `run_grok`（主路径及 `--continue` 重试路径）与 `run_dsh` 中加载并校验 `prefs.add_dirs`（上限 `MAX_ADD_DIRS`）传入 `[session_dir] + validated_add_dirs`。
+- **出站媒体配文防重发与 `TOKEN_INVALID` 延迟容错**：`wechatbridge/main.py` 与 `wechatbridge/outbox.py` 在配文遇 `TOKEN_INVALID` 时立即短路 `send_media` 并将未发配文持久化至 outbox，避免重试/flush 时重复发送配文，且延迟入队时不再发送误导性失败提示。
+- **部署备份脚本与配置加载回退加固**：`deploy/hive-pull-memory-backup.sh` 禁止无 `WECHATBRIDGE_BACKUP_ROOT`/`HOME` 时回退至 `/tmp`、设置 `umask 077`、规范化 `BACKUP_ROOT` 为绝对路径且禁止符号链接、为演练临时目录注册 `EXIT/INT/TERM/HUP` 清理；`deploy/update.sh` 为目标用户注入 `~/.local/bin` 至 `PATH` 并以目标用户预检 `pipx`；`deploy/wechatbridge@.service`、`deploy/user/wechatbridge@.service` 与 `wechatbridge/config.py` 统一先加载共享 `.env` 再由 `%i.env` 覆盖。
+
 ## [1.26.1] - 2026-12-26
 
 ### Changed
