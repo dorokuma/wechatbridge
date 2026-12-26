@@ -5,6 +5,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.26.1] - 2026-12-26
+
+### Changed
+
+- **酒馆 RP 单轮 ~500 字快节奏篇幅硬约束与彻底移除每轮状态栏输出**：
+  - `wechatbridge/tavern_rp.py` & `wechatbridge/tavern_bridge_cli.mjs`：两端 `WECHAT_RP_LAYOUT_GUIDE` 逐字节同步升级为最高优先级硬约束，将单轮剧情正文严格控制在 `500 字左右（400~600 字）`（明确覆盖预设、世界书或角色卡中的 `1000 字以上` 字数要求），聚焦当前动作与即时反应并停在玩家决策点；明确声明禁止输出 `<status>...</status>`、`<status_bar>...</status_bar>` 或任何状态栏块，仅保留剧情正文与末尾 `<options>` 3 个简短可选行动。
+  - `wechatbridge/tavern_bridge_cli.mjs`：`formatWeChatTurnMessages`（`post-turn`、`commit-direct-turn`、`/last`）彻底移除所有状态栏区块渲染（不再输出自定义 `📋 **状态速览**`、MVU `**实时状态**` 或基础 `statsSnapshot`），每轮仅输出楼层头 + 剧情正文（含开启时的思考/摘要）+ `**可选行动**`；正文清洗新增 `stripStatusBlocksForWeChat` 与自底向上 `stripHtmlStatusWidgets`，完整静默剥除闭合/跨变体闭合 `<status>...</status_bar>`、尾部截断未闭合 `<status>...`、裸露扩展管道块 `{*_info|...}` 及嵌套 HTML 状态卡片（零误杀外层正文容器与围栏代码块）；直连 `assembleDirectMessages` 同步在开场白与历史楼层拼装时静默剥离状态块以切断 few-shot 惯性，后台 `commitDirectTurn` 的 `applyMvuUpdates` 变量更新与显式 `/state` 查询无损保留。
+  - `tests/test_tavern_rp.py` & `tests/test_rp_direct.py`：同步更新旧状态栏断言至无状态栏新契约，并补齐 `WECHAT_RP_LAYOUT_GUIDE` 500 字约束、跨变体/未闭合/嵌套 HTML 状态块防漏防误杀、直连开场白/历史状态剥离及后台 MVU 保留专项单测。
+
 ## [1.26.0] - 2026-12-26
 
 ### Added
