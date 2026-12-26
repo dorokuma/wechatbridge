@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+from dataclasses import replace as _dc_replace
+import inspect
 import json
 import logging
 import os
@@ -22,7 +24,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
 from .config import config
-from .formatting import format_error, format_info, _strip_file_links
+from .formatting import format_error, format_info, format_warn, _strip_file_links
 from .prefs import (
     KNOWN_RP_EFFORTS,
     KNOWN_RP_PROVIDERS,
@@ -33,7 +35,8 @@ from .prefs import (
     update_active_prefs,
 )
 from .proc import terminate_process
-from .result import RunResult, RunStatus
+from .result import RunResult, RunStatus, coerce_run_result, resolve_facade_attr
+from .security import is_dangerous
 from .workspace import get_session_dir, clear_initialized
 
 logger = logging.getLogger("wechatbridge.tavern_rp")
@@ -487,7 +490,12 @@ async def call_tavern(
             if (wrapper_root / "dist").is_dir():
                 plugin_root = str(wrapper_root)
             elif (
-                command in ("assemble-direct-messages", "commit-direct-turn")
+                command in (
+                    "assemble-direct-messages",
+                    "commit-direct-turn",
+                    "prepare-retry",
+                    "restore-retry-turn",
+                )
                 or get_rp_provider() in RP_DIRECT_PROVIDERS
             ):
                 plugin_root = tavern_plugin_root()
@@ -499,7 +507,17 @@ async def call_tavern(
                 WECHATBRIDGE_TAVERN_PLUGIN_ROOT=plugin_root,
             )
             # The wrapper owns .runtime-data-dir; never import from the host directly.
-            heap_mb = 256 if command in ("import-card", "assemble-direct-messages", "commit-direct-turn") else 128
+            heap_mb = (
+                256
+                if command in (
+                    "import-card",
+                    "assemble-direct-messages",
+                    "commit-direct-turn",
+                    "prepare-retry",
+                    "restore-retry-turn",
+                )
+                else 128
+            )
             env["NODE_OPTIONS"] = with_node_heap_cap(env.get("NODE_OPTIONS", ""), limit_mb=heap_mb)
             stdin_bytes = (
                 json.dumps(stdin_payload, ensure_ascii=False).encode("utf-8")
@@ -513,7 +531,16 @@ async def call_tavern(
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
             )
-            timeout_s = 30.0 if command in ("assemble-direct-messages", "commit-direct-turn") else 15.0
+            timeout_s = (
+                30.0
+                if command in (
+                    "assemble-direct-messages",
+                    "commit-direct-turn",
+                    "prepare-retry",
+                    "restore-retry-turn",
+                )
+                else 15.0
+            )
             coro = proc.communicate(input=stdin_bytes) if stdin_bytes is not None else proc.communicate()
             stdout, stderr = await asyncio.wait_for(coro, timeout=timeout_s)
             try:
@@ -602,7 +629,8 @@ _RP_USAGE = (
     "- `/rp engine [agy|gemini|openai]` — 查看或切换 RP 引擎\n"
     "- `/rp model [模型名]` — 查看或设置当前直连引擎模型\n"
     "- `/rp thinking [off|low|medium|high]` — 查看或设置思考强度\n"
-    "- `/rp api status|url|key|model|effort|test` — 管理与测试直连 API"
+    "- `/rp api status|url|key|model|effort|test` — 管理与测试直连 API\n"
+    "- `/rollback [步数]` · `/retry [新内容]` — 撤回楼层 / 原话或改词重刷"
 )
 
 _CLEAR_TOKENS = frozenset({"clear", "reset", "default", "none", "unset"})
@@ -864,7 +892,7 @@ async def handle_rp_command(args: str, session_dir: str) -> str:
         detail = (
             f"{_status_lines(reply)}\n\n"
             f"> {_GUIDE}\n\n"
-            "常用指令：`/cards` · `/slots` · `/mvu` · `/last` · `/rollback` · `/format` · `/rp api status`"
+            "常用指令：`/cards` · `/slots` · `/mvu` · `/last` · `/rollback [步数]` · `/retry [新内容]` · `/format` · `/rp api status`"
         )
         return _card_ok("酒馆 RP 已开启", detail)
     except (OSError, ValueError) as exc:
@@ -1042,3 +1070,229 @@ async def run_direct_rp_turn(prompt: str, session_dir: str) -> RunResult:
         call_tavern_fn=call_tavern,
         no_active_card_text_fn=no_active_card_text,
     )
+
+
+_ORIG_IS_DANGEROUS = is_dangerous
+_RETRY_RESTORED_NOTE = "\n> 已为你自动恢复原楼层，历史进度未丢失。"
+_RETRY_DANGEROUS_DETAIL = (
+    "当前 RP 引擎为 `agy`，`/retry` 不支持直接执行高风险指令。\n\n"
+    "如需执行，请先发送 `/rollback` 撤回上一楼，再直接发送该消息以进行安全确认。"
+)
+
+
+def _is_dangerous_prompt(prompt: str) -> bool:
+    fn = resolve_facade_attr("wechatbridge.main", "is_dangerous", is_dangerous, _ORIG_IS_DANGEROUS)
+    return bool(fn(prompt))
+
+
+def _is_uncommitted_rp_result(result: RunResult) -> bool:
+    """Return True when *result* failed or finished without writing a new story turn."""
+    if not result.ok:
+        return True
+    txt = (result.text or "").strip()
+    if not txt:
+        return True
+    if "⚪ **酒馆 RP**\n本轮未能生成有效剧情楼层" in txt:
+        return True
+    if txt.startswith("⚪ **本轮已取消写入**") or txt.startswith("⚪ **尚未选择角色卡**"):
+        return True
+    return False
+
+
+def _format_prepare_retry_failure(prep: dict) -> str:
+    code = str(prep.get("code") or "")
+    if code == "NO_ACTIVE_CARD":
+        return no_active_card_text()
+    msg = _strip_file_links(str(prep.get("message") or "")).strip()
+    if code == "NO_TURN_TO_RETRY":
+        return format_info("暂无可重试楼层", msg or "当前存档暂无可重试的楼层。")
+    if code == "EMPTY_LAST_INPUT":
+        return format_info(
+            "无法原话重试",
+            msg or "上一楼缺少原始用户输入，请使用 `/retry <新内容>` 指定请求。",
+        )
+    if code == "RP_DISABLED":
+        return format_info("酒馆 RP", msg or "仅在角色扮演模式（`/rp on`）下可用。")
+    return format_error("酒馆 RP", msg or _FAILURE)
+
+
+async def _invoke_retry_turn_runner(
+    run_turn_fn,
+    effective_user_input: str,
+    session_dir: str,
+    *,
+    direct_active: bool,
+):
+    if run_turn_fn is None:
+        if direct_active:
+            return await run_direct_rp_turn(effective_user_input, session_dir)
+        import importlib
+
+        agy_mod = importlib.import_module("wechatbridge.agy")
+        return await agy_mod.run_agy(effective_user_input)
+
+    accepts_two_required = False
+    try:
+        sig = inspect.signature(run_turn_fn)
+        pos_required = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and p.default is inspect.Parameter.empty
+        ]
+        accepts_two_required = len(pos_required) >= 2
+    except (TypeError, ValueError):
+        accepts_two_required = False
+
+    if accepts_two_required:
+        return await run_turn_fn(effective_user_input, session_dir)
+    return await run_turn_fn(effective_user_input)
+
+
+async def execute_rp_retry(
+    raw_args: str = "",
+    session_dir: str | None = None,
+    run_turn_fn=None,
+) -> str | RunResult:
+    """Lossless `/retry [新内容]` (and `/reroll`) orchestrator.
+
+    - Enforces `is_dangerous` in `agy` RP mode BEFORE removing the last floor.
+    - Snapshots and pops the last floor via `prepare-retry`.
+    - Shields `restore-retry-turn` against repeated cancellation so `/stop` or
+      upstream errors always restore the popped floor and MVU session state.
+    """
+    raw_text = raw_args if isinstance(raw_args, str) else str(raw_args or "")
+    if len(raw_text.encode("utf-8", errors="replace")) > _MAX_SLASH_TEXT_BYTES:
+        return format_error("酒馆 RP", "指令内容过长（超过 64KB），请精简后重试。")
+
+    resolved_session_dir = session_dir or get_session_dir()
+    override_input = raw_text.strip()
+    direct_active = is_direct_rp_active()
+
+    # Security red-line (pre-check): never delete the previous floor or bypass
+    # confirmation when `agy` RP receives a dangerous override command.
+    if not direct_active and override_input and _is_dangerous_prompt(override_input):
+        logger.warning("[AUDIT] blocked dangerous /retry override in agy RP mode")
+        return format_warn("危险操作已拦截", _RETRY_DANGEROUS_DETAIL)
+
+    prep_task = asyncio.create_task(
+        call_tavern(
+            "prepare-retry",
+            stdin_payload={"overrideInput": override_input},
+            session_dir=resolved_session_dir,
+        )
+    )
+    cancelled_during_prep = False
+    while not prep_task.done():
+        try:
+            await asyncio.shield(prep_task)
+        except asyncio.CancelledError:
+            cancelled_during_prep = True
+        except BaseException:
+            break
+    try:
+        prep = prep_task.result()
+    except BaseException as exc:
+        if cancelled_during_prep:
+            raise asyncio.CancelledError() from None
+        logger.warning("prepare-retry raised %s", exc.__class__.__name__)
+        prep = {"ok": False, "code": "BRIDGE_ERROR"}
+
+    if not isinstance(prep, dict) or not prep.get("ok"):
+        if cancelled_during_prep:
+            raise asyncio.CancelledError()
+        return _format_prepare_retry_failure(prep if isinstance(prep, dict) else {})
+
+    restore_payload = {
+        "storyKey": prep.get("storyKey", ""),
+        "expectedTurnCount": prep.get("expectedTurnCount", 0),
+        "removedTurn": prep.get("removedTurn"),
+        "previousSession": prep.get("previousSession"),
+    }
+    if "expectedCardId" in prep:
+        restore_payload["expectedCardId"] = prep["expectedCardId"]
+    if "slotId" in prep:
+        restore_payload["slotId"] = prep["slotId"]
+
+    async def _shielded_restore(*, propagate_cancel: bool) -> dict:
+        restore_task = asyncio.create_task(
+            call_tavern(
+                "restore-retry-turn",
+                session_dir=resolved_session_dir,
+                stdin_payload=restore_payload,
+            )
+        )
+        cancelled_during_restore = False
+        while not restore_task.done():
+            try:
+                await asyncio.shield(restore_task)
+            except asyncio.CancelledError:
+                cancelled_during_restore = True
+            except BaseException:
+                break
+        try:
+            res = restore_task.result()
+        except BaseException as exc:
+            logger.warning(
+                "restore-retry-turn raised %s during shielded cleanup",
+                exc.__class__.__name__,
+            )
+            res = {"ok": False, "code": "BRIDGE_ERROR"}
+        out = res if isinstance(res, dict) else {"ok": False, "code": "BRIDGE_ERROR"}
+        if not direct_active and out.get("ok"):
+            clear_initialized(resolved_session_dir, backend="agy")
+        if cancelled_during_restore and propagate_cancel:
+            raise asyncio.CancelledError()
+        return out
+
+    if cancelled_during_prep:
+        await _shielded_restore(propagate_cancel=False)
+        raise asyncio.CancelledError()
+
+    try:
+        effective_user_input = str(prep.get("effectiveUserInput") or "").strip()
+        if not effective_user_input:
+            await _shielded_restore(propagate_cancel=True)
+            return format_info(
+                "无法原话重试",
+                "上一楼缺少原始用户输入，请使用 `/retry <新内容>` 指定请求。",
+            )
+
+        # Security red-line (post-prepare check): a no-arg /retry whose restored
+        # user input hits is_dangerous must also be blocked in agy RP mode,
+        # restoring the popped floor before returning.
+        if not direct_active and _is_dangerous_prompt(effective_user_input):
+            logger.warning("[AUDIT] blocked dangerous restored /retry prompt in agy RP mode")
+            await _shielded_restore(propagate_cancel=True)
+            return format_warn("危险操作已拦截", _RETRY_DANGEROUS_DETAIL)
+
+        if not direct_active:
+            clear_initialized(resolved_session_dir, backend="agy")
+
+        backend_tag = f"rp-{get_rp_provider()}" if direct_active else "agy"
+        raw_res = await _invoke_retry_turn_runner(
+            run_turn_fn,
+            effective_user_input,
+            resolved_session_dir,
+            direct_active=direct_active,
+        )
+        result = coerce_run_result(raw_res, backend=backend_tag)
+    except BaseException:
+        await _shielded_restore(propagate_cancel=False)
+        raise
+
+    if _is_uncommitted_rp_result(result):
+        restored = await _shielded_restore(propagate_cancel=True)
+        base_text = (result.text or "").rstrip()
+        if not base_text:
+            base_text = format_error("酒馆 RP 重试失败", "模型未返回有效内容。")
+        if restored.get("ok") and not base_text.lstrip().startswith("⚪ **本轮已取消写入**"):
+            if _RETRY_RESTORED_NOTE.strip() not in base_text:
+                base_text = f"{base_text}{_RETRY_RESTORED_NOTE}"
+        elif restored.get("code") == "STALE_RESTORE":
+            logger.info("Skipped retry floor restore due to STALE_RESTORE (concurrent state change)")
+        else:
+            logger.warning("restore-retry-turn failed code=%s", restored.get("code", ""))
+        return _dc_replace(result, text=base_text)
+
+    return result

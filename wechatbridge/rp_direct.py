@@ -1054,17 +1054,25 @@ async def run_direct_rp_turn(
             elapsed_s=time.monotonic() - started,
         )
 
+    commit_payload: dict[str, Any] = {
+        "storyKey": story_key,
+        "userInput": resolved_user_input,
+        "rawReply": raw_reply,
+        "thought": thought,
+        "toolCalls": tool_calls,
+        "prefillText": "" if cfg.provider == "gemini" else prefill_text,
+    }
+    raw_expected_card_id = assembled.get("expectedCardId")
+    if isinstance(raw_expected_card_id, str) and raw_expected_card_id.strip():
+        commit_payload["expectedCardId"] = raw_expected_card_id.strip()
+    raw_expected_turn_count = assembled.get("expectedTurnCount")
+    if isinstance(raw_expected_turn_count, int) and not isinstance(raw_expected_turn_count, bool):
+        commit_payload["expectedTurnCount"] = raw_expected_turn_count
+
     committed = await call_tavern_fn(
         "commit-direct-turn",
         session_dir=session_dir,
-        stdin_payload={
-            "storyKey": story_key,
-            "userInput": resolved_user_input,
-            "rawReply": raw_reply,
-            "thought": thought,
-            "toolCalls": tool_calls,
-            "prefillText": "" if cfg.provider == "gemini" else prefill_text,
-        },
+        stdin_payload=commit_payload,
     )
 
     elapsed_s = time.monotonic() - started

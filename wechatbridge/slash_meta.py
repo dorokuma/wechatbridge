@@ -10,6 +10,7 @@ dangerous-confirmation gate (S3 contract) stays a single entry point and
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import re
@@ -39,6 +40,12 @@ logger = logging.getLogger("wechatbridge")
 
 # Signal: slash fully handled (e.g. /agent entered confirmation), caller returns.
 _HANDLED = object()
+
+# Optional per-turn caller context supplied by message_flow so /retry inherits
+# the active message's from_user, patched session_dir resolver, and LLM guard.
+_SLASH_FLOW_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "slash_flow_ctx", default=None
+)
 
 _ORIG_CONFIG = config
 
@@ -117,6 +124,11 @@ async def _handle_slash(
 
     if tavern_rp.is_rp_mode_active() and cmd in tavern_rp.RP_SLASH_COMMANDS:
         return await tavern_rp.handle_rp_slash_command(text, _resolve_session_dir())
+
+    if cmd in ("/retry", "/reroll"):
+        if not tavern_rp.is_rp_mode_active():
+            return format_info("酒馆 RP", "仅在角色扮演模式（`/rp on`）下可用。")
+        return await _cmd_rp_retry(client, args, context_token)
 
     if cmd == "/stop":
         if stopped:
@@ -227,7 +239,8 @@ async def _handle_slash(
                      "- `/cards` / `/card` / `/slots` / `/slot` — 角色与周目\n"
                      "- `/presets` / `/preset` — 预设列表与切换（off 关闭）\n"
                      "- `/lorebooks` / `/lorebook` — 外部世界书列表与开关（off 全关）\n"
-                     "- `/mvu` / `/state` / `/last` / `/rollback` / `/format` / `/ping` / `/regex` — 零 Token 管理\n"
+                     "- `/rollback [步数]` / `/retry [新内容]` — 多步撤回 / 原话或改词重刷（别名 `/reroll`）\n"
+                     "- `/mvu` / `/state` / `/last` / `/format` / `/ping` / `/regex` — 零 Token 管理\n"
                      "- 直接发文件支持角色卡/预设/世界书/正则 JSON（PNG 角色卡也可）\n\n")
             res = res.replace("\n**其他**\n", block + "**其他**\n", 1)
     return res
@@ -612,3 +625,42 @@ async def _cmd_agent(client, args: str, context_token: str):
     if result is None:
         return _HANDLED  # 已进入危险确认流程
     return result  # RunResult / tuple — never truth-test (S3)
+
+
+async def _cmd_rp_retry(client, args: str, context_token: str):
+    """Handle /retry [新内容] (alias /reroll) in active Tavern RP mode."""
+    flow_ctx = _SLASH_FLOW_CTX.get()
+    sess_fn = flow_ctx.get("get_session_dir") if isinstance(flow_ctx, dict) else None
+    session_dir = sess_fn() if callable(sess_fn) else _resolve_session_dir()
+
+    rec = _current_rec()
+    if rec is not None:
+        rec.rp_turn = True
+
+    run_turn_fn = None
+    if not tavern_rp.is_direct_rp_active():
+        run_guard = flow_ctx.get("run_llm_with_guard") if isinstance(flow_ctx, dict) else None
+        from_user = str(flow_ctx.get("from_user") or "") if isinstance(flow_ctx, dict) else ""
+        if not callable(run_guard) and client is not None:
+            main_mod = sys.modules.get("wechatbridge.main")
+            cand_guard = getattr(main_mod, "_run_llm_with_guard", None) if main_mod is not None else None
+            default_reply_to = getattr(main_mod, "_default_reply_to", None) if main_mod is not None else None
+            if callable(cand_guard):
+                run_guard = cand_guard
+                if not from_user and callable(default_reply_to):
+                    from_user = str(default_reply_to(client) or "")
+        if callable(run_guard) and (client is not None or isinstance(flow_ctx, dict)):
+            async def _guarded_agy_turn(prompt: str):
+                return await run_guard(client, from_user, context_token, prompt)
+
+            run_turn_fn = _guarded_agy_turn
+        else:
+            from .agy import run_agy
+
+            run_turn_fn = run_agy
+
+    res = await tavern_rp.execute_rp_retry(args, session_dir, run_turn_fn)
+    if rec is not None and hasattr(res, "ok"):
+        rec.run_result = res
+        rec.backend = getattr(res, "backend", "") or rec.backend
+    return res

@@ -1129,6 +1129,261 @@ class TestRpDirectSlashAndMainFlow(DirectRpFixture):
 
 
 
+    async def test_v1260_direct_retry_no_arg_unwraps_numeric_choice_and_override_rewrites(self):
+        self._seed_card_and_preset()
+        prefs.update_active_prefs(rp_mode=True)
+        await tavern_rp.handle_rp_command("engine openai", str(self.session))
+        await tavern_rp.handle_rp_command("api url http://127.0.0.1:8080/v1", str(self.session))
+        await tavern_rp.handle_rp_command("api key " + "sk-" + "v1260RetryKey1111", str(self.session))
+        await tavern_rp.handle_rp_command("api model group/teller", str(self.session))
+
+        # Turn 1: produce options including Turn #21 emoji-before-number style
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(
+                return_value=(
+                    "艾琳娜推开半掩的石室木门。\n"
+                    "<UpdateVariable>_.assign('好感度', 18)</UpdateVariable>\n"
+                    "<options>\n"
+                    "<option>😏 1. [先探储油间]：拎着火把先去左侧储油间搜刮物资</option>\n"
+                    "<option>🧐 2. [细查双头蛇]：蹲下检查石台上的双头蛇浮雕凹槽</option>\n"
+                    "</options>",
+                    "",
+                )
+            ),
+        ):
+            r1 = await tavern_rp.run_direct_rp_turn("推开石室大门", str(self.session))
+        self.assertEqual(r1.status, RunStatus.OK)
+
+        # Turn 2: user picks shortcut "1", persisting "1\n【已选行动】..."
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(
+                return_value=(
+                    "你走进储油间，旧油桶散发松脂味。\n<UpdateVariable>_.assign('好感度', 22)</UpdateVariable>",
+                    "",
+                )
+            ),
+        ):
+            r2 = await tavern_rp.run_direct_rp_turn("1", str(self.session))
+        self.assertEqual(r2.status, RunStatus.OK)
+
+        story_file = self.data / "stories" / "knight-card.jsonl"
+        turns_before = [json.loads(line) for line in story_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(turns_before), 2)
+        self.assertIn("【已选行动】", turns_before[1]["userMessage"])
+
+        # 1) No-arg /retry via slash_meta._handle_slash must unwrap full action text (NOT bare "1")
+        captured_messages = []
+
+        async def fake_retry_llm(cfg, messages, **kwargs):
+            captured_messages.append(messages)
+            return (
+                "重刷后的第二幕：储油间暗格里藏着银钥匙。\n"
+                "<UpdateVariable>_.assign('好感度', 26)</UpdateVariable>\n"
+                "<options>\n<option>1. [取走钥匙]：收起银钥匙返回走廊</option>\n</options>",
+                "",
+            )
+
+        fake_client = mock.AsyncMock()
+        with mock.patch.object(rp_direct, "call_direct_llm", side_effect=fake_retry_llm):
+            retry_res = await slash_meta._handle_slash(fake_client, "/retry", "tok1")
+        self.assertEqual(retry_res.status, RunStatus.OK)
+        self.assertIn("重刷后的第二幕：储油间暗格里藏着银钥匙", retry_res.text)
+        self.assertTrue(len(captured_messages) == 1)
+        sent_joined = "\n".join(str(m.get("content", "")) for m in captured_messages[0])
+        self.assertIn("拎着火把先去左侧储油间搜刮物资", sent_joined)
+
+        turns_after_no_arg = [json.loads(line) for line in story_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(turns_after_no_arg), 2)
+        self.assertNotIn("【已选行动】", turns_after_no_arg[1]["userMessage"])
+        self.assertIn("拎着火把先去左侧储油间搜刮物资", turns_after_no_arg[1]["userMessage"])
+        self.assertEqual(turns_after_no_arg[1]["statData"].get("好感度"), 26)
+
+        # 2) /reroll <新内容> replaces turn #2 with modified user prompt
+        captured_messages.clear()
+
+        async def fake_reroll_llm(cfg, messages, **kwargs):
+            captured_messages.append(messages)
+            return ("改词后的第二幕：你转身检查双头蛇石台。\n<UpdateVariable>_.assign('好感度', 30)</UpdateVariable>", "")
+
+        with mock.patch.object(rp_direct, "call_direct_llm", side_effect=fake_reroll_llm):
+            reroll_res = await slash_meta._handle_slash(fake_client, "/reroll 拔剑戒备并检查双头蛇石台", "tok1")
+        self.assertEqual(reroll_res.status, RunStatus.OK)
+        self.assertIn("改词后的第二幕：你转身检查双头蛇石台", reroll_res.text)
+        turns_after_override = [json.loads(line) for line in story_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(turns_after_override), 2)
+        self.assertEqual(turns_after_override[1]["userMessage"], "拔剑戒备并检查双头蛇石台")
+        self.assertEqual(turns_after_override[1]["statData"].get("好感度"), 30)
+
+    async def test_v1260_direct_retry_lossless_restore_on_error_and_cancelled_stop(self):
+        self._seed_card_and_preset()
+        prefs.update_active_prefs(rp_mode=True)
+        await tavern_rp.handle_rp_command("engine openai", str(self.session))
+        await tavern_rp.handle_rp_command("api url http://127.0.0.1:8080/v1", str(self.session))
+        await tavern_rp.handle_rp_command("api key " + "sk-" + "v1260RestoreKey2222", str(self.session))
+        await tavern_rp.handle_rp_command("api model group/teller", str(self.session))
+
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(return_value=("第一幕内容。\n<UpdateVariable>_.assign('好感度', 15)</UpdateVariable>", "")),
+        ):
+            await tavern_rp.run_direct_rp_turn("第一幕输入", str(self.session))
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(
+                return_value=(
+                    "第二幕珍贵存档。\n<UpdateVariable>_.assign('好感度', 25)</UpdateVariable>\n"
+                    "<options>\n<option>1. [守护]：握紧长剑</option>\n</options>",
+                    "",
+                )
+            ),
+        ):
+            await tavern_rp.run_direct_rp_turn("第二幕输入", str(self.session))
+
+        story_file = self.data / "stories" / "knight-card.jsonl"
+        sess_file = self.data / "sessions" / "default.json"
+        snap_turns = [json.loads(line) for line in story_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        snap_sess = json.loads(sess_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(snap_turns), 2)
+        self.assertEqual(snap_sess["statData"].get("好感度"), 25)
+
+        # 1) LLM HTTP 503 failure -> auto restore-retry-turn with user notice
+        err_503 = rp_direct.DirectRpApiError(
+            "上游服务暂时不可用（HTTP 503）",
+            category=ErrorCategory.NETWORK,
+            http_status=503,
+        )
+        with mock.patch.object(rp_direct, "call_direct_llm", mock.AsyncMock(side_effect=err_503)):
+            failed_res = await slash_meta._handle_slash(mock.AsyncMock(), "/retry 尝试重刷", "tok1")
+        self.assertFalse(failed_res.ok)
+        self.assertIn("已为你自动恢复原楼层，历史进度未丢失", failed_res.text)
+        self.assertEqual(
+            [json.loads(line) for line in story_file.read_text(encoding="utf-8").splitlines() if line.strip()],
+            snap_turns,
+        )
+        self.assertEqual(json.loads(sess_file.read_text(encoding="utf-8"))["statData"], snap_sess["statData"])
+        self.assertEqual(json.loads(sess_file.read_text(encoding="utf-8"))["turnCount"], 2)
+
+        # 2) CancelledError (/stop) during LLM generation -> shielded restore completes losslessly
+        llm_started = asyncio.Event()
+
+        async def slow_llm(*args, **kwargs):
+            llm_started.set()
+            await asyncio.sleep(10)
+            return ("不应到达", "")
+
+        with mock.patch.object(rp_direct, "call_direct_llm", side_effect=slow_llm):
+            task = asyncio.create_task(slash_meta._handle_slash(mock.AsyncMock(), "/retry", "tok1"))
+            await asyncio.wait_for(llm_started.wait(), timeout=5.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(
+            [json.loads(line) for line in story_file.read_text(encoding="utf-8").splitlines() if line.strip()],
+            snap_turns,
+        )
+        self.assertEqual(json.loads(sess_file.read_text(encoding="utf-8"))["statData"], snap_sess["statData"])
+        self.assertEqual(json.loads(sess_file.read_text(encoding="utf-8"))["turnCount"], 2)
+
+        # 3) P1 regression: CancelledError right during prepare-retry window -> shielded prepare + immediate restore
+        orig_call_tavern = tavern_rp.call_tavern
+        prep_entered = asyncio.Event()
+
+        async def delayed_prep_call_tavern(cmd, *args, **kwargs):
+            if cmd == "prepare-retry":
+                prep_entered.set()
+                await asyncio.sleep(0.05)
+            return await orig_call_tavern(cmd, *args, **kwargs)
+
+        with mock.patch.object(tavern_rp, "call_tavern", side_effect=delayed_prep_call_tavern):
+            prep_cancel_task = asyncio.create_task(slash_meta._handle_slash(mock.AsyncMock(), "/retry", "tok1"))
+            await asyncio.wait_for(prep_entered.wait(), timeout=5.0)
+            prep_cancel_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await prep_cancel_task
+
+        self.assertEqual(
+            [json.loads(line) for line in story_file.read_text(encoding="utf-8").splitlines() if line.strip()],
+            snap_turns,
+        )
+        self.assertEqual(json.loads(sess_file.read_text(encoding="utf-8"))["turnCount"], 2)
+
+    async def test_v1260_direct_retry_stale_restore_and_commit_expected_turn_count_guard(self):
+        self._seed_card_and_preset()
+        prefs.update_active_prefs(rp_mode=True)
+        await tavern_rp.handle_rp_command("engine openai", str(self.session))
+        await tavern_rp.handle_rp_command("api url http://127.0.0.1:8080/v1", str(self.session))
+        await tavern_rp.handle_rp_command("api key " + "sk-" + "v1260StaleKey3333", str(self.session))
+        await tavern_rp.handle_rp_command("api model group/teller", str(self.session))
+
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(return_value=("第一楼剧情。", "")),
+        ):
+            await tavern_rp.run_direct_rp_turn("开局动作", str(self.session))
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(return_value=("第二楼剧情。", "")),
+        ):
+            await tavern_rp.run_direct_rp_turn("第二动作", str(self.session))
+
+        # 1) P1 regression: concurrent rollback on same storyKey during run_direct_rp_turn triggers STALE_TURN
+        async def rollback_mid_llm(*args, **kwargs):
+            rb = await tavern_rp.call_tavern("slash", "--text", "/rollback", session_dir=str(self.session))
+            self.assertTrue(rb.get("ok") and rb.get("resetAgySession"))
+            return ("过期的第三楼生成结果", "")
+
+        with mock.patch.object(rp_direct, "call_direct_llm", side_effect=rollback_mid_llm):
+            stale_commit_res = await tavern_rp.run_direct_rp_turn("第三动作", str(self.session))
+        self.assertIn("本轮已取消写入", stale_commit_res.text)
+        story_file = self.data / "stories" / "knight-card.jsonl"
+        self.assertEqual(len(story_file.read_text(encoding="utf-8").splitlines()), 1)
+
+        # Add back a second turn so we can test mid-retry card switch STALE_RESTORE
+        with mock.patch.object(
+            rp_direct,
+            "call_direct_llm",
+            mock.AsyncMock(return_value=("新的第二楼剧情。", "")),
+        ):
+            await tavern_rp.run_direct_rp_turn("重做第二动作", str(self.session))
+
+        other_card = {
+            "id": "mage-card",
+            "name": "梅林",
+            "description": "宫廷法师",
+            "personality": "冷静",
+            "scenario": "法师塔",
+            "firstMessage": "欢迎来到法师塔。",
+            "alternateGreetings": [],
+        }
+        (self.data / "cards" / "mage-card.json").write_text(
+            json.dumps(other_card, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        async def switch_card_then_fail(*args, **kwargs):
+            cfg_path = self.data / "config.json"
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_data["activeCardId"] = "mage-card"
+            cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False), encoding="utf-8")
+            raise rp_direct.DirectRpApiError("HTTP 502", category=ErrorCategory.NETWORK, http_status=502)
+
+        with mock.patch.object(rp_direct, "call_direct_llm", side_effect=switch_card_then_fail):
+            stale_retry_res = await slash_meta._handle_slash(mock.AsyncMock(), "/retry", "tok1")
+        self.assertFalse(stale_retry_res.ok)
+        # Must NOT falsely claim floor was restored when STALE_RESTORE occurred, nor create mage-card story
+        self.assertNotIn("已为你自动恢复原楼层", stale_retry_res.text)
+        self.assertFalse((self.data / "stories" / "mage-card.jsonl").exists())
+
+
 class TestSpresetRuntime(DirectRpFixture):
     def setUp(self):
         super().setUp()
