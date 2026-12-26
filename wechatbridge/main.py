@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import os
+import signal
 import stat
 import sys
 import time
@@ -19,7 +20,7 @@ from dataclasses import dataclass
 
 from . import __version__
 from .config import config, ensure_runtime_dirs
-from .ilink import SendResult, ILinkClient, send_succeeded
+from .ilink import SendResult, ILinkClient, ILinkState, send_succeeded
 from .runner_common import (
     KNOWN_BACKENDS,
     MAX_ADD_DIRS,
@@ -595,7 +596,27 @@ def _teardown_memory() -> None:
         logger.exception("teardown_memory failed (isolated)")
 
 
-async def main_loop() -> None:
+def _load_updates_buf(client) -> str:
+    """Read persisted get_updates_buf safely (returns "" for MagicMock states)."""
+    state = getattr(client, "state", None)
+    raw = getattr(state, "get_updates_buf", "")
+    return raw if isinstance(raw, str) else ""
+
+
+def _persist_updates_buf(client, buf: str) -> None:
+    """Persist get_updates_buf onto real ILinkState only (never touches test mocks)."""
+    if not isinstance(buf, str) or not buf:
+        return
+    state = getattr(client, "state", None)
+    if not isinstance(state, ILinkState):
+        return
+    if not state.bot_token or state.get_updates_buf == buf:
+        return
+    state.get_updates_buf = buf
+    state.save()
+
+
+async def main_loop(stop_event: asyncio.Event | None = None) -> None:
     """Main daemon loop: manages state, QR login, and message receiving."""
     ensure_runtime_dirs()
     # 同步文件遍历放到线程池，避免阻塞事件循环
@@ -610,34 +631,72 @@ async def main_loop() -> None:
     # v1.18.0: register memory provider + post-run hook (no-op when
     # WECHATBRIDGE_MEMORY=off: zero registration, no directory created).
     await asyncio.to_thread(_setup_memory)
+
+    if stop_event is None:
+        stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    sigterm_installed = False
+
+    def _on_sigterm() -> None:
+        if not stop_event.is_set():
+            logger.info("收到 SIGTERM 信号，开始优雅停机并排空在途消息...")
+            stop_event.set()
+
+    if hasattr(signal, "SIGTERM"):
+        try:
+            loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+            sigterm_installed = True
+        except (NotImplementedError, RuntimeError, ValueError):
+            sigterm_installed = False
+
     try:
-        await _main_loop_inner()
+        await _main_loop_inner(stop_event)
     finally:
+        if sigterm_installed:
+            try:
+                loop.remove_signal_handler(signal.SIGTERM)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+        if stop_event.is_set() and _background_tasks:
+            bg = list(_background_tasks)
+            for t in bg:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*bg, return_exceptions=True)
         await shutdown_background()
         await asyncio.to_thread(_teardown_memory)
 
 
-async def _main_loop_inner() -> None:
+async def _main_loop_inner(stop_event: asyncio.Event | None = None) -> None:
     """Inner daemon loop body; kept separate for seam-5 bounded shutdown."""
-    while True:
+    if stop_event is None:
+        stop_event = asyncio.Event()
+    while not stop_event.is_set():
         client = ILinkClient()
-        # 本轮 client 的在途消息任务（强引用持有，relogin 前排空，避免拿死连接发消息）
+        # 本轮 client 的在途消息任务（强引用持有，relogin/停机前排空，避免拿死连接发消息）
         msg_tasks: set = set()
         # 串行 worker 在登录成功后创建；登录失败路径下为 None（finally 需判空）。
         worker = None
+        get_updates_buf = ""
         try:
             state_loaded = client.state.load()
 
             if not state_loaded or not client.state.bot_token:
+                if stop_event.is_set():
+                    break
                 try:
                     success = await login_flow(client)
                 except Exception as e:
                     # 网络抖动/服务端异常不应直接杀死 daemon
                     logger.exception("登录流程异常，5 秒后重试: %s", e)
+                    if stop_event.is_set():
+                        break
                     await asyncio.sleep(5)
                     continue
                 if not success:
                     logger.warning("扫码超时，3 秒后重新获取二维码等待扫码")
+                    if stop_event.is_set():
+                        break
                     await asyncio.sleep(3)
                     continue
 
@@ -646,7 +705,7 @@ async def _main_loop_inner() -> None:
             logger.info("开始长轮询 iLink 消息 (baseurl=%s)", baseurl)
 
             # One serial worker per client generation: joining msg_tasks means the
-            # relogin finally block drains/cancels it before client.close().
+            # relogin/shutdown finally block drains/cancels it before client.close().
             _fail_waiters()
             worker = asyncio.create_task(_serial_worker(client))
             msg_tasks.add(worker)
@@ -657,15 +716,45 @@ async def _main_loop_inner() -> None:
 
             worker.add_done_callback(_on_worker_done)
 
-            # Inner loop: long-poll for messages
-            get_updates_buf = ""
+            # Inner loop: long-poll for messages (resume persisted cursor if any)
+            get_updates_buf = _load_updates_buf(client)
             fail_delay = 0.5  # 网络异常指数退避，封顶 30s
             consecutive_errors = 0
-            while True:
+            while not stop_event.is_set():
                 try:
-                    msgs, new_buf = await client.get_updates(
-                        get_updates_buf, baseurl, bot_token
+                    poll_task = asyncio.create_task(
+                        client.get_updates(get_updates_buf, baseurl, bot_token)
                     )
+                    stop_task = asyncio.create_task(stop_event.wait())
+                    try:
+                        await asyncio.wait(
+                            {poll_task, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except BaseException:
+                        if not poll_task.done():
+                            poll_task.cancel()
+                            try:
+                                await poll_task
+                            except BaseException:
+                                pass
+                        raise
+                    finally:
+                        if not stop_task.done():
+                            stop_task.cancel()
+                            try:
+                                await stop_task
+                            except asyncio.CancelledError:
+                                pass
+                    if stop_event.is_set():
+                        if not poll_task.done():
+                            poll_task.cancel()
+                            try:
+                                await poll_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
+                        break
+                    msgs, new_buf = await poll_task
                     fail_delay = 0.5  # 成功一次即重置退避
                     if consecutive_errors > 0:
                         logger.info(
@@ -680,6 +769,8 @@ async def _main_loop_inner() -> None:
                     if not client.state.bot_token:
                         logger.warning("Bot token 已失效，准备重新登录")
                         break
+                    if stop_event.is_set():
+                        break
                     # Network hiccup → 指数退避后重试
                     await asyncio.sleep(fail_delay)
                     fail_delay = min(fail_delay * 2, 30.0)
@@ -688,6 +779,7 @@ async def _main_loop_inner() -> None:
                 # Always update cursor with the server-returned value
                 get_updates_buf = new_buf
 
+                batch_tasks: list[asyncio.Task] = []
                 for msg in msgs:
                     msg_type = msg.get("message_type", 0)
                     if msg_type == 1:  # User message
@@ -699,10 +791,29 @@ async def _main_loop_inner() -> None:
                         t = asyncio.create_task(_enqueue_and_wait(client, msg))
                         msg_tasks.add(t)
                         t.add_done_callback(msg_tasks.discard)
+                        batch_tasks.append(t)
                     else:
                         logger.debug(
                             "跳过 message_type=%s", msg_type
                         )
+
+                if batch_tasks:
+                    batch_state = {"remaining": len(batch_tasks), "cancelled": False}
+                    batch_buf = new_buf
+
+                    def _on_batch_task_done(
+                        task, _st=batch_state, _buf=batch_buf, _client=client
+                    ):
+                        if task.cancelled():
+                            _st["cancelled"] = True
+                        _st["remaining"] -= 1
+                        if _st["remaining"] == 0 and not _st["cancelled"]:
+                            _persist_updates_buf(_client, _buf)
+
+                    for bt in batch_tasks:
+                        bt.add_done_callback(_on_batch_task_done)
+                elif not ((set(msg_tasks) | set(_active_msg_tasks)) - {worker}):
+                    _persist_updates_buf(client, get_updates_buf)
 
                 if not client.state.bot_token:
                     break
@@ -715,6 +826,7 @@ async def _main_loop_inner() -> None:
             # 结束，绝不能与消息任务一起 wait 到超时（空闲重登录会空等
             # _DRAIN_TIMEOUT_S），必须排除在外、之后单独 cancel 并 await 收口，
             # 再关连接，避免任务拿死 client 静默失败。
+            still_pending: set = set()
             drain_set = (set(msg_tasks) | set(_active_msg_tasks)) - {worker}
             if drain_set:
                 logger.info(
@@ -727,6 +839,8 @@ async def _main_loop_inner() -> None:
                     for t in still_pending:
                         t.cancel()
                     await asyncio.gather(*still_pending, return_exceptions=True)
+            if not still_pending and get_updates_buf:
+                _persist_updates_buf(client, get_updates_buf)
             _active_msg_tasks.clear()
             if worker is not None:
                 worker.cancel()
@@ -741,6 +855,10 @@ async def _main_loop_inner() -> None:
                     logger.exception(
                         "串行 worker 异常退出，继续关闭连接: %s", e)
             await client.close()
+
+        if stop_event.is_set():
+            logger.info("优雅停机完成")
+            break
 
         # Decide whether to re-login or exit
         if not client.state.bot_token:

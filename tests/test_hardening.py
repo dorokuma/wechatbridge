@@ -6561,9 +6561,13 @@ class TestPigCredentialScanRegression(unittest.TestCase):
                 with open(p, "wb") as f:
                     f.write(payload)
                 sources[tag] = payload
-            # One session-side source
-            sess_payload = b'{"sess":"sess-unique-payload-00002"}'
-            p = os.path.join(sess, "pig_persona.txt")
+            # One session-side credential source (non-secret persona text
+            # files are excluded from content-substring scanning to prevent
+            # false positives on normal documents).
+            sess_payload = b'{"token":"sess-unique-payload-00002"}'
+            d_sess_pig = os.path.join(sess, ".pig", "agent")
+            os.makedirs(d_sess_pig, exist_ok=True)
+            p = os.path.join(d_sess_pig, "auth.json")
             with open(p, "wb") as f:
                 f.write(sess_payload)
             sources["sess"] = sess_payload
@@ -7225,7 +7229,8 @@ class TestOutboxAndTokenRefreshRegression(unittest.IsolatedAsyncioTestCase):
             ("CCCCC", "ctx-2"),
         ])
 
-        # Case B: partial FAILED queues only unsent remainder ("BBBBBCCCCC")
+        # Case B: partial FAILED queues each unsent chunk independently
+        # (never joining chunks with "".join, which would glue code fences)
         self.main.remember_context_token("ctx-3", "u1")
         client.send_message = AsyncMock(side_effect=[SendResult.OK, SendResult.FAILED])
         with mock.patch.object(self.main.config, "message_chunk_chars", 5), \
@@ -7234,7 +7239,10 @@ class TestOutboxAndTokenRefreshRegression(unittest.IsolatedAsyncioTestCase):
             items = self.main._outbox_load()
 
         self.assertIs(res2, SendResult.FAILED)
-        self.assertEqual(items, [{"kind": "text", "text": "BBBBBCCCCC"}])
+        self.assertEqual(items, [
+            {"kind": "text", "text": "BBBBB"},
+            {"kind": "text", "text": "CCCCC"},
+        ])
 
 
 class TestWorkspaceDirResolutionRegression(unittest.IsolatedAsyncioTestCase):

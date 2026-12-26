@@ -752,3 +752,5 @@ def _reindex_runner(key: str, stop: threading.Event, rate_limit_s: float,
         job["total"] = result.get("total", 0)
     except Exception as e:
         logger.warning("reindex worker failed: %s", type(e).__name__)
+    finally:
+        store.close_thread_connections()

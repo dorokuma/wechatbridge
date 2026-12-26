@@ -41,7 +41,7 @@ from .security import (
     _live_key_in_path_names, _live_secret_in_bytes,
     _matches_session_secret_content, _ordered_cache_get,
     _ordered_cache_put, _redact_live_key, _sanitize_prompt_at_paths,
-    _stat_sig, is_dangerous, is_sensitive_artifact_path, sanitize_env,
+    _stat_sig, is_dangerous, is_sensitive_artifact_path, redact_sensitive_text, sanitize_env,
 )
 from .prefs import (
     BACKEND_SCOPED_KEYS, KNOWN_BACKENDS, _AGY_DEFAULT_SUFFIXES,

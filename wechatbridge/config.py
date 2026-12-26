@@ -40,20 +40,26 @@ def _load_env_file():
             logger.warning("WECHATBRIDGE_ENV_FILE 指定的 .env 文件不存在: %s", env_path)
         return
 
-    # 2. XDG_CONFIG_HOME/wechatbridge/<instance>.env
+    # 2. XDG_CONFIG_HOME/wechatbridge/<instance>.env + fallback to shared .env
+    #    for keys not defined in <instance>.env (_parse_env_file never overrides
+    #    keys already set in os.environ, so <instance>.env wins over shared .env).
     xdg_config = os.getenv("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
     instance = os.getenv("WECHATBRIDGE_INSTANCE", "default")
-    env_path = os.path.join(xdg_config, "wechatbridge", f"{instance}.env")
-    if os.path.exists(env_path):
-        logger.info("加载 .env 文件: %s", env_path)
-        _parse_env_file(env_path)
-        return
+    instance_env = os.path.join(xdg_config, "wechatbridge", f"{instance}.env")
+    shared_env = os.path.join(xdg_config, "wechatbridge", ".env")
+    loaded_xdg = False
+    if os.path.exists(instance_env):
+        logger.info("加载 .env 文件: %s", instance_env)
+        _parse_env_file(instance_env)
+        loaded_xdg = True
 
     # 3. XDG_CONFIG_HOME/wechatbridge/.env (instance-independent shared)
-    env_path = os.path.join(xdg_config, "wechatbridge", ".env")
-    if os.path.exists(env_path):
-        logger.info("加载 .env 文件: %s", env_path)
-        _parse_env_file(env_path)
+    if os.path.exists(shared_env) and os.path.abspath(shared_env) != os.path.abspath(instance_env):
+        logger.info("加载 .env 文件: %s", shared_env)
+        _parse_env_file(shared_env)
+        loaded_xdg = True
+
+    if loaded_xdg:
         return
 
     # 4. (Deprecated) Package parent directory — repo root .env

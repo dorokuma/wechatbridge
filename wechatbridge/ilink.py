@@ -29,6 +29,28 @@ logger = logging.getLogger("ilink")
 
 ILINK_BASE = config.ilink_base_url.rstrip("/")
 
+
+def _normalize_ilink_baseurl(baseurl) -> str:
+    """Normalize and enforce https:// for an iLink API baseurl.
+
+    Empty/None falls back to ``ILINK_BASE``; trailing slashes are stripped.
+    Non-HTTPS schemes, missing hostnames, or embedded userinfo are rejected
+    with ``ValueError`` so Bearer ``bot_token`` is never sent in cleartext.
+    """
+    raw = baseurl.strip() if isinstance(baseurl, str) else ""
+    if not raw:
+        raw = (ILINK_BASE or "").strip()
+    norm = raw.rstrip("/")
+    parsed = urlparse(norm)
+    if (
+        (parsed.scheme or "").lower() != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        raise ValueError(f"非法的 iLink baseurl（仅允许 https://）: {norm[:120]}")
+    return norm
+
 # WeChat image_item handles these well; other image/* (svg/heic/…) go as FILE.
 _DISPLAYABLE_IMAGE_MIMES = frozenset({
     "image/jpeg",
@@ -409,13 +431,14 @@ def _aes_padded_size(rawsize: int) -> int:
 
 
 class ILinkState:
-    """Persistent state for bot login (bot_token + baseurl)."""
+    """Persistent state for bot login (bot_token + baseurl + get_updates_buf)."""
 
     def __init__(self, path: str = config.state_file_path):
         self.path = path
         self.bot_token: str = ""
         self.baseurl: str = ""
         self.bound_at: int = 0
+        self.get_updates_buf: str = ""
 
     def load(self) -> bool:
         """Load state from file. Returns True if valid state loaded."""
@@ -426,11 +449,25 @@ class ILinkState:
         try:
             with open(self.path, "r") as f:
                 data = json.load(f)
-            self.bot_token = data.get("bot_token", "")
-            self.baseurl = data.get("baseurl", "")
+            if not isinstance(data, dict):
+                logger.warning("Invalid iLink state format, need to re-login")
+                return False
+            raw_token = data.get("bot_token", "")
+            self.bot_token = raw_token.strip() if isinstance(raw_token, str) else ""
+            raw_baseurl = data.get("baseurl", "")
             self.bound_at = data.get("bound_at", 0)
-            if not self.bot_token or not self.baseurl:
-                logger.warning("Incomplete iLink state file, need to re-login")
+            raw_buf = data.get("get_updates_buf", "")
+            self.get_updates_buf = raw_buf if isinstance(raw_buf, str) else ""
+            if not self.bot_token:
+                logger.warning("Incomplete iLink state file (missing bot_token), need to re-login")
+                return False
+            try:
+                self.baseurl = _normalize_ilink_baseurl(raw_baseurl)
+            except ValueError as e:
+                logger.warning("Invalid baseurl in iLink state (%s), need to re-login", e)
+                self.bot_token = ""
+                self.baseurl = ""
+                self.get_updates_buf = ""
                 return False
             logger.info(
                 "Loaded iLink state (bot_token=%s..., baseurl=%s)",
@@ -444,15 +481,17 @@ class ILinkState:
 
     def save(self) -> None:
         """Persist state to file with restricted permissions."""
+        norm_baseurl = self.baseurl.strip().rstrip("/") if isinstance(self.baseurl, str) else ""
         data = {
             "bot_token": self.bot_token,
-            "baseurl": self.baseurl,
+            "baseurl": norm_baseurl,
             "bound_at": self.bound_at or int(time.time()),
+            "get_updates_buf": self.get_updates_buf if isinstance(self.get_updates_buf, str) else "",
         }
         logger.info(
             "Saving iLink state (bot_token=%s..., baseurl=%s)",
             self.bot_token[:8] if len(self.bot_token) > 8 else "?",
-            self.baseurl,
+            norm_baseurl,
         )
         try:
             parent = os.path.dirname(os.path.abspath(self.path))
@@ -476,6 +515,7 @@ class ILinkState:
         self.bot_token = ""
         self.baseurl = ""
         self.bound_at = 0
+        self.get_updates_buf = ""
         if os.path.exists(self.path):
             os.remove(self.path)
             logger.info("Cleared iLink state file")
@@ -495,6 +535,7 @@ class ILinkClient:
             follow_redirects=True,
         )
         self.state = ILinkState()
+        self._last_media_caption_sent: bool = False
 
     async def close(self):
         await self.http_client.aclose()
@@ -553,7 +594,7 @@ class ILinkClient:
 
                 if status == "confirmed":
                     bot_token = data.get("bot_token", "")
-                    baseurl = data.get("baseurl", "")
+                    raw_baseurl = data.get("baseurl", "")
                     if not bot_token:
                         logger.warning(
                             "Status confirmed but no bot_token in response"
@@ -561,6 +602,7 @@ class ILinkClient:
                         await asyncio.sleep(backoff)
                         backoff = min(backoff * 2 * random.uniform(0.5, 1.5), 30.0)
                         continue
+                    baseurl = _normalize_ilink_baseurl(raw_baseurl)
                     logger.info("QR code confirmed! Bot token received.")
                     return bot_token, baseurl
 
@@ -759,6 +801,7 @@ class ILinkClient:
 
         Reference: hermes weixin.py _send_media ~L2110-2170
         """
+        self._last_media_caption_sent = False
         logger.info("send_media: %s for user %s", path, to_user_id)
         max_out = max(int(config.max_outbound_file_bytes), 1)
         aes_key = os.urandom(16)
@@ -859,7 +902,14 @@ class ILinkClient:
                 baseurl=baseurl,
                 bot_token=bot_token,
             )
-            if not send_succeeded(caption_result):
+            if caption_result is SendResult.TOKEN_INVALID:
+                logger.warning(
+                    "send_media: caption rejected (TOKEN_INVALID), short-circuiting media send"
+                )
+                return SendResult.TOKEN_INVALID
+            if send_succeeded(caption_result):
+                self._last_media_caption_sent = True
+            else:
                 logger.warning("send_media: caption send failed, continuing with media")
 
         media_ref_summary = "[图片]" if media_type == 1 else f"[文件] {filename}"
@@ -1089,7 +1139,9 @@ class ILinkClient:
 
     # ---- Image download and decryption ----
 
-    async def download_and_decrypt_media(self, media: dict) -> bytes:
+    async def download_and_decrypt_media(
+        self, media: dict, *, timeout: float = 30.0
+    ) -> bytes:
         """Download a CDN-encrypted media file (image or file), AES-128-ECB decrypt it,
         and return plaintext bytes.
 
@@ -1138,36 +1190,74 @@ class ILinkClient:
         if not _is_allowed_media_url(url):
             raise ValueError(f"拒绝非微信 CDN 下载地址: {url[:120]}")
 
-        # Stream download; abort as soon as size exceeds cap (even without Content-Length)
+        # Stream download with Accept-Encoding: identity, compression rejection,
+        # and ONE monotonic total deadline across headers + every chunk.
         max_in = max(int(config.max_inbound_file_bytes), 1)
         logger.info("Downloading encrypted media from CDN: %s", url[:80])
         t0 = time.time()
-        buf = bytearray()
-        async with self.http_client.stream(
-            "GET", url, timeout=30.0, follow_redirects=False,
-        ) as resp:
-            if getattr(resp, "is_redirect", False) or 300 <= getattr(resp, "status_code", 200) < 400:
-                status = getattr(resp, "status_code", "3xx")
-                raise RuntimeError(f"媒体下载失败（HTTP {status} 重定向拒绝）") from None
-            resp.raise_for_status()
-            cl = resp.headers.get("content-length")
-            if cl is not None:
+        deadline = time.monotonic() + float(timeout)
+
+        def _remaining() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            return left
+
+        async def _download_bounded() -> bytearray:
+            local_buf = bytearray()
+            async with self.http_client.stream(
+                "GET",
+                url,
+                timeout=timeout,
+                follow_redirects=False,
+                headers={"Accept-Encoding": "identity"},
+            ) as resp:
+                if getattr(resp, "is_redirect", False) or 300 <= getattr(resp, "status_code", 200) < 400:
+                    status = getattr(resp, "status_code", "3xx")
+                    raise RuntimeError(f"媒体下载失败（HTTP {status} 重定向拒绝）") from None
+                resp.raise_for_status()
                 try:
-                    declared = int(cl)
-                except ValueError:
-                    declared = None  # 非法 Content-Length 头忽略，由流式上限兜底
-                if declared is not None and declared > max_in:
-                    raise ValueError(
-                        f"入站文件过大（Content-Length {cl} > {max_in} 字节）"
-                    )
-            async for piece in resp.aiter_bytes():
-                if not piece:
-                    continue
-                if len(buf) + len(piece) > max_in:
-                    raise ValueError(
-                        f"入站文件过大（>{max_in} 字节，已中止下载）"
-                    )
-                buf.extend(piece)
+                    _hdrs = resp.headers
+                except Exception:
+                    _hdrs = {}
+                encoding = ((_hdrs.get("content-encoding") or "").strip().lower()) if hasattr(_hdrs, "get") else ""
+                if encoding and encoding != "identity":
+                    logger.error("媒体下载 Content-Encoding %s 拒绝", encoding)
+                    raise RuntimeError(
+                        f"媒体下载失败（Content-Encoding {encoding}）"
+                    ) from None
+                cl = _hdrs.get("content-length") if hasattr(_hdrs, "get") else None
+                if cl is not None:
+                    try:
+                        declared = int(cl)
+                    except ValueError:
+                        declared = None  # 非法 Content-Length 头忽略，由流式上限兜底
+                    if declared is not None and declared > max_in:
+                        raise ValueError(
+                            f"入站文件过大（Content-Length {cl} > {max_in} 字节）"
+                        )
+                aiter_ = resp.aiter_bytes()
+                while True:
+                    try:
+                        piece = await asyncio.wait_for(
+                            anext(aiter_), timeout=_remaining()
+                        )
+                    except StopAsyncIteration:
+                        break
+                    if not piece:
+                        continue
+                    if len(local_buf) + len(piece) > max_in:
+                        raise ValueError(
+                            f"入站文件过大（>{max_in} 字节，已中止下载）"
+                        )
+                    local_buf.extend(piece)
+            return local_buf
+
+        try:
+            buf = await asyncio.wait_for(_download_bounded(), timeout=_remaining())
+        except asyncio.TimeoutError:
+            logger.error("媒体下载超时（%.0fs）", timeout)
+            raise RuntimeError(f"媒体下载超时（{timeout:.0f}s）") from None
         enc_len = len(buf)
         if enc_len > max_in:
             raise ValueError(

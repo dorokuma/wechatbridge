@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import stat
 import uuid
 from dataclasses import dataclass, field
@@ -89,13 +90,124 @@ def detect_image_ext(data: bytes) -> str:
     return "bin"
 
 
+_SAFE_FILE_EXT_RE = re.compile(r"^\.[A-Za-z0-9]{1,16}\Z")
+
+
+def _sanitize_inbound_ext(file_name: str) -> str:
+    """Return a strictly whitelisted extension (``.[A-Za-z0-9]{1,16}``) or ``""``."""
+    raw_ext = os.path.splitext(os.path.basename(file_name or ""))[1]
+    return raw_ext if _SAFE_FILE_EXT_RE.match(raw_ext) else ""
+
+
 def _write_and_hash(save_path: str, data: bytes) -> tuple[str, int]:
-    """Write *data* once in a worker thread; return (sha256_hex, len)."""
-    h = hashlib.sha256()
-    with open(save_path, "wb") as f:
-        h.update(data)
-        f.write(data)
-    return h.hexdigest(), len(data)
+    """Write *data* exclusively with O_NOFOLLOW + mode 0o600; return (sha256_hex, len)."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(save_path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            h = hashlib.sha256()
+            h.update(data)
+            f.write(data)
+        return h.hexdigest(), len(data)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _write_private_media_and_hash(
+    session_dir: str, subdir: str, save_name: str, data: bytes
+) -> tuple[str, int]:
+    """Safely create *subdir* under *session_dir* (no symlink follow) and write *save_name* 0o600."""
+    if not os.path.lexists(session_dir):
+        os.makedirs(session_dir, mode=0o700, exist_ok=True)
+    use_fd = (
+        os.name != "nt"
+        and _HAS_O_DIRECTORY
+        and _HAS_O_NOFOLLOW
+        and os.open in getattr(os, "supports_dir_fd", ())
+    )
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    if use_fd:
+        sess_fd = _open_dir(session_dir)
+        sub_fd = -1
+        fd = -1
+        try:
+            try:
+                sub_fd = _open_dir(subdir, dir_fd=sess_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(subdir, mode=0o700, dir_fd=sess_fd)
+                except FileExistsError:
+                    pass
+                sub_fd = _open_dir(subdir, dir_fd=sess_fd)
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(sub_fd, 0o700)
+                except OSError:
+                    pass
+            fd = os.open(save_name, flags, 0o600, dir_fd=sub_fd)
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                h = hashlib.sha256()
+                h.update(data)
+                f.write(data)
+            return h.hexdigest(), len(data)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if sub_fd >= 0:
+                try:
+                    os.close(sub_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(sess_fd)
+            except OSError:
+                pass
+
+    # Non-POSIX / no-dir_fd fallback: refuse symlink/reparse parents
+    if _is_symlink_or_reparse(session_dir):
+        raise OSError(f"Refusing symlinked session dir: {session_dir}")
+    target_dir = os.path.join(session_dir, subdir)
+    if _is_symlink_or_reparse(target_dir):
+        raise OSError(f"Refusing symlinked media dir: {target_dir}")
+    if not os.path.isdir(target_dir):
+        try:
+            os.mkdir(target_dir, mode=0o700)
+        except FileExistsError:
+            pass
+    if _is_symlink_or_reparse(target_dir):
+        raise OSError(f"Refusing symlinked media dir: {target_dir}")
+    return _write_and_hash(os.path.join(target_dir, save_name), data)
 
 
 # Compatibility facade: tests patch ``wechatbridge.inbound_media._sha256_file_chunked``.
@@ -900,26 +1012,19 @@ async def download_and_save_media(
         try:
             if kind == "image":
                 ext = detect_image_ext(plain_bytes)
-                images_dir = os.path.join(session_dir, "images")
-                os.makedirs(images_dir, exist_ok=True)
-                try:
-                    os.chmod(images_dir, 0o700)
-                except OSError:
-                    pass
-                save_path = os.path.join(images_dir, f"{uuid.uuid4().hex[:12]}.{ext}")
+                subdir = "images"
+                save_name = f"{uuid.uuid4().hex[:12]}.{ext}"
+                save_path = os.path.join(session_dir, subdir, save_name)
                 mime = "image/" + ext
             else:
-                files_dir = os.path.join(session_dir, "files")
-                os.makedirs(files_dir, exist_ok=True)
-                try:
-                    os.chmod(files_dir, 0o700)
-                except OSError:
-                    pass
-                ext = os.path.splitext(os.path.basename(file_name or ""))[1]
+                subdir = "files"
+                ext = _sanitize_inbound_ext(file_name or "")
                 save_name = f"{uuid.uuid4().hex[:12]}{ext}" if ext else uuid.uuid4().hex[:12]
-                save_path = os.path.join(files_dir, save_name)
+                save_path = os.path.join(session_dir, subdir, save_name)
                 mime = ""
-            sha256, nbytes = await asyncio.to_thread(_write_and_hash, save_path, plain_bytes)
+            sha256, nbytes = await asyncio.to_thread(
+                _write_private_media_and_hash, session_dir, subdir, save_name, plain_bytes
+            )
             item = MediaItem(
                 kind=kind,
                 local_path=save_path,

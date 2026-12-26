@@ -264,7 +264,11 @@ class TestExtractArtifacts(unittest.TestCase):
         self.assertEqual(arts, [("doc.md", "/srv/ws/doc.md")])
 
     def test_parent_relative_link(self):
-        arts = self._extract("see [conf](../conf.yaml)", cwd="/srv/ws/sub")
+        from wechatbridge.dsh import extract_artifacts
+        # Escaping cwd without authorizing the parent root is pre-filtered out
+        self.assertEqual(self._extract("see [conf](../conf.yaml)", cwd="/srv/ws/sub"), [])
+        # Authorizing the parent via allowed_roots resolves and admits it
+        arts = extract_artifacts("see [conf](../conf.yaml)", cwd="/srv/ws/sub", allowed_roots=["/srv/ws"])
         self.assertEqual(arts, [("conf", "/srv/ws/conf.yaml")])
 
     def test_absolute_link(self):

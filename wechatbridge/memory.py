@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -143,18 +144,32 @@ def teardown_memory() -> None:
 # ---------------------------------------------------------------------------
 # Input normalisation / redaction
 # ---------------------------------------------------------------------------
+_RECALL_HEADER_MARKER = "[可能相关的历史 · 自动召回 · 仅供参考，可能已过时]"
+_RECALL_ITEM_LINE_RE = re.compile(r"^\d+\.\s+\d{4}-\d{2}-\d{2}（")
+
+
 def _strip_recall_header(text: str) -> str:
+    """Strip a leading auto-recall block prepended by prompting.py, preserving user text after it."""
     if not text:
         return ""
-    marker = "[可能相关的历史 · 自动召回 · 仅供参考，可能已过时]"
-    if marker in text:
-        text = text.split(marker, 1)[0]
-    return text.strip()
+    stripped = text.lstrip()
+    if not stripped.startswith(_RECALL_HEADER_MARKER):
+        return text.strip()
+    parts = stripped.split("\n\n")
+    if len(parts) < 2:
+        return ""
+    idx = 1
+    while idx < len(parts) and _RECALL_ITEM_LINE_RE.match(parts[idx].lstrip()):
+        idx += 1
+    return "\n\n".join(parts[idx:]).strip()
 
 
 def _normalize_user_text(rec: TurnRecord, session_dir: str = "") -> str:
-    raw = rec.pre_assembly_user_text or rec.user_text or rec.raw_user_text or ""
-    text = _strip_recall_header(raw)
+    if rec.pre_assembly_user_text:
+        text = rec.pre_assembly_user_text.strip()
+    else:
+        raw = rec.user_text or rec.raw_user_text or ""
+        text = _strip_recall_header(raw)
     # Synthetic scaffolding: normalise to stable markers (never store the
     # generic "please describe this image" prompt as a user question).
     if text in ("请描述这张图片的内容", "请描述图片", "请分析这个文件", "请分析文件"):
@@ -375,53 +390,21 @@ def _ingest_turn_sync(p: dict) -> None:
         db_path = os.path.join(base, "memory.db")
         store.init_db(db_path)
         conn = store.get_connection(db_path)
-        target_epoch = store.current_epoch(conn)
-        # Bind every write (including the epoch floor) to this payload's db
-        # path, so a cold-start /new followed by a turn persists its epoch
-        # and the value survives a restart without rolling back.
-        if target_epoch > store.get_epoch(conn):
-            store.set_meta("epoch", str(target_epoch), conn)
         session_dir = p.get("session_dir", "")
-
-        turn_id = None
         dedup = p["dedup_key"]
+
+        # Fast-path idempotency check before doing disk archiving / Pillow dhash.
         if dedup:
             exist = conn.execute(
                 "SELECT id, reply_text FROM turns WHERE dedup_key = ?", (dedup,)
             ).fetchone()
-            if exist:
-                # A cancelled/failed turn can leave an EMPTY reply_text behind
-                # while its dedup_key stays locked forever. A later genuinely
-                # successful payload for the SAME messages fills that empty
-                # row instead of dropping the reply or inserting a duplicate.
-                # Every other dedup hit stays idempotent (no-op).
-                if not (exist[1] or "").strip() and (p["reply_text"] or "").strip():
-                    conn.execute(
-                        "UPDATE turns SET ts = ?, epoch = ?, backend = ?, model = ?, "
-                        "status = ?, continued = ?, send_ok = ?, reply_text = ?, "
-                        "artifacts_json = ? WHERE id = ?",
-                        (now, target_epoch, p["backend"], p["model"], p["status"],
-                         1 if p["continued"] else 0,
-                         None if p["send_ok"] is None else (1 if p["send_ok"] else 0),
-                         p["reply_text"], p["artifacts"], exist[0]),
-                    )
-                    logger.info("memory_dedup_filled turn_id=%d", exist[0])
-                    turn_id = exist[0]
-                else:
-                    return  # idempotent: already ingested
-        if turn_id is None:
-            cur = conn.execute(
-                "INSERT INTO turns(ts, epoch, backend, model, status, continued, send_ok, "
-                "dedup_key, user_text, reply_text, artifacts_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (now, target_epoch, p["backend"], p["model"], p["status"],
-                 1 if p["continued"] else 0,
-                 None if p["send_ok"] is None else (1 if p["send_ok"] else 0),
-                 dedup, p["user_text"], p["reply_text"], p["artifacts"]),
-            )
-            turn_id = cur.lastrowid
+            if exist and not (not (exist[1] or "").strip() and (p["reply_text"] or "").strip()):
+                return  # idempotent: already ingested
+
+        # Step 1 (outside SQLite write transaction): archive files & compute dhash
+        # so the write lock is never held across filesystem I/O or Pillow work.
         media_root = os.path.join(base, "media")
-        sha_by_ord: dict = {}
+        prepared_media: list[tuple[str, str, str, int, str, str, str, str]] = []
         for item in p["media"]:
             if getattr(item, "kind", "") in ("voice", "video"):
                 # voice is transcript-only, already in user_text; video stays
@@ -445,24 +428,93 @@ def _ingest_turn_sync(p: dict) -> None:
                     size = os.path.getsize(fp)
                 except OSError:
                     size = 0
-            # Refresh last_used (LRU, not FIFO), restore a non-empty rel_path
-            # after a prior eviction, and correct size (oracle/reviewer media).
-            conn.execute(
-                "INSERT INTO media(sha256, kind, mime, size, rel_path, "
-                "original_name, dhash, first_seen, last_used) VALUES(?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(sha256) DO UPDATE SET "
-                "last_used=excluded.last_used, rel_path=excluded.rel_path, "
-                "size=excluded.size",
-                (sha, getattr(item, "kind", ""), getattr(item, "mime", ""),
-                 size, rel, getattr(item, "original_name", ""),
-                 dhash, now, now),
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO turn_media(turn_id, sha256, ord) VALUES(?,?,?)",
-                (turn_id, sha, count_media),
-            )
-            sha_by_ord[count_media] = sha
-            count_media += 1
+            prepared_media.append((
+                sha, getattr(item, "kind", ""), getattr(item, "mime", ""),
+                size, rel, getattr(item, "original_name", ""), dhash, fp,
+            ))
+
+        # Step 2: ONE atomic BEGIN IMMEDIATE transaction for epoch + turns +
+        # media + turn_media so concurrent _cleanup_orphan_media can never see
+        # an unlinked media row or cascade-delete a live turn_media link.
+        sha_by_ord: dict = {}
+        dedup_filled_id: int | None = None
+        turn_id = None
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            target_epoch = store.current_epoch(conn)
+            if target_epoch > store.get_epoch(conn):
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES ('epoch', ?)",
+                    (str(target_epoch),),
+                )
+            if dedup:
+                exist = conn.execute(
+                    "SELECT id, reply_text FROM turns WHERE dedup_key = ?", (dedup,)
+                ).fetchone()
+                if exist:
+                    if not (exist[1] or "").strip() and (p["reply_text"] or "").strip():
+                        conn.execute(
+                            "UPDATE turns SET ts = ?, epoch = ?, backend = ?, model = ?, "
+                            "status = ?, continued = ?, send_ok = ?, reply_text = ?, "
+                            "artifacts_json = ? WHERE id = ?",
+                            (now, target_epoch, p["backend"], p["model"], p["status"],
+                             1 if p["continued"] else 0,
+                             None if p["send_ok"] is None else (1 if p["send_ok"] else 0),
+                             p["reply_text"], p["artifacts"], exist[0]),
+                        )
+                        dedup_filled_id = exist[0]
+                        turn_id = exist[0]
+                    else:
+                        conn.execute("ROLLBACK")
+                        return  # idempotent: already ingested
+            if turn_id is None:
+                cur = conn.execute(
+                    "INSERT INTO turns(ts, epoch, backend, model, status, continued, send_ok, "
+                    "dedup_key, user_text, reply_text, artifacts_json) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (now, target_epoch, p["backend"], p["model"], p["status"],
+                     1 if p["continued"] else 0,
+                     None if p["send_ok"] is None else (1 if p["send_ok"] else 0),
+                     dedup, p["user_text"], p["reply_text"], p["artifacts"]),
+                )
+                turn_id = cur.lastrowid
+
+            for sha, kind, mime, size, rel, orig_name, dhash, _fp in prepared_media:
+                # Refresh last_used (LRU, not FIFO), restore a non-empty rel_path
+                # after a prior eviction, and correct size (oracle/reviewer media).
+                conn.execute(
+                    "INSERT INTO media(sha256, kind, mime, size, rel_path, "
+                    "original_name, dhash, first_seen, last_used) VALUES(?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(sha256) DO UPDATE SET "
+                    "last_used=excluded.last_used, rel_path=excluded.rel_path, "
+                    "size=excluded.size",
+                    (sha, kind, mime, size, rel, orig_name, dhash, now, now),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO turn_media(turn_id, sha256, ord) VALUES(?,?,?)",
+                    (turn_id, sha, count_media),
+                )
+                sha_by_ord[count_media] = sha
+                count_media += 1
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+        if dedup_filled_id is not None:
+            logger.info("memory_dedup_filled turn_id=%d", dedup_filled_id)
+
+        # If a previously-orphaned file with the same sha256 was unlinked on
+        # disk by a concurrent orphan cleanup right before COMMIT, restore the
+        # disk copy now that our turn_media link is committed.
+        for sha, _kind, _mime, _size, rel, _orig, _dhash, fp in prepared_media:
+            dst = os.path.join(media_root, rel)
+            if not os.path.isfile(dst) and fp and os.path.isfile(fp):
+                store.archive_media(fp, media_root, sha)
+
         store.evict_media_lru(media_root, conn)
         # v1.19.0: vector enrichment is a SEPARATE isolated step AFTER all
         # text/media rows are safely in SQLite. It never blocks or discards
@@ -490,21 +542,53 @@ def _ingest_turn_sync(p: dict) -> None:
 # Business handlers for /recall and /memory (wired by Commit 3)
 # ---------------------------------------------------------------------------
 def _cleanup_orphan_media(conn) -> None:
-    """Remove media rows (and disk files) with no remaining turn_media link."""
-    orphans = conn.execute(
-        "SELECT m.sha256, m.rel_path FROM media m WHERE NOT EXISTS "
-        "(SELECT 1 FROM turn_media tm WHERE tm.sha256 = m.sha256)"
-    ).fetchall()
-    base = store.memory_dir()
-    for sha, rel in orphans:
-        if rel:
-            try:
-                os.unlink(os.path.join(base, "media", rel))
-            except OSError:
-                pass
-        # v1.19.0: drop the orphan's media vectors in the same pass.
-        conn.execute("DELETE FROM embeddings WHERE owner_type = 'media' AND owner_id = ?", (sha,))
-        conn.execute("DELETE FROM media WHERE sha256 = ?", (sha,))
+    """Atomically remove unreferenced media rows in a transaction, then unlink disk files."""
+    base = ""
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                base = os.path.dirname(os.path.abspath(row[2]))
+                break
+    except Exception:
+        pass
+    if not base:
+        base = store.memory_dir()
+
+    deleted_rels: list[str] = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        orphans = conn.execute(
+            "SELECT m.sha256, m.rel_path FROM media m WHERE NOT EXISTS "
+            "(SELECT 1 FROM turn_media tm WHERE tm.sha256 = m.sha256)"
+        ).fetchall()
+        for sha, rel in orphans:
+            cur = conn.execute(
+                "DELETE FROM media WHERE sha256 = ? AND NOT EXISTS "
+                "(SELECT 1 FROM turn_media tm WHERE tm.sha256 = media.sha256)",
+                (sha,),
+            )
+            if cur.rowcount > 0:
+                # v1.19.0: drop the orphan's media vectors in the same transaction.
+                conn.execute(
+                    "DELETE FROM embeddings WHERE owner_type = 'media' AND owner_id = ?",
+                    (sha,),
+                )
+                if rel:
+                    deleted_rels.append(rel)
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+
+    media_root = os.path.join(base, "media")
+    for rel in deleted_rels:
+        try:
+            os.unlink(os.path.join(media_root, rel))
+        except OSError:
+            pass
 
 
 def _vector_status(conn=None) -> dict:

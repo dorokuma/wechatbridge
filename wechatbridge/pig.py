@@ -40,6 +40,7 @@ from .runner_common import (
     is_dangerous,
     is_sensitive_artifact_path,
     path_is_under,
+    redact_sensitive_text,
     terminate_process,
     _live_key_in_path_names,
     _register_active_pig_session,
@@ -918,7 +919,8 @@ def _parse_pig_output(
         display += "\n\n⚠️（输出达到单轮长度上限已截断，可发送“继续”接着输出）"
     if not display and not artifacts:
         display = EMPTY_REPLY
-    display = _redact_key(display)
+    if display and display != EMPTY_REPLY:
+        display = _redact_key(redact_sensitive_text(display, session_dir=session_dir))
     return display, artifacts, False, ""
 
 

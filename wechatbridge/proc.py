@@ -44,7 +44,8 @@ async def terminate_process(
     the root's returncode, escalate to SIGKILL only when the root is
     still running — agy/codex/dsh/grok callers are untouched.
     """
-    if not process or not process.pid:
+    pid = getattr(process, "pid", None) if process is not None else None
+    if not process or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return
     try:
         if hasattr(os, "getpgid") and hasattr(os, "killpg"):

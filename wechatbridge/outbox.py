@@ -225,7 +225,11 @@ def _outbox_load_state() -> OutboxState:
         if kind == _OUTBOX_TEXT and isinstance(entry_item.get("text"), str):
             state.items.append({"kind": _OUTBOX_TEXT, "text": entry_item["text"]})
         elif kind == _OUTBOX_MEDIA and isinstance(entry_item.get("path"), str):
-            state.items.append({"kind": _OUTBOX_MEDIA, "path": entry_item["path"]})
+            rec = {"kind": _OUTBOX_MEDIA, "path": entry_item["path"]}
+            cap = entry_item.get("caption")
+            if isinstance(cap, str) and cap:
+                rec["caption"] = cap
+            state.items.append(rec)
     if not state.items:
         state.flush_header_sent = False
     return state
@@ -297,14 +301,16 @@ def _retry_dirty_save() -> None:
     _outbox_save_state(state)
 
 
-def _outbox_append(item: dict) -> None:
-    """Append one undeliverable payload, applying the count/size caps.
+def _outbox_append_many(new_items: list[dict]) -> None:
+    """Append one or more undeliverable payloads atomically under caps.
 
     Called with ``_outbox_lock`` already held by the public entry point; this
     helper never acquires it itself (F6).
     """
+    if not new_items:
+        return
     state = _outbox_load_state()
-    state.items.append(item)
+    state.items.extend(new_items)
     max_items = max(1, int(getattr(config, "pending_reply_max_items", 30) or 30))
     max_bytes = max(1024, int(getattr(config, "pending_reply_max_bytes", 1024 * 1024) or 1024 * 1024))
     dropped = 0
@@ -336,11 +342,20 @@ def _outbox_append(item: dict) -> None:
     _outbox_save_state(state)
 
 
+def _outbox_append(item: dict) -> None:
+    """Append one undeliverable payload, applying the count/size caps."""
+    _outbox_append_many([item])
+
+
 async def _deliver_now(client: ILinkClient, item: dict, context_token: str):
     """Attempt one outbox payload with *context_token*; return a SendResult."""
     if item.get("kind") == _OUTBOX_MEDIA:
         return await send_media_to_user(
-            client, item["path"], context_token=context_token, queue_on_failure=False,
+            client,
+            item["path"],
+            caption=item.get("caption", ""),
+            context_token=context_token,
+            queue_on_failure=False,
         )
     return await send_to_user(
         client, item.get("text", ""), context_token=context_token, queue_on_failure=False,
@@ -517,7 +532,18 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
             else:
                 # Keep this and every later entry untouched: order must not
                 # change, and the token is dead for all of them anyway.
-                remaining.extend(items[idx:])
+                # If a media item's caption already landed before the media
+                # itself failed, strip the delivered caption so the next flush
+                # does not send it a second time.
+                kept_cur = item
+                if (
+                    item.get("kind") == _OUTBOX_MEDIA
+                    and item.get("caption")
+                    and getattr(client, "_last_media_caption_sent", False) is True
+                ):
+                    kept_cur = {k: v for k, v in item.items() if k != "caption"}
+                remaining.append(kept_cur)
+                remaining.extend(items[idx + 1:])
                 break
 
         if remaining:
@@ -596,15 +622,28 @@ async def send_to_user(
             if send_succeeded(result):
                 return result
     if queue_on_failure:
-        unsent_text = "".join(remaining)
-        if unsent_text:
-            logger.warning("回复发送失败（%s），已写入待发队列", getattr(result, "name", result))
+        unsent_chunks = [c for c in remaining if c]
+        if unsent_chunks:
+            logger.warning(
+                "回复发送失败（%s），已写入待发队列（%d 块）",
+                getattr(result, "name", result),
+                len(unsent_chunks),
+            )
             async with _outbox_lock:
-                _outbox_append({"kind": _OUTBOX_TEXT, "text": unsent_text})
+                _outbox_append_many(
+                    [{"kind": _OUTBOX_TEXT, "text": chunk} for chunk in unsent_chunks]
+                )
     return result
 
 
 _ORIG_SEND_TO_USER = send_to_user
+
+
+def _make_media_outbox_entry(path: str, caption: str) -> dict:
+    entry = {"kind": _OUTBOX_MEDIA, "path": path}
+    if caption:
+        entry["caption"] = caption
+    return entry
 
 
 async def send_media_to_user(
@@ -617,6 +656,7 @@ async def send_media_to_user(
     queue_on_failure: bool = True,
 ):
     """Send one media file through the same token-refresh + outbox rules."""
+    pending_caption = caption if isinstance(caption, str) else ""
     token = context_token
     newest = get_latest_context_token()
     if newest:
@@ -626,37 +666,45 @@ async def send_media_to_user(
         logger.warning("无法发送文件（to_user=%s token=%s）", bool(to_user), bool(token))
         if queue_on_failure and path:
             async with _outbox_lock:
-                _outbox_append({"kind": _OUTBOX_MEDIA, "path": path})
+                _outbox_append(_make_media_outbox_entry(path, pending_caption))
         return SendResult.FAILED
 
+    if isinstance(getattr(client, "_last_media_caption_sent", None), bool):
+        client._last_media_caption_sent = False
     result = await client.send_media(
         to_user_id=to_user,
         baseurl=client.state.baseurl,
         bot_token=client.state.bot_token,
         context_token=token,
         path=path,
-        caption=caption,
+        caption=pending_caption,
     )
+    if getattr(client, "_last_media_caption_sent", False) is True:
+        pending_caption = ""
     if send_succeeded(result):
         return result
     if result is SendResult.TOKEN_INVALID:
         fresh = get_latest_context_token()
         if fresh and fresh != token:
             logger.info("context_token 已失效，用最新 token 重发文件一次")
+            if isinstance(getattr(client, "_last_media_caption_sent", None), bool):
+                client._last_media_caption_sent = False
             result = await client.send_media(
                 to_user_id=to_user,
                 baseurl=client.state.baseurl,
                 bot_token=client.state.bot_token,
                 context_token=fresh,
                 path=path,
-                caption=caption,
+                caption=pending_caption,
             )
+            if getattr(client, "_last_media_caption_sent", False) is True:
+                pending_caption = ""
             if send_succeeded(result):
                 return result
     if queue_on_failure and path:
         logger.warning("文件发送失败（%s），已写入待发队列: %s", getattr(result, "name", result), path)
         async with _outbox_lock:
-            _outbox_append({"kind": _OUTBOX_MEDIA, "path": path})
+            _outbox_append(_make_media_outbox_entry(path, pending_caption))
     return result
 
 

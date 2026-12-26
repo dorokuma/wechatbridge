@@ -62,16 +62,20 @@ class GrokAuthSyncTest(unittest.TestCase):
     def test_regular_session_file_promotes_to_host_and_relinks(self):
         # session carries NEW credentials as a regular file (CLI rename broke
         # the symlink); host still has OLD credentials
-        _write_json(self.dest, {"probe": "new"})
-        _write_json(self.host_auth, {"probe": "old"})
+        new_cred = {"https://auth.x.ai::u1": {"key": "fake-new-key", "refresh_token": "fake-new-refresh"}}
+        old_cred = {"https://auth.x.ai::u1": {"key": "fake-old-key", "refresh_token": "fake-old-refresh"}}
+        _write_json(self.dest, new_cred)
+        _write_json(self.host_auth, old_cred)
 
         self.assertTrue(_sync_grok_auth(self.grok_dir))
-        self.assertEqual(_read_json(self.host_auth), {"probe": "new"})
+        self.assertEqual(_read_json(self.host_auth), new_cred)
         self.assertTrue(_is_symlink_to(self.dest, self.host_auth))
 
     def test_cli_rename_over_symlink_promotes_on_next_sync(self):
         # start as a correct symlink
-        _write_json(self.host_auth, {"probe": "old"})
+        old_cred = {"https://auth.x.ai::u1": {"key": "fake-old-key", "refresh_token": "fake-old-refresh"}}
+        new_cred = {"https://auth.x.ai::u1": {"key": "fake-new-key", "refresh_token": "fake-new-refresh"}}
+        _write_json(self.host_auth, old_cred)
         self.assertTrue(_sync_grok_auth(self.grok_dir))
         self.assertTrue(_is_symlink_to(self.dest, self.host_auth))
 
@@ -79,32 +83,35 @@ class GrokAuthSyncTest(unittest.TestCase):
         # with a regular file holding the new credentials
         fd, tmp = tempfile.mkstemp(dir=self.grok_dir, prefix=".auth.json.", suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"probe": "new"}, f)
+            json.dump(new_cred, f)
         os.replace(tmp, self.dest)
         self.assertTrue(_session_auth_is_regular(self.dest))
 
         # next message sync must promote and re-link
         self.assertTrue(_sync_grok_auth(self.grok_dir))
-        self.assertEqual(_read_json(self.host_auth), {"probe": "new"})
+        self.assertEqual(_read_json(self.host_auth), new_cred)
         self.assertTrue(_is_symlink_to(self.dest, self.host_auth))
 
     def test_correct_symlink_untouched(self):
-        _write_json(self.host_auth, {"probe": "old"})
+        old_cred = {"https://auth.x.ai::u1": {"key": "fake-old-key"}}
+        _write_json(self.host_auth, old_cred)
         self.assertTrue(_sync_grok_auth(self.grok_dir))
         link_target = os.readlink(self.dest)
 
         self.assertTrue(_sync_grok_auth(self.grok_dir))
         self.assertEqual(os.readlink(self.dest), link_target)
-        self.assertEqual(_read_json(self.host_auth), {"probe": "old"})
+        self.assertEqual(_read_json(self.host_auth), old_cred)
 
     def test_missing_session_file_creates_symlink(self):
-        _write_json(self.host_auth, {"probe": "old"})
+        _write_json(self.host_auth, {"https://auth.x.ai::u1": {"key": "fake-old-key"}})
         self.assertTrue(_sync_grok_auth(self.grok_dir))
         self.assertTrue(_is_symlink_to(self.dest, self.host_auth))
 
     def test_promote_failure_keeps_session_file(self):
-        _write_json(self.dest, {"probe": "new"})
-        _write_json(self.host_auth, {"probe": "old"})
+        new_cred = {"https://auth.x.ai::u1": {"key": "fake-new-key"}}
+        old_cred = {"https://auth.x.ai::u1": {"key": "fake-old-key"}}
+        _write_json(self.dest, new_cred)
+        _write_json(self.host_auth, old_cred)
         with mock.patch(
             "wechatbridge.grok._atomic_copy_auth", return_value=False
         ) as copy_mock:
@@ -112,25 +119,27 @@ class GrokAuthSyncTest(unittest.TestCase):
 
         # session file must NOT be unlinked; host must NOT be overwritten
         self.assertTrue(_session_auth_is_regular(self.dest))
-        self.assertEqual(_read_json(self.dest), {"probe": "new"})
-        self.assertEqual(_read_json(self.host_auth), {"probe": "old"})
+        self.assertEqual(_read_json(self.dest), new_cred)
+        self.assertEqual(_read_json(self.host_auth), old_cred)
         copy_mock.assert_called_once_with(self.dest, self.host_auth)
 
     def test_host_missing_regular_session_promotes(self):
         # no host auth.json at all; session has refreshed credentials
-        _write_json(self.dest, {"probe": "new"})
+        new_cred = {"https://auth.x.ai::u1": {"key": "fake-new-key"}}
+        _write_json(self.dest, new_cred)
         self.assertTrue(_sync_grok_auth(self.grok_dir))
-        self.assertEqual(_read_json(self.host_auth), {"probe": "new"})
+        self.assertEqual(_read_json(self.host_auth), new_cred)
         self.assertTrue(_is_symlink_to(self.dest, self.host_auth))
 
     def test_host_dir_missing_regular_session_promotes_and_creates_host_dir(self):
         # host dir removed entirely (never ran `grok login`): promote must
         # create it (0o700) before the atomic copy
+        new_cred = {"https://auth.x.ai::u1": {"key": "fake-new-key"}}
         shutil.rmtree(self.host_dir)
-        _write_json(self.dest, {"probe": "new"})
+        _write_json(self.dest, new_cred)
 
         self.assertTrue(_sync_grok_auth(self.grok_dir))
-        self.assertEqual(_read_json(self.host_auth), {"probe": "new"})
+        self.assertEqual(_read_json(self.host_auth), new_cred)
         self.assertTrue(_is_symlink_to(self.dest, self.host_auth))
 
     def test_empty_session_file_not_promoted(self):

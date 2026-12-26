@@ -21,7 +21,7 @@ from .formatting import (
     format_artifact_send_failure_notice,
     format_oversized_artifact_notice,
 )
-from .ilink import send_succeeded
+from .ilink import SendResult, send_succeeded
 from .outbox import send_media_to_user as _orig_send_media_to_user
 from .outbox import send_to_user as _orig_send_to_user
 from .result import resolve_facade_attr
@@ -81,12 +81,16 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
             if ok:
                 add_dirs.append(resolved)
 
-    async def _notify_failure(name: str, reason: str) -> None:
+    async def _notify_failure(
+        name: str, reason: str, *, queue_on_failure: bool = True
+    ) -> None:
+        kwargs = {"context_token": context_token, "to_user": from_user}
+        if not queue_on_failure:
+            kwargs["queue_on_failure"] = False
         await send_to_user(
             client,
             format_artifact_send_failure_notice(_redact_live_key(name), reason),
-            context_token=context_token,
-            to_user=from_user,
+            **kwargs,
         )
 
     for idx, (art_name, art_path) in enumerate(artifacts):
@@ -179,9 +183,17 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
             )
             if send_succeeded(media_result):
                 logger.info("Artifact sent: %s -> %s", art_name, from_user)
+            elif media_result is SendResult.TOKEN_INVALID:
+                # send_media_to_user has already queued the file in outbox for
+                # delivery on the next inbound token; do NOT append a bogus
+                # failure notice behind it.
+                logger.info(
+                    "Artifact deferred to outbox (context_token invalid): %s -> %s",
+                    art_name, from_user,
+                )
             else:
                 logger.warning("Failed to send artifact: %s", art_name)
-                await _notify_failure(art_name, "send_failed")
+                await _notify_failure(art_name, "send_failed", queue_on_failure=False)
         except Exception as e:
             logger.exception("Error sending artifact %s: %s", art_name, e)
             try:

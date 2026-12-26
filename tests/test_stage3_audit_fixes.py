@@ -1,0 +1,1382 @@
+"""Stage 3 audit regression tests covering all 11 verified defects (#1-#11)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+from unittest.mock import AsyncMock, MagicMock
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+# ===========================================================================
+# Defect #1: security redaction, structured secret fields, no persona false-hit
+# ===========================================================================
+class TestDefect1SecurityRedactionAndScan(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d1-")
+        self.addCleanup(self.td.cleanup)
+        self.host_home = os.path.join(self.td.name, "host")
+        self.sess = os.path.join(self.td.name, "sess")
+        self.dsh_home = os.path.join(self.td.name, "dsh_home")
+        self.dsh_state = os.path.join(self.td.name, "dsh_state")
+        self.state_file = os.path.join(self.td.name, ".ilink_state.json")
+        for d in (self.host_home, self.sess, self.dsh_home, self.dsh_state):
+            os.makedirs(d, exist_ok=True)
+        from wechatbridge import security as sec
+        with sec._CRED_CACHE_LOCK:
+            sec._CRED_FILE_CACHE.clear()
+            sec._LIVE_KEY_CLEAN_CACHE.clear()
+            sec._CAND_CRED_CLEAN_CACHE.clear()
+
+    def _env_patches(self, extra_env=None):
+        from wechatbridge import security as sec
+        env = {
+            "WECHATBRIDGE_HOST_HOME": self.host_home,
+            "HOME": self.host_home,
+            "WECHATBRIDGE_MAGPIE_API_KEY": "",
+            "MAGPIE_API_KEY": "",
+            "CODEX_API_KEY": "",
+            "XAI_API_KEY": "",
+            "WECHATBRIDGE_GEMINI_API_KEY": "",
+            "WECHATBRIDGE_OPENAI_EMBED_API_KEY": "",
+            "WECHATBRIDGE_RECALL_RERANK_API_KEY": "",
+        }
+        if extra_env:
+            env.update(extra_env)
+        return (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(sec, "host_dsh_home", return_value=self.dsh_home),
+            mock.patch.object(sec.config, "dsh_state_dir", self.dsh_state),
+            mock.patch.object(sec.config, "state_file_path", self.state_file),
+            mock.patch.object(sec.config, "magpie_api_key", ""),
+            mock.patch.object(sec.config, "gemini_api_key", ""),
+            mock.patch.object(sec.config, "openai_embed_api_key", ""),
+            mock.patch.object(sec.config, "recall_rerank_api_key", ""),
+        )
+
+    def test_codex_xai_and_ilink_bot_token_in_live_keys_and_blocked(self):
+        from wechatbridge import security as sec
+
+        codex_probe = "probe-codex-live-11112222"
+        xai_probe = "probe-xai-live-33334444"
+        bot_probe = "probe-ilink-bot-55556666"
+        with open(self.state_file, "w", encoding="utf-8") as f:
+            json.dump({"bot_token": bot_probe, "baseurl": "https://ilink.test"}, f)
+
+        patches = self._env_patches({"CODEX_API_KEY": codex_probe, "XAI_API_KEY": xai_probe})
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            keys = sec._iter_live_magpie_keys()
+            self.assertIn(codex_probe, keys)
+            self.assertIn(xai_probe, keys)
+            self.assertIn(bot_probe, keys)
+
+            red = sec.redact_sensitive_text(
+                f"a={codex_probe} b={xai_probe} c={bot_probe}", session_dir=self.sess
+            )
+            self.assertNotIn(codex_probe, red)
+            self.assertNotIn(xai_probe, red)
+            self.assertNotIn(bot_probe, red)
+            self.assertEqual(red.count("[REDACTED]"), 3)
+
+            for name, payload in (
+                ("codex_leak.txt", f"here is {codex_probe}\n".encode()),
+                ("xai_big.txt", b"X" * (300 * 1024) + xai_probe.encode()),
+                ("bot_leak.txt", f"tok={bot_probe}".encode()),
+                (f"report_{bot_probe}.txt", b"benign"),
+            ):
+                p = os.path.join(self.sess, name)
+                with open(p, "wb") as f:
+                    f.write(payload)
+                self.assertTrue(sec.is_sensitive_artifact_path(p, self.sess), f"{name} must be blocked")
+
+    def test_structured_secret_fields_scanned_individually(self):
+        from wechatbridge import security as sec
+
+        codex_dir = os.path.join(self.host_home, ".codex")
+        grok_dir = os.path.join(self.host_home, ".grok")
+        os.makedirs(codex_dir, exist_ok=True)
+        os.makedirs(grok_dir, exist_ok=True)
+
+        codex_acc = "codex-access-probe-99887766"
+        grok_ref = "grok-refresh-probe-55443322"
+        dsh_probe = "dsh-yaml-probe-11223344"
+        rp_probe = "rp-gemini-probe-77665544"
+
+        with open(os.path.join(codex_dir, "auth.json"), "w", encoding="utf-8") as f:
+            json.dump({"auth_mode": "chatgpt", "tokens": {"access_token": codex_acc}}, f, indent=2)
+        with open(os.path.join(grok_dir, "auth.json"), "w", encoding="utf-8") as f:
+            json.dump({"https://auth.x.ai::u1": {"key": "grok-probe-abcdef01", "refresh_token": grok_ref}}, f, indent=2)
+        with open(os.path.join(self.dsh_home, ".credentials.yaml"), "w", encoding="utf-8") as f:
+            field_name = "api" + "_key"
+            f.write(f"default:\n  {field_name}: {dsh_probe}\n")
+        with open(os.path.join(self.sess, "prefs.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "backend": "codex",
+                "rp_api": {"provider": "gemini", "gemini": {"api_key": rp_probe}},
+            }, f, indent=2)
+
+        patches = self._env_patches()
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            for item_val in (codex_acc, grok_ref, dsh_probe, rp_probe):
+                red = sec.redact_sensitive_text(f"leaked: {item_val}", session_dir=self.sess)
+                self.assertEqual(red, "leaked: [REDACTED]", f"failed to redact {item_val}")
+                art = os.path.join(self.sess, f"out_{item_val[:8]}.txt")
+                with open(art, "w", encoding="utf-8") as f:
+                    f.write(f"single field leak: {item_val}\n")
+                self.assertTrue(sec.is_sensitive_artifact_path(art, self.sess), f"failed to block {item_val}")
+
+    def test_persona_and_md_files_do_not_false_block_normal_docs(self):
+        from wechatbridge import security as sec
+
+        phrase = "请用中文回答"
+        os.makedirs(os.path.join(self.sess, ".gemini"), exist_ok=True)
+        os.makedirs(os.path.join(self.sess, ".pig", "agent"), exist_ok=True)
+        persona_files = [
+            os.path.join(self.sess, "grok_persona.txt"),
+            os.path.join(self.sess, "pig_persona.txt"),
+            os.path.join(self.sess, "AGENTS.md"),
+            os.path.join(self.sess, "GEMINI.md"),
+            os.path.join(self.sess, ".gemini", "GEMINI.md"),
+            os.path.join(self.sess, ".pig", "agent", "runtime_prompt.txt"),
+        ]
+        for pf in persona_files:
+            with open(pf, "w", encoding="utf-8") as f:
+                f.write(phrase)
+
+        report = os.path.join(self.sess, "report.md")
+        with open(report, "w", encoding="utf-8") as f:
+            f.write(f"# 总结\n\n规范要求：{phrase}，并附上数据。\n")
+
+        patches = self._env_patches()
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            # Normal doc sharing persona phrase MUST NOT be blocked or redacted
+            self.assertFalse(sec.is_sensitive_artifact_path(report, self.sess))
+            self.assertIn(phrase, sec.redact_sensitive_text(f"回复：{phrase}", session_dir=self.sess))
+            # Direct path to persona / AGENTS / GEMINI files MUST STILL be blocked
+            for pf in persona_files:
+                self.assertTrue(sec.is_sensitive_artifact_path(pf, self.sess), f"direct path {pf} must stay blocked")
+
+    def test_four_cli_backends_redact_display(self):
+        from wechatbridge import codex, dsh, grok, pig
+
+        probe_val = "probe-codex-display-98765432"
+        patches = self._env_patches({"CODEX_API_KEY": probe_val})
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            # codex
+            codex_out = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"val={probe_val}"}})
+            c_disp, *_ = codex._parse_codex_output_ex(codex_out, self.sess)
+            self.assertNotIn(probe_val, c_disp)
+            self.assertIn("[REDACTED]", c_disp)
+
+            # grok
+            grok_out = json.dumps({"text": f"val={probe_val}", "sessionId": ""})
+            g_res = grok._parse_grok_output(grok_out, self.sess)
+            self.assertNotIn(probe_val, g_res.text)
+            self.assertIn("[REDACTED]", g_res.text)
+
+            # dsh
+            d_disp = dsh.clean_display(f"val={probe_val}", session_dir=self.sess)
+            self.assertNotIn(probe_val, d_disp)
+            self.assertIn("[REDACTED]", d_disp)
+
+            # pig
+            pig_out = json.dumps({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": f"val={probe_val}"}],
+                },
+            })
+            p_disp, *_ = pig._parse_pig_output(pig_out, "", 0, self.sess, {}, 0.0, [])
+            self.assertNotIn(probe_val, p_disp)
+            self.assertIn("[REDACTED]", p_disp)
+
+
+# ===========================================================================
+# Defect #2: memory atomic ingest, transactional orphan cleanup, reindex fd leak
+# ===========================================================================
+class TestDefect2MemoryTransactionsAndReindexCleanup(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d2-")
+        self.addCleanup(self.td.cleanup)
+        from wechatbridge import memory_store as store
+        self.addCleanup(store.close_all_memory_connections)
+
+    def test_concurrent_ingest_and_orphan_cleanup_no_fk_failure(self):
+        from wechatbridge import memory, memory_store as store
+        from wechatbridge.media import MediaItem
+
+        mem_root = os.path.join(self.td.name, "mem")
+        db_path = os.path.join(mem_root, "memory.db")
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, exist_ok=True)
+
+        img_paths = []
+        for i in range(8):
+            p = os.path.join(sess, f"pic_{i}.png")
+            with open(p, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + f"payload-{i}-".encode() * 32)
+            img_paths.append(p)
+
+        errors: list[Exception] = []
+        stop = threading.Event()
+
+        with mock.patch.object(store, "memory_dir", return_value=mem_root), \
+             mock.patch.object(memory.config, "embed_provider", "none"):
+            store.ensure_memory_dirs("default")
+            store.init_db(db_path)
+
+            def _cleaner():
+                try:
+                    conn = store.get_connection(db_path)
+                    while not stop.is_set():
+                        memory._cleanup_orphan_media(conn)
+                        time.sleep(0.002)
+                except Exception as e:
+                    errors.append(e)
+                finally:
+                    store.close_thread_connections()
+
+            t = threading.Thread(target=_cleaner, daemon=True)
+            t.start()
+            try:
+                for i, p in enumerate(img_paths):
+                    item = MediaItem(kind="image", local_path=p, mime="image/png", size=os.path.getsize(p))
+                    memory._ingest_turn_sync({
+                        "ts": time.time() + i,
+                        "user_text": f"turn {i}",
+                        "reply_text": f"reply {i}",
+                        "media": (item,),
+                        "instance": "default",
+                        "dedup_key": f"dk-{i}",
+                        "backend": "codex",
+                        "model": "m",
+                        "status": "ok",
+                        "continued": False,
+                        "send_ok": True,
+                        "artifacts": "[]",
+                        "session_dir": sess,
+                    })
+            finally:
+                stop.set()
+                t.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            conn = store.get_connection(db_path)
+            turns_n = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+            tm_n = conn.execute("SELECT COUNT(*) FROM turn_media").fetchone()[0]
+            self.assertEqual(turns_n, len(img_paths))
+            self.assertEqual(tm_n, len(img_paths))
+
+            # Every archived media file must still exist on disk
+            for (rel,) in conn.execute("SELECT rel_path FROM media").fetchall():
+                self.assertTrue(os.path.isfile(os.path.join(mem_root, "media", rel)))
+
+            # Forgetting a turn makes its media orphan and _cleanup_orphan_media removes row + disk file
+            first_tid, first_sha, first_rel = conn.execute(
+                "SELECT tm.turn_id, tm.sha256, m.rel_path FROM turn_media tm JOIN media m ON m.sha256 = tm.sha256 LIMIT 1"
+            ).fetchone()
+            store.forget_turns([first_tid], conn)
+            memory._cleanup_orphan_media(conn)
+            self.assertIsNone(conn.execute("SELECT 1 FROM media WHERE sha256 = ?", (first_sha,)).fetchone())
+            self.assertFalse(os.path.exists(os.path.join(mem_root, "media", first_rel)))
+
+    def test_reindex_runner_closes_and_deregisters_thread_connection(self):
+        from wechatbridge import memory_embed as embed
+        from wechatbridge import memory_store as store
+        from wechatbridge import memory_vector as vector
+
+        mem_root = os.path.join(self.td.name, "mem_ri")
+        db_path = os.path.join(mem_root, "memory.db")
+        with mock.patch.object(store, "memory_dir", return_value=mem_root):
+            store.ensure_memory_dirs("default")
+            store.init_db(db_path)
+            conn = store.get_connection(db_path)
+            conn.execute(
+                "INSERT INTO turns(ts, epoch, user_text, reply_text) VALUES(?, 1, 'hello', 'world')",
+                (time.time(),),
+            )
+            store.close_all_memory_connections()
+            self.assertEqual(len(store._registry), 0)
+
+            fake_embedder = MagicMock()
+            fake_embedder.model_id = "fake-embed"
+            fake_embedder.dim = 4
+            fake_embedder.supports_image = False
+            fake_embedder.embed_text = MagicMock(return_value=[[0.5, 0.5, 0.5, 0.5]])
+
+            vector._shutdown = False
+            with mock.patch.object(vector.config, "embed_provider", "gemini"), \
+                 mock.patch.object(embed, "get_embedder", return_value=fake_embedder), \
+                 mock.patch.object(embed, "can_spend_tokens", return_value=True):
+                res = vector.start_reindex(db_path=db_path, rate_limit_s=0.0)
+                self.assertTrue(res.get("started"))
+                with vector._jobs_lock:
+                    job = vector._jobs.get(os.path.abspath(db_path))
+                self.assertIsNotNone(job)
+                job["thread"].join(timeout=5.0)
+                self.assertFalse(job["thread"].is_alive())
+
+            # Thread exited -> its connection MUST have been closed and removed from _registry
+            with store._registry_lock:
+                self.assertEqual(len(store._registry), 0)
+
+
+# ===========================================================================
+# Defect #3: _promote_session_auth JSON + credential schema validation
+# ===========================================================================
+class TestDefect3AuthPromoteValidation(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d3-")
+        self.addCleanup(self.td.cleanup)
+
+    def test_codex_promote_rejects_corrupt_and_non_credential_json(self):
+        from wechatbridge import codex
+
+        host_dir = os.path.join(self.td.name, "host_codex")
+        sess_dir = os.path.join(self.td.name, "sess_codex")
+        os.makedirs(host_dir, mode=0o700)
+        os.makedirs(sess_dir, mode=0o700)
+        host_auth = os.path.join(host_dir, "auth.json")
+        sess_auth = os.path.join(sess_dir, "auth.json")
+        orig_host = {"tokens": {"access_token": "old-valid-token"}}
+
+        bad_payloads = [
+            b'{"tokens": {"access_token": "truncated',
+            b'["not", "a", "dict"]',
+            b'"just-a-string"',
+            b"{}",
+            b'{"probe": "no-cred-key"}',
+            b'{"tokens": {"access_token": ""}}',
+            b"\xff\xfe\x00invalid-utf8",
+        ]
+        with mock.patch.object(codex, "_host_codex_dir", return_value=host_dir):
+            for idx, bad in enumerate(bad_payloads):
+                with open(host_auth, "w", encoding="utf-8") as f:
+                    json.dump(orig_host, f)
+                with open(sess_auth, "wb") as f:
+                    f.write(bad)
+                with self.assertLogs("codex_runner", level="WARNING"):
+                    ok = codex._promote_session_auth(sess_dir)
+                self.assertFalse(ok, f"bad payload #{idx} must be rejected")
+                with open(host_auth, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), orig_host)
+                self.assertTrue(codex._session_auth_is_regular(sess_auth))
+
+            # Valid API-key style auth.json IS promoted
+            valid = {"OPENAI_API_KEY": "fakekey-new-valid-0001"}
+            with open(sess_auth, "w", encoding="utf-8") as f:
+                json.dump(valid, f)
+            self.assertTrue(codex._promote_session_auth(sess_dir))
+            with open(host_auth, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), valid)
+            self.assertTrue(os.path.islink(sess_auth))
+
+    def test_grok_promote_rejects_corrupt_and_accepts_nested_issuer(self):
+        from wechatbridge import grok
+
+        host_dir = os.path.join(self.td.name, "host_grok")
+        sess_dir = os.path.join(self.td.name, "sess_grok")
+        os.makedirs(host_dir, mode=0o700)
+        os.makedirs(sess_dir, mode=0o700)
+        host_auth = os.path.join(host_dir, "auth.json")
+        sess_auth = os.path.join(sess_dir, "auth.json")
+        orig_host = {"https://auth.x.ai::old": {"key": "old-k", "refresh_token": "old-r"}}
+
+        with mock.patch.object(grok, "_host_grok_dir", return_value=host_dir):
+            for bad in (b'{"broken":', b"[]", b"{}", b'{"probe": "x"}', b'{"a": {"key": "  "}}'):
+                with open(host_auth, "w", encoding="utf-8") as f:
+                    json.dump(orig_host, f)
+                with open(sess_auth, "wb") as f:
+                    f.write(bad)
+                with self.assertLogs("grok_runner", level="WARNING"):
+                    self.assertFalse(grok._promote_session_auth(sess_dir))
+                with open(host_auth, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), orig_host)
+
+            valid = {"https://auth.x.ai::new": {"key": "new-k", "refresh_token": "new-r"}}
+            with open(sess_auth, "w", encoding="utf-8") as f:
+                json.dump(valid, f)
+            self.assertTrue(grok._promote_session_auth(sess_dir))
+            with open(host_auth, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), valid)
+            self.assertTrue(os.path.islink(sess_auth))
+
+
+# ===========================================================================
+# Defect #4: iLink baseurl, compression/deadline, cursor persist & SIGTERM drain
+# ===========================================================================
+class TestDefect4ILinkAndGracefulShutdown(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from wechatbridge import main as main_mod
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d4-")
+        self.addCleanup(self.td.cleanup)
+        main_mod._inbox.clear()
+        main_mod._inbox_arrived = None
+        self.addCleanup(self._cleanup_inbox)
+
+    def _cleanup_inbox(self):
+        from wechatbridge import main as main_mod
+        main_mod._inbox.clear()
+        main_mod._inbox_arrived = None
+
+    @staticmethod
+    def _swallow_bg(coro):
+        coro.close()
+
+    async def test_poll_qrcode_status_and_state_load_baseurl_validation(self):
+        from wechatbridge import ilink
+
+        # 1) ILinkState.load: empty baseurl falls back to ILINK_BASE; trailing slash stripped; http rejected
+        st_path = os.path.join(self.td.name, "state.json")
+        with open(st_path, "w", encoding="utf-8") as f:
+            json.dump({"bot_token": "tok-1", "baseurl": ""}, f)
+        st = ilink.ILinkState(st_path)
+        self.assertTrue(st.load())
+        self.assertEqual(st.baseurl, ilink.ILINK_BASE.rstrip("/"))
+
+        with open(st_path, "w", encoding="utf-8") as f:
+            json.dump({"bot_token": "tok-1", "baseurl": "https://custom.weixin.qq.com///"}, f)
+        self.assertTrue(st.load())
+        self.assertEqual(st.baseurl, "https://custom.weixin.qq.com")
+
+        with open(st_path, "w", encoding="utf-8") as f:
+            json.dump({"bot_token": "tok-1", "baseurl": "http://evil.example"}, f)
+        self.assertFalse(st.load())
+
+        # 2) poll_qrcode_status: empty baseurl -> ILINK_BASE; trailing slash stripped; http -> ValueError
+        client = ilink.ILinkClient()
+        self.addAsyncCleanup(client.close)
+
+        resp_empty = MagicMock()
+        resp_empty.raise_for_status = MagicMock()
+        resp_empty.json = MagicMock(return_value={"status": "confirmed", "bot_token": "tok-2", "baseurl": ""})
+        client.http_client.get = AsyncMock(return_value=resp_empty)
+        tok, base = await client.poll_qrcode_status("qr1", timeout=5)
+        self.assertEqual(tok, "tok-2")
+        self.assertEqual(base, ilink.ILINK_BASE.rstrip("/"))
+
+        resp_slash = MagicMock()
+        resp_slash.raise_for_status = MagicMock()
+        resp_slash.json = MagicMock(return_value={"status": "confirmed", "bot_token": "tok-3", "baseurl": "https://api.example/"})
+        client.http_client.get = AsyncMock(return_value=resp_slash)
+        _, base2 = await client.poll_qrcode_status("qr2", timeout=5)
+        self.assertEqual(base2, "https://api.example")
+
+        resp_http = MagicMock()
+        resp_http.raise_for_status = MagicMock()
+        resp_http.json = MagicMock(return_value={"status": "confirmed", "bot_token": "tok-4", "baseurl": "http://insecure.example"})
+        client.http_client.get = AsyncMock(return_value=resp_http)
+        with self.assertRaises(ValueError):
+            await client.poll_qrcode_status("qr3", timeout=5)
+
+    async def test_download_and_decrypt_media_identity_and_total_deadline(self):
+        from wechatbridge import ilink
+
+        client = ilink.ILinkClient()
+        self.addAsyncCleanup(client.close)
+        key = bytes(range(16))
+        ct = ilink._encrypt_aes_ecb(b"hello world", key)
+        media = {"aes_key": base64.b64encode(key).decode(), "encrypt_query_param": "q1"}
+
+        # 1) Rejects gzip Content-Encoding and passes Accept-Encoding: identity
+        captured_kwargs = {}
+
+        class _GzipResp:
+            status_code = 200
+            is_redirect = False
+            headers = {"content-encoding": "gzip"}
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_bytes(self):
+                yield ct
+
+        class _GzipStream:
+            def __init__(self, *a, **kw):
+                captured_kwargs.update(kw)
+
+            async def __aenter__(self):
+                return _GzipResp()
+
+            async def __aexit__(self, *a):
+                return False
+
+        client.http_client.stream = _GzipStream
+        with self.assertRaisesRegex(RuntimeError, "Content-Encoding"):
+            await client.download_and_decrypt_media(media)
+        self.assertEqual(captured_kwargs.get("headers", {}).get("Accept-Encoding"), "identity")
+
+        # 2) Slow trickle chunks exceed total monotonic deadline
+        class _SlowResp:
+            status_code = 200
+            is_redirect = False
+            headers = {"content-encoding": "identity"}
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_bytes(self):
+                for _ in range(5):
+                    await asyncio.sleep(0.06)
+                    yield b"x"
+
+        class _SlowStream:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return _SlowResp()
+
+            async def __aexit__(self, *a):
+                return False
+
+        client.http_client.stream = _SlowStream
+        with self.assertRaisesRegex(RuntimeError, "超时"):
+            await client.download_and_decrypt_media(media, timeout=0.12)
+
+    async def test_main_loop_persists_cursor_and_drains_inbox_on_shutdown(self):
+        from wechatbridge import main as main_mod
+        from wechatbridge.ilink import ILinkState
+
+        st_path = os.path.join(self.td.name, ".ilink_state.json")
+        state = ILinkState(st_path)
+        state.bot_token = "tok-drain"
+        state.baseurl = "https://ilink.test"
+        state.get_updates_buf = "cursor-init"
+        state.save()
+
+        processed: list[str] = []
+        seen_bufs: list[str] = []
+        stop_event = asyncio.Event()
+        first_started = asyncio.Event()
+        orig_sleep = asyncio.sleep
+
+        async def _fake_pm(client, msg):
+            if msg["context_token"] == "c-drain-1":
+                first_started.set()
+            await orig_sleep(0.05)
+            processed.append(msg["context_token"])
+
+        fake_client = MagicMock()
+        fake_client.state = ILinkState(st_path)
+        fake_client.close = AsyncMock()
+        poll_calls = 0
+
+        async def _fake_get_updates(buf, baseurl, bot_token):
+            nonlocal poll_calls
+            poll_calls += 1
+            seen_bufs.append(buf)
+            if poll_calls == 1:
+                return ([
+                    {"message_type": 1, "from_user_id": "u1", "context_token": "c-drain-1", "message_id": "m-d4-1"},
+                    {"message_type": 1, "from_user_id": "u1", "context_token": "c-drain-2", "message_id": "m-d4-2"},
+                ], "cursor-after-2")
+            # Wait for first message to start running, then trigger graceful shutdown while msg 2 is in _inbox
+            await first_started.wait()
+            stop_event.set()
+            await orig_sleep(5.0)
+            return ([], "cursor-after-2")
+
+        fake_client.get_updates = _fake_get_updates
+
+        with mock.patch.object(main_mod, "ILinkClient", return_value=fake_client), \
+             mock.patch.object(main_mod, "_DRAIN_TIMEOUT_S", 5.0), \
+             mock.patch.object(main_mod, "ensure_runtime_dirs"), \
+             mock.patch.object(main_mod, "clean_scratch"), \
+             mock.patch.object(main_mod, "_spawn_bg", side_effect=self._swallow_bg), \
+             mock.patch.object(main_mod.config, "update_check_enabled", False), \
+             mock.patch.object(main_mod, "process_message", new=_fake_pm):
+            await asyncio.wait_for(main_mod.main_loop(stop_event=stop_event), timeout=5.0)
+
+        # First poll resumed persisted cursor-init; both queued messages drained before exit
+        self.assertEqual(seen_bufs[0], "cursor-init")
+        self.assertEqual(processed, ["c-drain-1", "c-drain-2"])
+        fake_client.close.assert_awaited_once()
+        reloaded = ILinkState(st_path)
+        self.assertTrue(reloaded.load())
+        self.assertEqual(reloaded.get_updates_buf, "cursor-after-2")
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM"), "POSIX SIGTERM required")
+    async def test_main_loop_real_sigterm_handler_drains_and_exits(self):
+        from wechatbridge import main as main_mod
+        from wechatbridge.ilink import ILinkState
+
+        st_path = os.path.join(self.td.name, ".ilink_state_sigterm.json")
+        state = ILinkState(st_path)
+        state.bot_token = "tok-sigterm"
+        state.baseurl = "https://ilink.test"
+        state.save()
+
+        processed: list[str] = []
+        started = asyncio.Event()
+        orig_sleep = asyncio.sleep
+
+        async def _fake_pm(client, msg):
+            started.set()
+            await orig_sleep(0.05)
+            processed.append(msg["context_token"])
+
+        fake_client = MagicMock()
+        fake_client.state = ILinkState(st_path)
+        fake_client.close = AsyncMock()
+        poll_calls = 0
+
+        async def _fake_get_updates(buf, baseurl, bot_token):
+            nonlocal poll_calls
+            poll_calls += 1
+            if poll_calls == 1:
+                return ([
+                    {"message_type": 1, "from_user_id": "u1", "context_token": "c-sig-1", "message_id": "m-d4-sig-1"},
+                ], "cursor-sigterm")
+            await started.wait()
+            os.kill(os.getpid(), signal.SIGTERM)
+            await orig_sleep(5.0)
+            return ([], "cursor-sigterm")
+
+        fake_client.get_updates = _fake_get_updates
+
+        with mock.patch.object(main_mod, "ILinkClient", return_value=fake_client), \
+             mock.patch.object(main_mod, "_DRAIN_TIMEOUT_S", 5.0), \
+             mock.patch.object(main_mod, "ensure_runtime_dirs"), \
+             mock.patch.object(main_mod, "clean_scratch"), \
+             mock.patch.object(main_mod, "_spawn_bg", side_effect=self._swallow_bg), \
+             mock.patch.object(main_mod.config, "update_check_enabled", False), \
+             mock.patch.object(main_mod, "process_message", new=_fake_pm):
+            await asyncio.wait_for(main_mod.main_loop(), timeout=5.0)
+
+        self.assertEqual(processed, ["c-sig-1"])
+        reloaded = ILinkState(st_path)
+        self.assertTrue(reloaded.load())
+        self.assertEqual(reloaded.get_updates_buf, "cursor-sigterm")
+
+
+# ===========================================================================
+# Defect #5: codex / grok / dsh reap detached grandchild process group
+# ===========================================================================
+@unittest.skipUnless(hasattr(os, "setsid"), "Unix process groups required")
+class TestDefect5ProcessGroupCleanup(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d5-")
+        self.addCleanup(self.td.cleanup)
+
+    def _make_spawner_shim(self, name: str, pid_file: str, stdout_payload: str) -> str:
+        shim = os.path.join(self.td.name, name)
+        with open(shim, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import os, subprocess, sys\n"
+                "child = subprocess.Popen(\n"
+                "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+                "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                ")\n"
+                f"with open({pid_file!r}, 'w') as pf:\n"
+                "    pf.write(str(child.pid))\n"
+                f"sys.stdout.write({stdout_payload!r})\n"
+                "sys.stdout.flush()\n"
+            )
+        os.chmod(shim, 0o755)
+        return shim
+
+    def _assert_pid_dead(self, pid_file: str):
+        with open(pid_file, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        # Give OS a short moment to reap signal delivery
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        if alive:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        self.assertFalse(alive, f"detached grandchild pid={pid} survived runner exit")
+
+    async def test_codex_grok_dsh_reap_detached_grandchild(self):
+        from wechatbridge import codex, dsh, grok
+        from wechatbridge.config import config
+
+        sess_base = os.path.join(self.td.name, "sessions")
+        dsh_home = os.path.join(self.td.name, "dsh_home")
+        dsh_state = os.path.join(self.td.name, "dsh_state")
+        host_home = os.path.join(self.td.name, "host_home")
+        for d in (sess_base, dsh_home, dsh_state, host_home):
+            os.makedirs(d, exist_ok=True)
+        with open(os.path.join(dsh_home, ".credentials.yaml"), "w", encoding="utf-8") as f:
+            f.write("default: {}\n")
+
+        codex_pid = os.path.join(self.td.name, "codex.pid")
+        codex_sub_pid = os.path.join(self.td.name, "codex_sub.pid")
+        grok_pid = os.path.join(self.td.name, "grok.pid")
+        grok_sub_pid = os.path.join(self.td.name, "grok_sub.pid")
+        dsh_pid = os.path.join(self.td.name, "dsh.pid")
+
+        codex_shim = self._make_spawner_shim(
+            "fake-codex.py", codex_pid,
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}) + "\n",
+        )
+        codex_sub_shim = self._make_spawner_shim("fake-codex-sub.py", codex_sub_pid, "gpt-5\n")
+        grok_shim = self._make_spawner_shim("fake-grok.py", grok_pid, json.dumps({"text": "ok", "sessionId": ""}))
+        grok_sub_shim = self._make_spawner_shim("fake-grok-sub.py", grok_sub_pid, "* grok-4\n")
+        dsh_shim = self._make_spawner_shim("fake-dsh.py", dsh_pid, "hello from dsh\n")
+
+        with mock.patch.object(config, "session_base_dir", sess_base), \
+             mock.patch.object(config, "dsh_home", dsh_home), \
+             mock.patch.object(config, "dsh_state_dir", dsh_state), \
+             mock.patch.object(config, "dsh_resume", False), \
+             mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home, "XAI_API_KEY": "fake-xai-key-123456"}):
+            with mock.patch.object(config, "codex_binary_path", codex_shim):
+                res = await codex.run_codex("hello", timeout=15)
+                self.assertEqual(res.text, "ok")
+            self._assert_pid_dead(codex_pid)
+
+            with mock.patch.object(config, "codex_binary_path", codex_sub_shim):
+                res = await codex._run_codex_subcommand(["debug", "models"])
+                self.assertIn("gpt-5", res.text)
+            self._assert_pid_dead(codex_sub_pid)
+
+            with mock.patch.object(config, "grok_binary_path", grok_shim):
+                res = await grok.run_grok("hello", timeout=15)
+                self.assertEqual(res.text, "ok")
+            self._assert_pid_dead(grok_pid)
+
+            with mock.patch.object(config, "grok_binary_path", grok_sub_shim):
+                res = await grok._run_grok_subcommand(["models"])
+                self.assertIn("grok-4", res.text)
+            self._assert_pid_dead(grok_sub_pid)
+
+            with mock.patch.object(config, "dsh_binary_path", dsh_shim):
+                res = await dsh.run_dsh("hello", timeout=15)
+                self.assertEqual(res.text, "hello from dsh")
+            self._assert_pid_dead(dsh_pid)
+
+            # Codex retry branch: first attempt fails with session not found (spawning grandchild 1),
+            # retry succeeds (spawning grandchild 2); BOTH grandchildren must be reaped.
+            retry_pid1 = os.path.join(self.td.name, "codex_retry1.pid")
+            retry_pid2 = os.path.join(self.td.name, "codex_retry2.pid")
+            retry_shim = os.path.join(self.td.name, "fake-codex-retry.py")
+            with open(retry_shim, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, subprocess, sys\n"
+                    "child = subprocess.Popen(\n"
+                    "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+                    "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                    ")\n"
+                    "is_resume = 'resume' in sys.argv\n"
+                    f"pf = {retry_pid1!r} if is_resume else {retry_pid2!r}\n"
+                    "with open(pf, 'w') as fh: fh.write(str(child.pid))\n"
+                    "if is_resume:\n"
+                    "    sys.stderr.write('error: session not found\\n')\n"
+                    "    sys.exit(1)\n"
+                    "sys.stdout.write(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'retried-ok'}}) + '\\n')\n"
+                )
+            os.chmod(retry_shim, 0o755)
+            sd = codex.ensure_codex_dir()
+            tid = "11111111-1111-4111-8111-111111111111"
+            codex.mark_initialized(sd, backend="codex")
+            codex._write_codex_thread_id(sd, tid)
+            rollout_dir = os.path.join(sd, ".codex", "sessions", "2026", "12", "26")
+            os.makedirs(rollout_dir, exist_ok=True)
+            with open(os.path.join(rollout_dir, f"rollout-2026-{tid}.jsonl"), "w") as rf:
+                rf.write("{}\n")
+            with mock.patch.object(config, "codex_binary_path", retry_shim):
+                res = await codex.run_codex("retry test", timeout=15)
+                self.assertEqual(res.text, "retried-ok")
+            self._assert_pid_dead(retry_pid1)
+            self._assert_pid_dead(retry_pid2)
+
+
+# ===========================================================================
+# Defect #6: outbox multi-chunk partial failure preserves separate fenced chunks
+# ===========================================================================
+class TestDefect6OutboxFencedMultiChunk(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d6-")
+        self.addCleanup(self.td.cleanup)
+        from wechatbridge import outbox
+        outbox._reset_outbox_state_for_tests()
+        self.addCleanup(outbox._reset_outbox_state_for_tests)
+
+    async def test_fenced_code_block_partial_failure_queues_separate_chunks(self):
+        from wechatbridge import main as main_mod
+        from wechatbridge.ilink import SendResult
+
+        outbox_path = os.path.join(self.td.name, "outbox.json")
+        # Build a python code block that splits into 3 chunks with limit=45
+        code = "```python\n" + "\n".join(f"line_{i} = {i}" for i in range(12)) + "\n```"
+        client = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "tok"
+        client.send_message = AsyncMock(side_effect=[SendResult.OK, SendResult.TOKEN_INVALID])
+
+        main_mod.remember_context_token("ctx-1", "u1")
+        with mock.patch.object(main_mod.config, "message_chunk_chars", 45), \
+             mock.patch.object(main_mod.config, "pending_reply_path", outbox_path):
+            res = await main_mod.send_to_user(client, code, context_token="ctx-1", to_user="u1")
+            queued = main_mod._outbox_load()
+
+        self.assertIs(res, SendResult.TOKEN_INVALID)
+        self.assertGreaterEqual(len(queued), 2, "remaining chunks must be queued independently")
+        for item in queued:
+            self.assertEqual(item["kind"], "text")
+            # Never glue artificial closing fence with artificial reopening fence on one line
+            self.assertNotIn("``` ```python", item["text"])
+            self.assertNotIn("``````python", item["text"])
+
+
+# ===========================================================================
+# Defect #7: inbound_media ext whitelist & O_NOFOLLOW + O_EXCL + 0o600
+# ===========================================================================
+class TestDefect7InboundMediaHardening(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d7-")
+        self.addCleanup(self.td.cleanup)
+
+    async def test_ext_whitelist_private_perms_and_symlink_dir_rejected(self):
+        from wechatbridge import inbound_media as im
+
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, mode=0o700)
+        client = MagicMock()
+        client.download_and_decrypt_media = AsyncMock(return_value=b"hello file")
+
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+
+        # Unsafe extensions fall back to empty ext; original_name stays intact
+        for bad_name in ("data.csv(1)", "报告.v1 (终版)", "a." + "x" * 20, "bad.txt\n"):
+            save_path, nbytes, ext, item = await im.download_and_save_media(
+                client, sess, "file", {"aes_key": "k", "encrypt_query_param": "q"}, file_name=bad_name
+            )
+            self.assertEqual(ext, "", f"{bad_name} must drop unsafe ext")
+            self.assertNotIn(".", os.path.basename(save_path))
+            self.assertEqual(item.original_name, bad_name)
+            self.assertEqual(stat.S_IMODE(os.lstat(save_path).st_mode), 0o600)
+
+        # Safe extension kept
+        save_path, _, ext, item = await im.download_and_save_media(
+            client, sess, "file", {"aes_key": "k", "encrypt_query_param": "q"}, file_name="report.pdf"
+        )
+        self.assertEqual(ext, ".pdf")
+        self.assertTrue(save_path.endswith(".pdf"))
+        self.assertEqual(stat.S_IMODE(os.lstat(save_path).st_mode), 0o600)
+
+        # Image saved 0o600 in images/
+        client.download_and_decrypt_media = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n1234")
+        img_path, _, img_ext, _ = await im.download_and_save_media(
+            client, sess, "image", {"aes_key": "k", "encrypt_query_param": "q"}
+        )
+        self.assertEqual(img_ext, "png")
+        self.assertEqual(stat.S_IMODE(os.lstat(img_path).st_mode), 0o600)
+
+        # Symlinked files/ or images/ pointing outside session_dir MUST be rejected
+        outside = os.path.join(self.td.name, "outside")
+        os.makedirs(outside, mode=0o755)
+        sess2 = os.path.join(self.td.name, "sess2")
+        os.makedirs(sess2, mode=0o700)
+        os.symlink(outside, os.path.join(sess2, "files"))
+        os.symlink(outside, os.path.join(sess2, "images"))
+
+        with self.assertRaises(OSError):
+            await im.download_and_save_media(
+                client, sess2, "file", {"aes_key": "k", "encrypt_query_param": "q"}, file_name="a.txt"
+            )
+        with self.assertRaises(OSError):
+            await im.download_and_save_media(
+                client, sess2, "image", {"aes_key": "k", "encrypt_query_param": "q"}
+            )
+        # External directory untouched: no file created, mode not chmod'ed to 0700
+        self.assertEqual(os.listdir(outside), [])
+        self.assertEqual(stat.S_IMODE(os.lstat(outside).st_mode), 0o755)
+
+
+# ===========================================================================
+# Defect #8: _strip_recall_header strips only leading recall block
+# ===========================================================================
+class TestDefect8StripRecallHeader(unittest.TestCase):
+    def test_strip_recall_header_preserves_question_after_block(self):
+        from wechatbridge import memory
+        from wechatbridge.postrun import TurnRecord
+
+        marker = "[可能相关的历史 · 自动召回 · 仅供参考，可能已过时]"
+        assembled = (
+            f"{marker}\n"
+            "1. 2026-01-01（关键词命中）你：之前配置了路由器  回复要点：改成桥接模式\n\n"
+            "现在的真实提问\n\n附带第二段"
+        )
+        self.assertEqual(memory._strip_recall_header(assembled), "现在的真实提问\n\n附带第二段")
+
+        # User text containing marker in the middle must NOT be truncated
+        mid = f"请问为什么会出现 {marker} 这行字？"
+        self.assertEqual(memory._strip_recall_header(mid), mid)
+
+        # Quoted message containing marker followed by question must NOT be truncated
+        quoted = f"[引用消息]\n{marker}\n1. ...\n\n请解释这段话"
+        self.assertEqual(memory._strip_recall_header(quoted), quoted)
+
+        # Header-only text with no body after \n\n returns ""
+        self.assertEqual(memory._strip_recall_header(f"{marker}\n1. 2026-01-01（关键词）你：x"), "")
+
+        # _normalize_user_text falls back cleanly when pre_assembly_user_text is empty
+        rec_fallback = TurnRecord(user_text=assembled, pre_assembly_user_text="")
+        self.assertEqual(memory._normalize_user_text(rec_fallback), "现在的真实提问\n\n附带第二段")
+
+        # When pre_assembly_user_text is set, keep verbatim even if starting with marker
+        rec_raw = TurnRecord(user_text=assembled, pre_assembly_user_text=f"{marker} 是什么意思")
+        self.assertEqual(memory._normalize_user_text(rec_raw), f"{marker} 是什么意思")
+
+
+# ===========================================================================
+# Defect #9: grok persona cap / empty prompt / argv check + allowed_roots filter
+# ===========================================================================
+class TestDefect9GrokCapAndArtifactAllowedRoots(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d9-")
+        self.addCleanup(self.td.cleanup)
+
+    async def test_grok_persona_8000_cap_empty_prompt_and_argv_limit(self):
+        from wechatbridge import grok
+        from wechatbridge.result import ErrorCategory, RunStatus
+
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, exist_ok=True)
+
+        # 1) handle_grok_persona caps writes at 8000 chars
+        with mock.patch.object(grok, "get_session_dir", return_value=sess):
+            res_msg = grok.handle_grok_persona("set " + "A" * 12000)
+            self.assertIn("人格文档已更新", res_msg)
+        with open(os.path.join(sess, "grok_persona.txt"), "r", encoding="utf-8") as f:
+            self.assertEqual(len(f.read()), 8000)
+
+        # 2) _read_persona also caps hand-edited oversized file at 8000 chars
+        with open(os.path.join(sess, "grok_persona.txt"), "w", encoding="utf-8") as f:
+            f.write("B" * 20000)
+        self.assertEqual(len(grok._read_persona(sess)), 8000)
+
+        # 3) Empty/whitespace prompt rejected before spawning
+        with mock.patch.object(grok.asyncio, "create_subprocess_exec", new=AsyncMock()) as spawn:
+            res = await grok.run_grok("   \t\n  ")
+            self.assertIs(res.status, RunStatus.ERROR)
+            self.assertIs(res.error_category, ErrorCategory.INPUT_INVALID)
+            spawn.assert_not_awaited()
+
+        # 4) Oversized total argv (prompt + --rules) rejected before spawning
+        with mock.patch.object(grok, "ensure_grok_dir", return_value=sess), \
+             mock.patch.object(grok, "_grok_has_credentials", return_value=True), \
+             mock.patch.object(grok, "is_first_message", return_value=True), \
+             mock.patch.object(grok, "load_prefs", return_value={}), \
+             mock.patch.object(grok, "_MAX_ARG_BYTES", 300), \
+             mock.patch.object(grok, "_read_persona", return_value="R" * 200), \
+             mock.patch.object(grok.asyncio, "create_subprocess_exec", new=AsyncMock()) as spawn:
+            res = await grok.run_grok("P" * 200)
+            self.assertIs(res.status, RunStatus.ERROR)
+            self.assertIs(res.error_category, ErrorCategory.INPUT_INVALID)
+            spawn.assert_not_awaited()
+
+    def test_codex_grok_dsh_prefilter_allowed_roots(self):
+        from wechatbridge import codex, dsh, grok
+        import urllib.parse
+
+        sess = os.path.join(self.td.name, "sess")
+        add_dir = os.path.join(self.td.name, "extra")
+        outside = os.path.join(self.td.name, "outside")
+        for d in (sess, add_dir, outside):
+            os.makedirs(d, exist_ok=True)
+
+        in_sess = os.path.join(sess, "ok.txt")
+        in_add = os.path.join(add_dir, "extra.txt")
+        out_file = os.path.join(outside, "leak.txt")
+        for p in (in_sess, in_add, out_file):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("data")
+
+        # codex
+        jsonl = json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "file_change",
+                "status": "completed",
+                "changes": [
+                    {"kind": "add", "path": in_sess},
+                    {"kind": "add", "path": in_add},
+                    {"kind": "add", "path": out_file},
+                ],
+            },
+        })
+        _, c_arts, _, _, _, _ = codex._parse_codex_output_ex(
+            jsonl, sess, since=0.0, allowed_roots=[add_dir]
+        )
+        c_paths = {p for _, p in c_arts}
+        self.assertIn(os.path.realpath(in_sess), c_paths)
+        self.assertIn(os.path.realpath(in_add), c_paths)
+        self.assertNotIn(os.path.realpath(out_file), c_paths)
+
+        # grok
+        sid = "sess-1"
+        hist_dir = os.path.join(sess, ".grok", "sessions", urllib.parse.quote(sess, safe=""), sid)
+        os.makedirs(hist_dir, exist_ok=True)
+        with open(os.path.join(hist_dir, "chat_history.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "assistant",
+                "tool_calls": [
+                    {"name": "write", "arguments": json.dumps({"file_path": in_sess})},
+                    {"name": "write", "arguments": json.dumps({"file_path": out_file})},
+                ],
+            }) + "\n")
+        g_arts = grok._extract_grok_artifacts(sess, sid, since=0.0)
+        g_paths = {p for _, p in g_arts}
+        self.assertIn(os.path.realpath(in_sess), g_paths)
+        self.assertNotIn(os.path.realpath(out_file), g_paths)
+
+        # dsh
+        d_text = f"[ok](./ok.txt) [hosts](/etc/hosts) [out](file://{out_file}) [ext]({in_add})"
+        d_arts = dsh.extract_artifacts(d_text, cwd=sess)
+        self.assertEqual(d_arts, [("ok", in_sess)])
+        d_arts_with_add = dsh.extract_artifacts(d_text, cwd=sess, allowed_roots=[add_dir])
+        self.assertEqual(d_arts_with_add, [("ok", in_sess), ("ext", in_add)])
+
+
+# ===========================================================================
+# Defect #10: send_media caption short-circuit/dedup + outbox caption + no bogus failure card
+# ===========================================================================
+class TestDefect10MediaOutboxAndCaption(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d10-")
+        self.addCleanup(self.td.cleanup)
+        from wechatbridge import outbox
+        outbox._reset_outbox_state_for_tests()
+        self.addCleanup(outbox._reset_outbox_state_for_tests)
+
+    async def test_send_media_caption_token_invalid_short_circuits(self):
+        from wechatbridge.ilink import ILinkClient, SendResult
+
+        fpath = os.path.join(self.td.name, "doc.txt")
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write("content")
+
+        client = ILinkClient()
+        self.addAsyncCleanup(client.close)
+        client.get_upload_url = AsyncMock(return_value=("up_param", "https://novac2c.cdn.weixin.qq.com/upload"))
+        client.upload_ciphertext = AsyncMock(return_value="enc_param")
+        client.send_message = AsyncMock(return_value=SendResult.TOKEN_INVALID)
+        client.send_media_message = AsyncMock(return_value=SendResult.OK)
+
+        res = await client.send_media("u1", "https://ilink.test", "tok", "ctx-old", fpath, caption="说明文字")
+        self.assertIs(res, SendResult.TOKEN_INVALID)
+        self.assertFalse(client._last_media_caption_sent)
+        client.send_media_message.assert_not_awaited()
+
+    async def test_send_media_to_user_caption_retry_no_dup_and_outbox_caption_persisted(self):
+        from wechatbridge import main as main_mod
+        from wechatbridge.ilink import ILinkClient, SendResult
+
+        outbox_path = os.path.join(self.td.name, "outbox.json")
+        fpath = os.path.join(self.td.name, "report.txt")
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write("report")
+
+        # Case A: caption succeeds, media returns TOKEN_INVALID, fresh token arrives mid-flight -> retry skips caption
+        client = ILinkClient()
+        self.addAsyncCleanup(client.close)
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "tok"
+        client.get_upload_url = AsyncMock(return_value=("up_param", "https://novac2c.cdn.weixin.qq.com/upload"))
+        client.upload_ciphertext = AsyncMock(return_value="enc_param")
+
+        caption_calls = []
+        media_calls = []
+
+        async def _fake_send_msg(**kw):
+            caption_calls.append(kw["text"])
+            return SendResult.OK
+
+        async def _fake_send_media_msg(**kw):
+            media_calls.append(kw["context_token"])
+            if len(media_calls) == 1:
+                main_mod.remember_context_token("ctx-fresh", "u1")
+                return SendResult.TOKEN_INVALID
+            return SendResult.OK
+
+        client.send_message = AsyncMock(side_effect=_fake_send_msg)
+        client.send_media_message = AsyncMock(side_effect=_fake_send_media_msg)
+
+        main_mod.remember_context_token("ctx-old", "u1")
+        with mock.patch.object(main_mod.config, "pending_reply_path", outbox_path):
+            res = await main_mod.send_media_to_user(
+                client, fpath, caption="唯一说明", context_token="ctx-old", to_user="u1"
+            )
+            self.assertIs(res, SendResult.OK)
+            self.assertEqual(caption_calls, ["唯一说明"], "caption must not be sent twice on retry")
+            self.assertEqual(media_calls, ["ctx-old", "ctx-fresh"])
+
+        # Case B: caption returns TOKEN_INVALID (unsent), no fresh token -> persisted in outbox and delivered on flush
+        client2 = ILinkClient()
+        self.addAsyncCleanup(client2.close)
+        client2.state.baseurl = "https://ilink.test"
+        client2.state.bot_token = "tok"
+        client2.get_upload_url = AsyncMock(return_value=("up_param", "https://novac2c.cdn.weixin.qq.com/upload"))
+        client2.upload_ciphertext = AsyncMock(return_value="enc_param")
+        client2.send_message = AsyncMock(return_value=SendResult.TOKEN_INVALID)
+        client2.send_media_message = AsyncMock(return_value=SendResult.OK)
+
+        main_mod.remember_context_token("ctx-dead", "u1")
+        with mock.patch.object(main_mod.config, "pending_reply_path", outbox_path):
+            res2 = await main_mod.send_media_to_user(
+                client2, fpath, caption="待补发说明", context_token="ctx-dead", to_user="u1"
+            )
+            self.assertIs(res2, SendResult.TOKEN_INVALID)
+            queued = main_mod._outbox_load()
+            self.assertEqual(queued, [{"kind": "media", "path": fpath, "caption": "待补发说明"}])
+
+            # Flush with a fresh token delivers BOTH caption and media
+            client2.send_message = AsyncMock(return_value=SendResult.OK)
+            client2.send_media_message = AsyncMock(return_value=SendResult.OK)
+            main_mod.remember_context_token("ctx-alive", "u1")
+            await main_mod.flush_pending_replies(client2, context_token="ctx-alive")
+            self.assertEqual(main_mod._outbox_load(), [])
+            client2.send_message.assert_awaited_once()
+            self.assertEqual(client2.send_message.await_args.kwargs["text"], "待补发说明")
+            client2.send_media_message.assert_awaited_once()
+
+        # Case C: caption succeeds, media returns TOKEN_INVALID, no fresh token ->
+        # outbox persists media WITHOUT caption so flush does NOT duplicate caption
+        client3 = ILinkClient()
+        self.addAsyncCleanup(client3.close)
+        client3.state.baseurl = "https://ilink.test"
+        client3.state.bot_token = "tok"
+        client3.get_upload_url = AsyncMock(return_value=("up_param", "https://novac2c.cdn.weixin.qq.com/upload"))
+        client3.upload_ciphertext = AsyncMock(return_value="enc_param")
+        client3.send_message = AsyncMock(return_value=SendResult.OK)
+        client3.send_media_message = AsyncMock(return_value=SendResult.TOKEN_INVALID)
+
+        main_mod.remember_context_token("ctx-c", "u1")
+        with mock.patch.object(main_mod.config, "pending_reply_path", outbox_path):
+            res3 = await main_mod.send_media_to_user(
+                client3, fpath, caption="已发说明", context_token="ctx-c", to_user="u1"
+            )
+            self.assertIs(res3, SendResult.TOKEN_INVALID)
+            queued3 = main_mod._outbox_load()
+            self.assertEqual(queued3, [{"kind": "media", "path": fpath}])
+
+    async def test_outbound_artifacts_no_fake_failure_notice_on_token_invalid(self):
+        from wechatbridge import main as main_mod
+        from wechatbridge.ilink import SendResult
+
+        outbox_path = os.path.join(self.td.name, "outbox_art.json")
+        sess = os.path.join(self.td.name, "sess")
+        os.makedirs(sess, exist_ok=True)
+        art = os.path.join(sess, "result.pdf")
+        with open(art, "wb") as f:
+            f.write(b"%PDF-1.4 data")
+
+        client = MagicMock()
+        client.state.baseurl = "https://ilink.test"
+        client.state.bot_token = "tok"
+        client.send_media = AsyncMock(return_value=SendResult.TOKEN_INVALID)
+        client.send_message = AsyncMock(return_value=SendResult.TOKEN_INVALID)
+
+        main_mod.remember_context_token("ctx-expired", "u1")
+        with mock.patch.object(main_mod, "get_session_dir", return_value=sess), \
+             mock.patch.object(main_mod, "_get_backend", return_value="codex"), \
+             mock.patch.object(main_mod.config, "pending_reply_path", outbox_path):
+            await main_mod.send_artifacts_back(client, "u1", "ctx-expired", [("result.pdf", art)])
+            queued = main_mod._outbox_load()
+
+        # Only the media entry is in outbox; NO fake failure notice was sent or queued
+        self.assertEqual(queued, [{"kind": "media", "path": os.path.realpath(art)}])
+        client.send_message.assert_not_awaited()
+
+
+# ===========================================================================
+# Defect #11: deploy scripts, systemd units & config shared .env fallback
+# ===========================================================================
+class TestDefect11DeployAndConfigFallback(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-d11-")
+        self.addCleanup(self.td.cleanup)
+
+    def test_hive_pull_backup_refuses_tmp_fallback_and_normalizes_relative_root(self):
+        script = str(REPO_ROOT / "deploy" / "hive-pull-memory-backup.sh")
+
+        # 1) Neither WECHATBRIDGE_BACKUP_ROOT nor HOME set -> refuses /tmp fallback
+        env_no_home = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        proc = subprocess.run(
+            ["bash", script, "tokyo:default"],
+            env=env_no_home, capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("/tmp", proc.stderr)
+
+        # 2) Relative WECHATBRIDGE_BACKUP_ROOT normalized to absolute path for --link-dest
+        bin_dir = os.path.join(self.td.name, "bin")
+        os.makedirs(bin_dir)
+        log_file = os.path.join(self.td.name, "calls.log")
+        for tool in ("ssh", "rsync"):
+            p = os.path.join(bin_dir, tool)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(f"#!/usr/bin/env bash\necho \"$0 $*\" >> {log_file!r}\nexit 0\n")
+            os.chmod(p, 0o755)
+        env_rel = os.environ.copy()
+        env_rel.pop("WECHATBRIDGE_DATA_ROOT", None)
+        env_rel["WECHATBRIDGE_BACKUP_ROOT"] = "rel_backups"
+        env_rel["PATH"] = f"{bin_dir}:{env_rel.get('PATH', '')}"
+        proc2 = subprocess.run(
+            ["bash", script, "tokyo:default"],
+            cwd=self.td.name, env=env_rel, capture_output=True, text=True,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        with open(log_file, "r", encoding="utf-8") as f:
+            calls = f.read()
+        expected_abs = os.path.join(os.path.abspath(self.td.name), "rel_backups")
+        self.assertIn(f"--link-dest={expected_abs}/tokyo-default/latest/media", calls)
+
+        # 3) Script sets umask 077 and verify_snapshot traps cleanup even on SIGTERM
+        src = Path(script).read_text(encoding="utf-8")
+        self.assertIn("umask 077", src)
+        self.assertIn('rm -rf -- $_q_tmp', src)
+
+        start = src.index("verify_snapshot() {")
+        end = src.index("\nname_re=", start)
+        fn_src = src[start:end]
+        db_ok = os.path.join(self.td.name, "ok.db")
+        conn = sqlite3.connect(db_ok)
+        conn.execute("CREATE TABLE t(x)")
+        conn.commit()
+        conn.close()
+        before = set(Path("/tmp").glob("wcb-restore-drill.*"))
+        # Intercept python3 to pause briefly, send SIGTERM to bash, verify tmpdir cleaned up
+        slow_bin = os.path.join(self.td.name, "slowbin")
+        os.makedirs(slow_bin, exist_ok=True)
+        marker_file = os.path.join(self.td.name, "drill_started")
+        with open(os.path.join(slow_bin, "python3"), "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env bash\n"
+                f"echo \"$2\" > {marker_file!r}\n"
+                "sleep 10\n"
+            )
+        os.chmod(os.path.join(slow_bin, "python3"), 0o755)
+        p_sig = subprocess.Popen(
+            ["bash", "-c", fn_src + '\nverify_snapshot "$1"\n', "bash", db_ok],
+            env={"PATH": f"{slow_bin}:/usr/bin:/bin"},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        t_wait = time.monotonic() + 3.0
+        while time.monotonic() < t_wait and not os.path.exists(marker_file):
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(marker_file))
+        drill_db = Path(marker_file).read_text(encoding="utf-8").strip()
+        drill_dir = os.path.dirname(drill_db)
+        self.assertTrue(os.path.isdir(drill_dir))
+        p_sig.send_signal(signal.SIGTERM)
+        p_sig.wait(timeout=5.0)
+        self.assertFalse(os.path.exists(drill_dir), "verify_snapshot trap failed to clean up on SIGTERM")
+        self.assertEqual(set(Path("/tmp").glob("wcb-restore-drill.*")) - before, set())
+
+    def test_update_sh_injects_target_local_bin_and_preflights_pipx_as_target(self):
+        script = str(REPO_ROOT / "deploy" / "update.sh")
+        fake_home = os.path.join(self.td.name, "target_home")
+        local_bin = os.path.join(fake_home, ".local", "bin")
+        sys_bin = os.path.join(self.td.name, "sys_bin")
+        os.makedirs(local_bin)
+        os.makedirs(sys_bin)
+        pipx_log = os.path.join(self.td.name, "pipx.log")
+
+        # Put pipx & wechatbridge ONLY in $fake_home/.local/bin (NOT in caller PATH!)
+        with open(os.path.join(local_bin, "pipx"), "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> {pipx_log!r}\n"
+                "if [ \"$1\" = \"list\" ]; then\n"
+                "  [ \"${2:-}\" = \"--short\" ] && echo 'wechatbridge-cli 1.26.1'\n"
+                "  [ \"${2:-}\" = \"--json\" ] && echo '{\"venvs\":{\"wechatbridge-cli\":{\"metadata\":{\"main_package\":{\"package_or_url\":\"wechatbridge-cli\"}}}}}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n"
+            )
+        os.chmod(os.path.join(local_bin, "pipx"), 0o755)
+        with open(os.path.join(local_bin, "wechatbridge"), "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env bash\necho 'wechatbridge 1.26.1-localbin'\n")
+        os.chmod(os.path.join(local_bin, "wechatbridge"), 0o755)
+
+        # Stub systemctl (no-op) so update.sh does not touch host systemd
+        with open(os.path.join(sys_bin, "systemctl"), "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env bash\nexit 0\n")
+        os.chmod(os.path.join(sys_bin, "systemctl"), 0o755)
+
+        env = {
+            "HOME": fake_home,
+            "PATH": f"{sys_bin}:/usr/bin:/bin",
+        }
+        proc = subprocess.run(
+            ["bash", script, "--user"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("wechatbridge 1.26.1-localbin", proc.stdout)
+        with open(pipx_log, "r", encoding="utf-8") as f:
+            self.assertIn("upgrade wechatbridge-cli", f.read())
+
+    def test_systemd_templates_and_config_shared_env_fallback(self):
+        from wechatbridge import config as cfg_mod
+
+        for rel in ("deploy/wechatbridge@.service", "deploy/user/wechatbridge@.service"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            shared_line = "EnvironmentFile=-%h/.config/wechatbridge/.env"
+            inst_line = "EnvironmentFile=-%h/.config/wechatbridge/%i.env"
+            self.assertIn(shared_line, text, rel)
+            self.assertIn(inst_line, text, rel)
+            self.assertLess(
+                text.index(shared_line),
+                text.index(inst_line),
+                f"{rel}: shared .env must precede %i.env so %i.env overrides it",
+            )
+
+        # config._load_env_file: instance .env overrides shared .env; missing keys fall back to shared .env
+        xdg = os.path.join(self.td.name, "xdg")
+        cfg_dir = os.path.join(xdg, "wechatbridge")
+        os.makedirs(cfg_dir)
+        with open(os.path.join(cfg_dir, ".env"), "w", encoding="utf-8") as f:
+            f.write("TEST_WCB_SHARED_ONLY=from_shared\nTEST_WCB_OVERRIDE=from_shared\nTEST_WCB_PRESET=from_shared\n")
+        with open(os.path.join(cfg_dir, "bot2.env"), "w", encoding="utf-8") as f:
+            f.write("TEST_WCB_OVERRIDE=from_instance\nTEST_WCB_INST_ONLY=inst_val\n")
+
+        env_clean = {
+            "XDG_CONFIG_HOME": xdg,
+            "WECHATBRIDGE_INSTANCE": "bot2",
+            "TEST_WCB_PRESET": "from_process_env",
+        }
+        with mock.patch.dict(os.environ, env_clean, clear=True):
+            cfg_mod._load_env_file()
+            self.assertEqual(os.environ.get("TEST_WCB_PRESET"), "from_process_env")
+            self.assertEqual(os.environ.get("TEST_WCB_OVERRIDE"), "from_instance")
+            self.assertEqual(os.environ.get("TEST_WCB_INST_ONLY"), "inst_val")
+            self.assertEqual(os.environ.get("TEST_WCB_SHARED_ONLY"), "from_shared")
+
+
+if __name__ == "__main__":
+    unittest.main()

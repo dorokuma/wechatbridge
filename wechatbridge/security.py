@@ -9,6 +9,7 @@ red-line; container globals are mutated in place only.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -140,18 +141,60 @@ def _host_home() -> str:
     return os.environ.get("WECHATBRIDGE_HOST_HOME") or os.path.expanduser("~")
 
 
-def _iter_live_magpie_keys() -> list:
-    """Distinct live Magpie API key strings (config + env), empty filtered out.
+def _read_ilink_bot_token() -> str:
+    """Best-effort read of live bot_token from .ilink_state.json (cached)."""
+    state_path = getattr(config, "state_file_path", "") or ""
+    if not state_path or not isinstance(state_path, str):
+        return ""
+    try:
+        ss = os.stat(state_path)
+    except OSError:
+        return ""
+    if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0 or ss.st_size > 256 * 1024:
+        return ""
+    sig = _stat_sig(ss)
+    scan_start_ns = time.time_ns()
+    age_ok = _is_cache_safe_age(scan_start_ns, ss)
+    hit, val = _ordered_cache_get(_CRED_FILE_CACHE, state_path, _CRED_FILE_CACHE_MAX)
+    if hit and val[0] == sig and age_ok:
+        data = val[1]
+    else:
+        try:
+            with open(state_path, "rb") as f:
+                data = f.read(65536).strip()
+                f_sig = _stat_sig(os.fstat(f.fileno()))
+        except OSError:
+            return ""
+        if age_ok and f_sig == sig:
+            _ordered_cache_put(
+                _CRED_FILE_CACHE, state_path, (sig, data), _CRED_FILE_CACHE_MAX
+            )
+    try:
+        parsed = json.loads(data.decode("utf-8", "ignore"))
+    except (ValueError, TypeError):
+        return ""
+    if isinstance(parsed, dict):
+        tok = parsed.get("bot_token")
+        if isinstance(tok, str):
+            return tok.strip()
+    return ""
 
-    Same resolution order the pig runner uses to inject the key into the
-    child process environment — the sources scanned for leak detection must
-    cover every value that could be injected.
+
+def _iter_live_magpie_keys() -> list:
+    """Distinct live API key / bot token strings (config + env + state), empty filtered out.
+
+    Covers every credential value injected into child processes or held by the
+    bridge process (Magpie, embedding/rerank, CODEX_API_KEY, XAI_API_KEY, and
+    the iLink bot_token).
     """
     keys = []
     for k in (
         getattr(config, "magpie_api_key", "") or "",
         os.environ.get("WECHATBRIDGE_MAGPIE_API_KEY", "") or "",
         os.environ.get("MAGPIE_API_KEY", "") or "",
+        os.environ.get("CODEX_API_KEY", "") or "",
+        os.environ.get("XAI_API_KEY", "") or "",
+        _read_ilink_bot_token(),
         # v1.19.0: embedding / rerank keys must be redacted by the same
         # text/artifact scanner chain as the Magpie key.
         getattr(config, "gemini_api_key", "") or "",
@@ -376,6 +419,10 @@ def _collect_secret_file_paths(sess_real: str) -> list:
     deduplicated roots are a red line and are preserved unchanged.
     """
     secret_files: list = []
+    # Non-secret persona / instruction text files (grok_persona.txt,
+    # pig_persona.txt, runtime_prompt.txt, AGENTS.md, GEMINI.md) are blocked
+    # by filename/path checks only — never included in content-substring scans,
+    # so normal documents sharing phrases with a persona are never false-blocked.
     if sess_real:
         secret_files += [
             os.path.join(sess_real, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
@@ -384,21 +431,18 @@ def _collect_secret_file_paths(sess_real: str) -> list:
             os.path.join(sess_real, ".codex", "auth.json"),
             os.path.join(sess_real, "prefs.json"),
             os.path.join(sess_real, ".codex_thread_id"),
-            os.path.join(sess_real, "grok_persona.txt"),
-            os.path.join(sess_real, "pig_persona.txt"),
             os.path.join(sess_real, ".pig", "agent", "auth.json"),
             os.path.join(sess_real, ".pig", "agent", "models.json"),
             os.path.join(sess_real, ".pig", "agent", "settings.json"),
-            os.path.join(sess_real, ".pig", "agent", "runtime_prompt.txt"),
-            os.path.join(sess_real, ".gemini", "GEMINI.md"),
-            os.path.join(sess_real, "GEMINI.md"),
-            os.path.join(sess_real, "AGENTS.md"),
         ]
         secret_files.extend(_existing_dsh_session_id_paths())
     host_home = _host_home()
     secret_files.append(os.path.join(host_dsh_home(), ".credentials.yaml"))
     secret_files.append(os.path.join(host_home, ".grok", "auth.json"))
     secret_files.append(os.path.join(host_home, ".codex", "auth.json"))
+    state_path = getattr(config, "state_file_path", "") or ""
+    if isinstance(state_path, str) and state_path and state_path not in secret_files:
+        secret_files.append(state_path)
     # Dual-root (dedup) agy OAuth token + pig/pi credential scan — unchanged.
     token_roots = [host_home]
     env_home = os.path.expanduser("~")
@@ -415,8 +459,111 @@ def _collect_secret_file_paths(sess_real: str) -> list:
     return secret_files
 
 
+_STRUCTURED_IGNORED_FIELDS = frozenset({
+    "type", "token_type", "key_type", "auth_mode", "auth_type",
+    "expires_at", "expires_in", "last_refresh", "create_time",
+    "provider", "name", "id", "account_id", "user_id", "team_id",
+    "principal_id", "principal_type", "oidc_client_id", "oidc_issuer",
+    "email", "first_name", "last_name", "profile_image_asset_id",
+    "base_url", "baseurl", "model", "effort", "mode", "backend",
+})
+
+_STRUCTURED_CRED_FIELDS = frozenset({
+    "token", "key", "secret", "password", "passwd", "apikey", "api_key",
+    "access_token", "refresh_token", "id_token", "bot_token",
+    "oauth_token", "session_token", "client_secret", "private_key",
+    "access", "refresh", "cookie", "bearer",
+    "openai_api_key", "codex_api_key", "xai_api_key",
+    "gemini_api_key", "magpie_api_key",
+})
+
+_STRUCTURED_CRED_SUFFIXES = (
+    "_token", "_key", "_secret", "_password", "_passwd",
+    "_apikey", "_credential", "_credentials",
+)
+
+_STRUCTURED_IGNORED_VALUES = frozenset({
+    "bearer", "chatgpt", "oauth", "oauth2", "api_key", "apikey",
+    "default", "unknown", "none", "null", "true", "false",
+})
+
+
+def _is_structured_secret_key(key: str) -> bool:
+    kl = (key or "").strip().lower()
+    if not kl or kl in _STRUCTURED_IGNORED_FIELDS:
+        return False
+    if kl in _STRUCTURED_CRED_FIELDS:
+        return True
+    return kl.endswith(_STRUCTURED_CRED_SUFFIXES)
+
+
+def _walk_structured_secrets(obj, out: list[str], *, depth: int = 0) -> None:
+    if depth > 8:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str):
+                sv = v.strip()
+                if (
+                    _is_structured_secret_key(str(k))
+                    and len(sv) >= 6
+                    and not sv.startswith("$")
+                    and sv.lower() not in _STRUCTURED_IGNORED_VALUES
+                ):
+                    out.append(sv)
+            elif isinstance(v, (dict, list)):
+                _walk_structured_secrets(v, out, depth=depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _walk_structured_secrets(item, out, depth=depth + 1)
+
+
+def _extract_secret_tokens_from_bytes(sf: str, data: bytes) -> list[str]:
+    """Extract verbatim content + structured secret field values from a credential file."""
+    if not data:
+        return []
+    values: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        if len(val) >= 6 and val not in seen:
+            seen.add(val)
+            values.append(val)
+
+    decoded = data.decode("utf-8", "ignore").strip()
+    if decoded:
+        _add(decoded)
+
+    base = os.path.basename(sf).lower()
+    state_path = getattr(config, "state_file_path", "") or ""
+    is_state_file = bool(state_path and sf == state_path) or base in (".ilink_state.json", "ilink_state.json")
+    is_json_cred = base in ("auth.json", "prefs.json", "credentials.json") or is_state_file
+    is_yaml_cred = base in (".credentials.yaml", "credentials.yaml", "credentials.yml") or base.endswith((".yaml", ".yml"))
+
+    parsed = None
+    if is_json_cred:
+        try:
+            parsed = json.loads(decoded)
+        except (ValueError, TypeError):
+            parsed = None
+    elif is_yaml_cred:
+        try:
+            import yaml
+            parsed = yaml.safe_load(decoded)
+        except Exception:
+            parsed = None
+
+    if parsed is not None:
+        extracted: list[str] = []
+        _walk_structured_secrets(parsed, extracted)
+        for v in extracted:
+            _add(v)
+    return values
+
+
 def redact_sensitive_text(text: str, session_dir: str = "") -> str:
-    """Redact live keys and verbatim credential bytes from free text.
+    """Redact live keys, structured secret fields and verbatim credential bytes from free text.
 
     Reuses the exact same credential file set / ``_CRED_FILE_CACHE`` as the
     artifact scanner, plus ``_sanitize_prompt_at_paths`` to neutralise ``@``
@@ -434,6 +581,8 @@ def redact_sensitive_text(text: str, session_dir: str = "") -> str:
             sess_real = ""
     try:
         scan_start_ns = time.time_ns()
+        redact_items: list[str] = []
+        seen_items: set[str] = set()
         for sf in _collect_secret_file_paths(sess_real):
             try:
                 ss = os.stat(sf)
@@ -457,8 +606,14 @@ def redact_sensitive_text(text: str, session_dir: str = "") -> str:
                     _ordered_cache_put(
                         _CRED_FILE_CACHE, sf, (sig, data), _CRED_FILE_CACHE_MAX
                     )
-            decoded = data.decode("utf-8", "ignore").strip()
-            if len(decoded) >= 6 and decoded in out: out = out.replace(decoded, "[REDACTED]")
+            for tok in _extract_secret_tokens_from_bytes(sf, data):
+                if tok not in seen_items:
+                    seen_items.add(tok)
+                    redact_items.append(tok)
+        redact_items.sort(key=len, reverse=True)
+        for tok in redact_items:
+            if tok in out:
+                out = out.replace(tok, "[REDACTED]")
     except Exception:
         pass
     try:
@@ -694,6 +849,10 @@ def _matches_session_secret_content(
                 return False
         if secret_data in cand_bytes:
             return True
+        for tok in _extract_secret_tokens_from_bytes(sf, secret_data):
+            tok_bytes = tok.encode("utf-8", "ignore")
+            if len(tok_bytes) >= 6 and tok_bytes in cand_bytes:
+                return True
 
     if cache_safe and not cred_read_failed:
         try:

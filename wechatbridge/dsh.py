@@ -61,6 +61,7 @@ from .runner_common import (
     is_sensitive_artifact_path,
     mark_initialized,
     path_is_under,
+    redact_sensitive_text,
     sanitize_env,
     terminate_process,
     _sanitize_prompt_at_paths,
@@ -508,7 +509,9 @@ def clear_session_id() -> bool:
     return removed
 
 
-def extract_artifacts(text: str, cwd: str = "") -> list[tuple[str, str]]:
+def extract_artifacts(
+    text: str, cwd: str = "", allowed_roots: list | None = None
+) -> list[tuple[str, str]]:
     """Extract (name, absolute_path) tuples of file references from dsh output.
 
     Recognizes (deduplicated, order-preserved):
@@ -517,10 +520,18 @@ def extract_artifacts(text: str, cwd: str = "") -> list[tuple[str, str]]:
         ``[name](../rel/path)`` — relative paths resolve against *cwd*
       - bare ``file:///abs/path`` mentions
 
+    When *cwd* or *allowed_roots* is provided, candidates resolving outside the
+    allowed roots are pre-filtered out so system/tmp mentions neither spam
+    failure notices nor consume the per-turn artifact cap.
     Non-file URLs (``https://``, ``mailto:``, tool names) are ignored.
     """
     if not text:
         return []
+    roots: list[str] = []
+    for r in ([cwd] if cwd else []) + list(allowed_roots or []):
+        if r and r not in roots:
+            roots.append(r)
+
     seen: set = set()
     result: list[tuple[str, str]] = []
 
@@ -539,6 +550,8 @@ def extract_artifacts(text: str, cwd: str = "") -> list[tuple[str, str]]:
         norm_path = os.path.normpath(path)
         parts = norm_path.split(os.sep)
         if any(part in _DSH_SKIP_DIR_NAMES for part in parts):
+            return
+        if roots and not any(path_is_under(norm_path, r) for r in roots):
             return
         if is_sensitive_artifact_path(norm_path, cwd):
             return
@@ -585,10 +598,21 @@ def _build_dsh_command(prompt: str, task_as_env: bool = False) -> list:
 # dsh CLI execution
 # ---------------------------------------------------------------------------
 
-def clean_display(stdout_text: str) -> str:
-    """Clean CLI stdout for WeChat display and strip file link targets."""
+def clean_display(stdout_text: str, session_dir: str = "") -> str:
+    """Clean CLI stdout for WeChat display, strip file links, and redact secrets."""
     display = clean_output(stdout_text) or EMPTY_REPLY
-    return _strip_file_links(display)
+    display = _strip_file_links(display)
+    if display and display != EMPTY_REPLY:
+        display = redact_sensitive_text(display, session_dir=session_dir)
+    return display
+
+
+def _pgid_of(p) -> int | None:
+    """Return child process group id (setsid => pgid == pid), or None if unavailable."""
+    if p is None or not hasattr(os, "setsid"):
+        return None
+    pid = getattr(p, "pid", None)
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
 
 
 def _has_bridge_runner_plugin(host_dsh: str, profile: str) -> bool:
@@ -939,6 +963,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
     snapshot_before = await asyncio.to_thread(_snapshot_regular_files, [session_dir])
 
     process = None
+    pgid = None
     try:
         env = sanitize_env(session_dir)
         # sanitize_env 不会碰 DSH_*（非敏感名），必须显式接管：
@@ -965,6 +990,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
             env=env,
             preexec_fn=os.setsid if hasattr(os, "setsid") else None,
         )
+        pgid = _pgid_of(process)
 
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             process.communicate(),
@@ -974,10 +1000,12 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
-        # Artifacts come from raw stdout (before clean_output)
-        artifacts = await asyncio.to_thread(extract_artifacts, stdout_text, session_dir)
+        # Artifacts come from raw stdout (before clean_output), pre-filtered to session_dir
+        artifacts = await asyncio.to_thread(
+            extract_artifacts, stdout_text, session_dir, [session_dir]
+        )
 
-        display = clean_display(stdout_text)
+        display = clean_display(stdout_text, session_dir=session_dir)
 
         if process.returncode != 0:
             logger.warning(
@@ -990,8 +1018,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
             return _with_notice(res, notice_bubble, resume_mode)
 
         # Success path only — status from cleaned stdout, never from card text.
-        cleaned = clean_display(stdout_text)
-        ok = bool(cleaned)
+        ok = bool(display)
         if ok and first:
             mark_initialized(session_dir, backend="dsh")
 
@@ -1022,17 +1049,17 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
 
     except asyncio.TimeoutError:
         logger.warning("dsh execution timed out after %ss", timeout)
-        await terminate_process(process, graceful=True)
+        await terminate_process(process, graceful=True, pgid=pgid)
         return _with_notice(build_timeout_result(timeout, backend="dsh"),
                             notice_bubble, resume_mode)
 
     except asyncio.CancelledError:
         # 任务被取消（如重登录前排空）：必须杀掉子进程再传递取消
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         raise
 
     except FileNotFoundError as e:
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         if _is_cli_binary_missing(e, config.dsh_binary_path):
             logger.error("CLI binary not found for %s: %s", "dsh", e)
             res = RunResult(
@@ -1054,7 +1081,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
 
     except Exception as e:
         logger.exception("Unexpected error running dsh: %s", e)
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         res = RunResult(
             text=format_error(
                 "执行出错",
@@ -1064,6 +1091,14 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
             backend="dsh",
         )
         return _with_notice(res, notice_bubble, resume_mode)
+
+    finally:
+        if process is not None:
+            await terminate_process(
+                process,
+                graceful=process.returncode is None,
+                pgid=pgid,
+            )
 
 
 # ---------------------------------------------------------------------------

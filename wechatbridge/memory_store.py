@@ -186,6 +186,28 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def close_thread_connections() -> None:
+    """Close and deregister all SQLite connections cached for the current thread.
+
+    Short-lived worker threads (e.g. ``_reindex_runner``) call this in their
+    ``finally`` block so finished threads never leak connections or WAL fds in
+    ``_registry``.
+    """
+    slots = getattr(_tls, "conns", None)
+    if not slots:
+        return
+    conns = list(slots.values())
+    slots.clear()
+    with _registry_lock:
+        for conn in conns:
+            _registry.pop(id(conn), None)
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def close_all_memory_connections() -> None:
     """Close every registered connection (used by teardown / tests).
 

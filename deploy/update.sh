@@ -49,28 +49,6 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# --- Helper: run a command as the target user ---
-run_as_target() {
-    if [ "$CURRENT_USER" != "$TARGET_USER" ]; then
-        sudo -u "$TARGET_USER" -H "$@"
-    else
-        "$@"
-    fi
-}
-
-# --- Helper: run pipx as target user ---
-run_pipx() {
-    run_as_target pipx "$@"
-}
-
-# --- Preflight: check pipx ---
-if ! command -v pipx &>/dev/null; then
-    echo "ERROR: pipx not found. Install it first:"
-    echo "  Debian/Ubuntu: sudo apt install pipx"
-    echo "  Other:         python3 -m pip install --user pipx && python3 -m pipx ensurepath"
-    exit 1
-fi
-
 CURRENT_UID="$(id -u)"
 if [ "$CURRENT_UID" -ne 0 ] && [ "$SERVICE_SCOPE" != "system" ]; then
     if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$CURRENT_UID" ]; then
@@ -108,11 +86,6 @@ if [ "$SERVICE_SCOPE" = "user" ] && [ "$CURRENT_USER" != "$TARGET_USER" ]; then
     exit 2
 fi
 
-echo "Target user: $TARGET_USER"
-if [ "$CURRENT_USER" != "$TARGET_USER" ]; then
-    echo "(pipx will run as '$TARGET_USER'; override with WECHATBRIDGE_USER=<user>)"
-fi
-
 # --- Helper: resolve target user's home directory via passwd database ---
 resolve_target_home() {
     if [ "$CURRENT_USER" = "$TARGET_USER" ] && [ -n "${HOME:-}" ]; then
@@ -123,6 +96,44 @@ resolve_target_home() {
         || getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 \
         || true
 }
+
+TARGET_HOME="$(resolve_target_home)"
+
+# --- Helper: run a command as the target user with $TARGET_HOME/.local/bin in PATH ---
+# Injects $TARGET_HOME/.local/bin explicitly so sudo secure_path never strips
+# --user installed pipx or wechatbridge shims when running cross-user.
+run_as_target() {
+    local target_path="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+    if [ -n "${TARGET_HOME:-}" ]; then
+        case ":$target_path:" in
+            *":$TARGET_HOME/.local/bin:"*) ;;
+            *) target_path="$TARGET_HOME/.local/bin:$target_path" ;;
+        esac
+    fi
+    if [ "$CURRENT_USER" != "$TARGET_USER" ]; then
+        sudo -u "$TARGET_USER" -H env "PATH=$target_path" "$@"
+    else
+        PATH="$target_path" "$@"
+    fi
+}
+
+# --- Helper: run pipx as target user ---
+run_pipx() {
+    run_as_target pipx "$@"
+}
+
+# --- Preflight: check pipx as the target user ---
+if ! run_as_target sh -c 'command -v pipx >/dev/null 2>&1'; then
+    echo "ERROR: pipx not found for user '$TARGET_USER'. Install it first:" >&2
+    echo "  Debian/Ubuntu: sudo apt install pipx" >&2
+    echo "  Other:         python3 -m pip install --user pipx && python3 -m pipx ensurepath" >&2
+    exit 1
+fi
+
+echo "Target user: $TARGET_USER"
+if [ "$CURRENT_USER" != "$TARGET_USER" ]; then
+    echo "(pipx will run as '$TARGET_USER'; override with WECHATBRIDGE_USER=<user>)"
+fi
 
 # --- Helper: report the recorded install source of wechatbridge-cli ---
 # wechatbridge-cli may have been installed from a local path

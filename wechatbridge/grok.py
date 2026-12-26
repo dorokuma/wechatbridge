@@ -16,7 +16,7 @@ import time
 import urllib.parse
 
 from .config import config
-from .security import _write_persona_atomic
+from .security import _write_persona_atomic, redact_sensitive_text
 from .runner_common import (
     get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, parse_model_effort,
@@ -33,6 +33,8 @@ logger = logging.getLogger("grok_runner")
 
 # execve 单参数上限（Linux MAX_ARG_STRLEN = 128KB），留安全余量
 _MAX_ARG_BYTES = 120 * 1024
+# 人格文本上限（与 pig.py 对齐，防止 --rules 撑爆 execve argv）
+_MAX_PERSONA_CHARS = 8000
 
 # grok CLI 写文件工具名（新旧混用）。只用这些调用的 path 抽产物会漏掉
 # 经 run_terminal_command 生成的 pdf/docx，所以后面还有目录扫描兜底。
@@ -99,6 +101,46 @@ def _session_auth_is_regular(path: str) -> bool:
         return False
 
 
+_GROK_AUTH_FIELDS = frozenset({
+    "key", "api_key", "apikey", "xai_api_key",
+    "access_token", "refresh_token", "id_token", "token",
+    "session_token", "oauth_token",
+})
+
+
+def _has_valid_grok_auth_fields(obj, *, depth: int = 0) -> bool:
+    """True iff *obj* is a JSON dict containing at least one non-empty credential string."""
+    if depth > 4 or not isinstance(obj, dict) or not obj:
+        return False
+    for k, v in obj.items():
+        if isinstance(v, str) and v.strip() and str(k).strip().lower() in _GROK_AUTH_FIELDS:
+            return True
+        if isinstance(v, dict) and _has_valid_grok_auth_fields(v, depth=depth + 1):
+            return True
+    return False
+
+
+def _validate_grok_auth_file(path: str) -> bool:
+    """Read and validate a candidate grok auth.json before promoting to host."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 1024 * 1024:
+            return False
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    return _has_valid_grok_auth_fields(data)
+
+
+def _pgid_of(p) -> int | None:
+    """Return child process group id (setsid => pgid == pid), or None if unavailable."""
+    if p is None or not hasattr(os, "setsid"):
+        return None
+    pid = getattr(p, "pid", None)
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+
+
 def _atomic_copy_auth(src: str, dst: str) -> bool:
     """Atomically copy src -> dst (same-dir temp file + os.replace).
 
@@ -155,7 +197,7 @@ def _promote_session_auth(grok_dir: str) -> bool:
         return False
     try:
         if os.path.getsize(dest) <= 0:
-            logger.error(
+            logger.warning(
                 "Refusing to promote empty session auth %s (host %s untouched)",
                 dest,
                 host,
@@ -163,6 +205,13 @@ def _promote_session_auth(grok_dir: str) -> bool:
             return False
     except OSError as e:
         logger.error("Cannot stat session auth %s: %s", dest, e)
+        return False
+    if not _validate_grok_auth_file(dest):
+        logger.warning(
+            "Refusing to promote invalid/corrupt session auth %s (host %s untouched)",
+            dest,
+            host,
+        )
         return False
     if not _atomic_copy_auth(dest, host):
         logger.error(
@@ -286,12 +335,12 @@ def _persona_path(session_dir: str) -> str:
 
 
 def _read_persona(session_dir: str) -> str:
-    """Read persona content for --rules injection. Returns empty string if none."""
+    """Read persona content for --rules injection (capped at _MAX_PERSONA_CHARS)."""
     path = _persona_path(session_dir)
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
-                return f.read().strip()
+                return f.read(_MAX_PERSONA_CHARS + 1024).strip()[:_MAX_PERSONA_CHARS]
         except OSError:
             return ""
     return ""
@@ -300,7 +349,8 @@ def _read_persona(session_dir: str) -> str:
 def handle_grok_persona(args: str) -> str:
     """Handle /persona command for grok backend.
 
-    Stores persona text in grok_persona.txt, injected via --rules at run time.
+    Stores persona text in grok_persona.txt (capped at _MAX_PERSONA_CHARS),
+    injected via --rules at run time.
     Subcommands: set <content>, show, clear, reset (same as clear for grok).
     """
     session_dir = get_session_dir()
@@ -313,7 +363,8 @@ def handle_grok_persona(args: str) -> str:
     # set or implicit content
     if subcmd == "set" and rest:
         try:
-            _write_persona_atomic(persona_path, rest.encode("utf-8"))
+            content = rest[:_MAX_PERSONA_CHARS]
+            _write_persona_atomic(persona_path, content.encode("utf-8"))
             return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
@@ -321,7 +372,8 @@ def handle_grok_persona(args: str) -> str:
     elif subcmd and subcmd not in ("show", "clear", "reset", "set"):
         # No subcommand → treat whole args as content
         try:
-            _write_persona_atomic(persona_path, args.strip().encode("utf-8"))
+            content = args.strip()[:_MAX_PERSONA_CHARS]
+            _write_persona_atomic(persona_path, content.encode("utf-8"))
             return format_ok('人格文档已更新')
         except OSError as e:
             logger.error("Failed to write persona: %s", e)
@@ -458,17 +510,27 @@ def _grok_tool_path(args) -> str:
     return ""
 
 
-def _resolve_grok_artifact_path(fp: str, session_dir: str, since: float, seen: set, artifacts: list) -> None:
-    """Resolve one candidate path and append if it is a new file from this turn."""
+def _resolve_grok_artifact_path(
+    fp: str,
+    session_dir: str,
+    since: float,
+    seen: set,
+    artifacts: list,
+    allowed_roots: list | None = None,
+) -> None:
+    """Resolve one candidate path and append if it is inside allowed roots & fresh."""
     if not fp:
         return
     if not os.path.isabs(fp):
         fp = os.path.join(session_dir, fp)
     try:
-        fp = os.path.abspath(fp)
+        fp = os.path.realpath(fp)
     except (OSError, ValueError):
         return
-    # mtime pre-filter BEFORE the 26-path credential content scan: old files
+    roots = [r for r in ([session_dir] + list(allowed_roots or [])) if r]
+    if roots and not any(path_is_under(fp, r) for r in roots):
+        return
+    # mtime pre-filter BEFORE the credential content scan: old files
     # never need sensitive scanning.
     try:
         if since and os.path.getmtime(fp) < since - 2.0:
@@ -483,7 +545,13 @@ def _resolve_grok_artifact_path(fp: str, session_dir: str, since: float, seen: s
         artifacts.append(key)
 
 
-def _extract_grok_artifacts(session_dir: str, session_id: str, since: float = 0.0, start_offset: int = 0) -> list:
+def _extract_grok_artifacts(
+    session_dir: str,
+    session_id: str,
+    since: float = 0.0,
+    start_offset: int = 0,
+    allowed_roots: list | None = None,
+) -> list:
     """Extract (name, abs_path) tuples from grok session chat_history.jsonl.
 
     grok stores sessions under $HOME/.grok/sessions/<url-encoded-cwd>/<session-id>/.
@@ -546,7 +614,12 @@ def _extract_grok_artifacts(session_dir: str, session_id: str, since: float = 0.
                         if name not in _GROK_WRITE_TOOLS:
                             continue
                         _resolve_grok_artifact_path(
-                            _grok_tool_path(args), session_dir, since, seen, artifacts
+                            _grok_tool_path(args),
+                            session_dir,
+                            since,
+                            seen,
+                            artifacts,
+                            allowed_roots=allowed_roots,
                         )
     except OSError as e:
         logger.warning("Failed to read chat_history.jsonl: %s", e)
@@ -784,7 +857,14 @@ def _snapshot_grok_history_sizes(session_dir: str) -> dict:
     return out
 
 
-def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, history_offsets: dict | None = None, model: str = "") -> RunResult:
+def _parse_grok_output(
+    stdout_text: str,
+    session_dir: str,
+    since: float = 0.0,
+    history_offsets: dict | None = None,
+    model: str = "",
+    allowed_roots: list | None = None,
+) -> RunResult:
     """Parse grok JSON output into a :class:`RunResult`.
 
     Handles both success JSON ({text, sessionId, ...}) and error JSON
@@ -797,6 +877,8 @@ def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, h
         data = json.loads(stdout_text)
     except json.JSONDecodeError:
         cleaned = clean_output(stdout_text)
+        if cleaned:
+            cleaned = redact_sensitive_text(cleaned, session_dir=session_dir)
         return RunResult(
             text=cleaned or EMPTY_REPLY,
             status=RunStatus.OK if cleaned else RunStatus.EMPTY,
@@ -820,7 +902,11 @@ def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, h
         hist_path = os.path.join(hist_dir, "chat_history.jsonl")
         offset = (history_offsets or {}).get(hist_path, 0)
         artifacts = _extract_grok_artifacts(
-            session_dir, session_id, since=since, start_offset=offset
+            session_dir,
+            session_id,
+            since=since,
+            start_offset=offset,
+            allowed_roots=allowed_roots,
         )
     # Merge directory scan so pdf/docx created via shell still go back.
     artifacts = _merge_grok_artifacts(
@@ -840,6 +926,8 @@ def _parse_grok_output(stdout_text: str, session_dir: str, since: float = 0.0, h
     )
 
     cleaned = clean_output(display)
+    if cleaned:
+        cleaned = redact_sensitive_text(cleaned, session_dir=session_dir)
     return RunResult(
         text=cleaned or EMPTY_REPLY, artifacts=artifacts,
         status=RunStatus.OK if cleaned else RunStatus.EMPTY,
@@ -859,6 +947,15 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
     """
     if timeout is None:
         timeout = config.agy_timeout
+
+    # 空 / 全空白 prompt：在任何 session/env/subprocess 副作用前拒绝，绝不启动进程。
+    if not prompt or not prompt.strip():
+        logger.warning("Empty/whitespace prompt rejected")
+        return RunResult(
+            text=format_error("空的消息", "这条消息是空的，请发送一段文字内容。"),
+            status=RunStatus.ERROR, error_category=ErrorCategory.INPUT_INVALID,
+            backend="grok",
+        )
 
     # argv 单参数上限约 128KB（MAX_ARG_STRLEN），超长 prompt 直接拒绝，避免 E2BIG
     if len(prompt.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
@@ -908,8 +1005,22 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
     # Effective model name shown to the user if this turn hits a quota error.
     model_name = prefs.get("model", "")
     persona_content = _read_persona(session_dir)
+    if isinstance(persona_content, str) and len(persona_content) > _MAX_PERSONA_CHARS:
+        persona_content = persona_content[:_MAX_PERSONA_CHARS]
     safe_prompt = _sanitize_prompt_at_paths(prompt, session_dir)
     cmd = _build_grok_command(safe_prompt, prefs, first, persona_content)
+
+    arg_sizes = [len(str(a).encode("utf-8", errors="replace")) for a in cmd]
+    if any(sz > _MAX_ARG_BYTES for sz in arg_sizes) or (sum(sz + 1 for sz in arg_sizes) > _MAX_ARG_BYTES):
+        logger.warning("grok argv too large (incl. --rules): total=%d", sum(arg_sizes))
+        return RunResult(
+            text=format_error(
+                "消息过长",
+                f"命令参数总长超限（超过 {_MAX_ARG_BYTES // 1024}KB，请精简消息或 `/persona` 内容后重试）。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.INPUT_INVALID,
+            backend="grok",
+        )
 
     if first:
         logger.info("First message, running: grok -p ...")
@@ -917,6 +1028,7 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
         logger.info("Continuing conversation, running: grok --continue -p ...")
 
     process = None
+    pgid = None
     try:
         env = _apply_grok_runtime_env(sanitize_env(session_dir))
         env["PAGER"] = "cat"
@@ -932,6 +1044,7 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
             env=env,
             preexec_fn=os.setsid if hasattr(os, "setsid") else None,
         )
+        pgid = _pgid_of(process)
 
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             process.communicate(),
@@ -968,59 +1081,73 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
                 logger.warning(
                     "grok --continue failed (no session), retrying without --continue"
                 )
+                await terminate_process(process, graceful=False, pgid=pgid)
                 clear_initialized(session_dir, backend="grok")
                 retry_cmd = _build_grok_command(safe_prompt, prefs, True, persona_content)
-                retry_process = await asyncio.create_subprocess_exec(
-                    *retry_cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=session_dir,
-                    env=env,
-                    preexec_fn=os.setsid if hasattr(os, "setsid") else None,
-                )
+                retry_process = None
+                retry_pgid = None
                 try:
-                    r_stdout, r_stderr = await asyncio.wait_for(
-                        retry_process.communicate(),
-                        timeout=float(timeout),
+                    retry_process = await asyncio.create_subprocess_exec(
+                        *retry_cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        cwd=session_dir,
+                        env=env,
+                        preexec_fn=os.setsid if hasattr(os, "setsid") else None,
                     )
-                except asyncio.TimeoutError:
-                    await terminate_process(retry_process, graceful=True)
-                    return build_timeout_result(timeout, backend="grok")
-                except (asyncio.CancelledError, Exception):
-                    await terminate_process(retry_process, graceful=False)
-                    raise
+                    retry_pgid = _pgid_of(retry_process)
+                    try:
+                        r_stdout, r_stderr = await asyncio.wait_for(
+                            retry_process.communicate(),
+                            timeout=float(timeout),
+                        )
+                    except asyncio.TimeoutError:
+                        await terminate_process(retry_process, graceful=True, pgid=retry_pgid)
+                        return build_timeout_result(timeout, backend="grok")
+                    except (asyncio.CancelledError, Exception):
+                        await terminate_process(retry_process, graceful=False, pgid=retry_pgid)
+                        raise
 
-                r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
-                r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
-                r_parsed = await asyncio.to_thread(
-                    _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets, model_name
-                )
-                r_display = r_parsed.text
-                r_artifacts = list(r_parsed.artifacts)
-                r_failed = retry_process.returncode != 0 or r_parsed.failed
-                if retry_process.returncode != 0:
-                    logger.warning(
-                        "grok retry exited with code %s: %.200s",
-                        retry_process.returncode, r_stderr_text,
+                    r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
+                    r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
+                    r_parsed = await asyncio.to_thread(
+                        _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets, model_name
                     )
-                    r_artifacts = []
-                    if not r_parsed.failed:
-                        raw_err = r_stderr_text or ("" if r_parsed.is_empty else r_parsed.text) or "process exited abnormally"
-                        r_parsed = build_cli_error_result(raw_err, backend="grok", model=model_name)
-                        r_display = r_parsed.text
-                if r_parsed.ok:
-                    mark_initialized(session_dir, backend="grok")
-                elapsed = time.time() - t0
-                logger.info(
-                    "grok retry done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
-                    elapsed, len(r_artifacts), len(r_display), r_failed,
-                )
-                return RunResult(
-                    text=r_display, artifacts=r_artifacts,
-                    status=r_parsed.status, error_category=r_parsed.error_category,
-                    backend="grok", model=model_name, elapsed_s=elapsed,
-                    continued=True,
-                )
+                    r_display = r_parsed.text
+                    r_artifacts = list(r_parsed.artifacts)
+                    r_failed = retry_process.returncode != 0 or r_parsed.failed
+                    if retry_process.returncode != 0:
+                        logger.warning(
+                            "grok retry exited with code %s: %.200s",
+                            retry_process.returncode, r_stderr_text,
+                        )
+                        r_artifacts = []
+                        if not r_parsed.failed:
+                            raw_err = r_stderr_text or ("" if r_parsed.is_empty else r_parsed.text) or "process exited abnormally"
+                            r_parsed = build_cli_error_result(raw_err, backend="grok", model=model_name)
+                            r_display = r_parsed.text
+                    if r_parsed.ok:
+                        mark_initialized(session_dir, backend="grok")
+                    elapsed = time.time() - t0
+                    logger.info(
+                        "grok retry done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
+                        elapsed, len(r_artifacts), len(r_display), r_failed,
+                    )
+                    return RunResult(
+                        text=r_display, artifacts=r_artifacts,
+                        status=r_parsed.status, error_category=r_parsed.error_category,
+                        backend="grok", model=model_name, elapsed_s=elapsed,
+                        continued=True,
+                    )
+                finally:
+                    if retry_process is not None:
+                        process = retry_process
+                        pgid = retry_pgid
+                        await terminate_process(
+                            retry_process,
+                            graceful=retry_process.returncode is None,
+                            pgid=retry_pgid,
+                        )
 
         # Only mark session initialized on a real successful reply
         # (never on 🔔 限流 / ❌ 错误气泡，即使 CLI 零退出)
@@ -1041,16 +1168,16 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
 
     except asyncio.TimeoutError:
         logger.warning("grok execution timed out after %ss", timeout)
-        await terminate_process(process, graceful=True)
+        await terminate_process(process, graceful=True, pgid=pgid)
         return build_timeout_result(timeout, backend="grok")
 
     except asyncio.CancelledError:
         # 任务被取消（如重登录前排空）：必须杀掉子进程再传递取消
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         raise
 
     except FileNotFoundError as e:
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         if _is_cli_binary_missing(e, config.grok_binary_path):
             logger.error("CLI binary not found for %s: %s", "grok", e)
             return RunResult(
@@ -1070,7 +1197,7 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
 
     except Exception as e:
         logger.exception("Unexpected error running grok: %s", e)
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         return RunResult(
             text=format_error(
                 "执行出错",
@@ -1081,6 +1208,12 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
         )
 
     finally:
+        if process is not None:
+            await terminate_process(
+                process,
+                graceful=process.returncode is None,
+                pgid=pgid,
+            )
         # 子进程结束后立刻 harvest：CLI 可能刚用 rename 拆掉 symlink 刷新了
         # 凭证，普通文件一律回流 host（成功/非零退出/超时/取消均覆盖）
         _promote_session_auth(grok_dir)
@@ -1096,6 +1229,7 @@ async def _run_grok_subcommand(subcmd_args: list) -> RunResult:
     grok_dir = os.path.join(session_dir, ".grok")
     cmd = [config.grok_binary_path] + subcmd_args
     process = None
+    pgid = None
     try:
         env = _apply_grok_runtime_env(sanitize_env(session_dir))
         process = await asyncio.create_subprocess_exec(
@@ -1106,6 +1240,7 @@ async def _run_grok_subcommand(subcmd_args: list) -> RunResult:
             env=env,
             preexec_fn=os.setsid if hasattr(os, "setsid") else None,
         )
+        pgid = _pgid_of(process)
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             process.communicate(), timeout=30.0
         )
@@ -1126,16 +1261,17 @@ async def _run_grok_subcommand(subcmd_args: list) -> RunResult:
         cleaned = clean_output(stdout_text)
         if not cleaned:
             return RunResult(text=EMPTY_REPLY, status=RunStatus.EMPTY, backend="grok")
+        cleaned = redact_sensitive_text(cleaned, session_dir=session_dir)
         return RunResult(text=cleaned, status=RunStatus.OK, backend="grok")
 
     except asyncio.TimeoutError:
-        await terminate_process(process, graceful=True)
+        await terminate_process(process, graceful=True, pgid=pgid)
         return build_timeout_result(30, backend="grok")
     except asyncio.CancelledError:
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         raise
     except FileNotFoundError as e:
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         if _is_cli_binary_missing(e, config.grok_binary_path):
             logger.error("CLI binary not found for %s: %s", "grok", e)
             return RunResult(
@@ -1151,7 +1287,7 @@ async def _run_grok_subcommand(subcmd_args: list) -> RunResult:
         )
     except Exception as e:
         logger.exception("Subcommand error: %s", e)
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         return RunResult(
             text=format_error("执行出错", "命令执行失败，请稍后重试。"),
             status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
@@ -1159,6 +1295,12 @@ async def _run_grok_subcommand(subcmd_args: list) -> RunResult:
         )
 
     finally:
+        if process is not None:
+            await terminate_process(
+                process,
+                graceful=process.returncode is None,
+                pgid=pgid,
+            )
         _promote_session_auth(grok_dir)
 
 

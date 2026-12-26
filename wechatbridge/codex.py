@@ -20,7 +20,7 @@ import time
 import uuid
 
 from .config import config
-from .security import _write_persona_atomic
+from .security import _write_persona_atomic, redact_sensitive_text
 from .runner_common import (
     get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, parse_model_effort,
@@ -119,6 +119,45 @@ def _session_auth_is_regular(path: str) -> bool:
         return False
 
 
+_CODEX_AUTH_FIELDS = frozenset({
+    "openai_api_key", "codex_api_key", "api_key", "apikey",
+    "access_token", "refresh_token", "id_token", "token", "key",
+})
+
+
+def _has_valid_codex_auth_fields(obj, *, depth: int = 0) -> bool:
+    """True iff *obj* is a JSON dict containing at least one non-empty credential string."""
+    if depth > 4 or not isinstance(obj, dict) or not obj:
+        return False
+    for k, v in obj.items():
+        if isinstance(v, str) and v.strip() and str(k).strip().lower() in _CODEX_AUTH_FIELDS:
+            return True
+        if isinstance(v, dict) and _has_valid_codex_auth_fields(v, depth=depth + 1):
+            return True
+    return False
+
+
+def _validate_codex_auth_file(path: str) -> bool:
+    """Read and validate a candidate codex auth.json before promoting to host."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 1024 * 1024:
+            return False
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    return _has_valid_codex_auth_fields(data)
+
+
+def _pgid_of(p) -> int | None:
+    """Return child process group id (setsid => pgid == pid), or None if unavailable."""
+    if p is None or not hasattr(os, "setsid"):
+        return None
+    pid = getattr(p, "pid", None)
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+
+
 def _atomic_copy_auth(src: str, dst: str) -> bool:
     """Atomically copy src -> dst (same-dir temp file + os.replace).
 
@@ -175,7 +214,7 @@ def _promote_session_auth(codex_dir: str) -> bool:
         return False
     try:
         if os.path.getsize(dest) <= 0:
-            logger.error(
+            logger.warning(
                 "Refusing to promote empty session auth %s (host %s untouched)",
                 dest,
                 host,
@@ -183,6 +222,13 @@ def _promote_session_auth(codex_dir: str) -> bool:
             return False
     except OSError as e:
         logger.error("Cannot stat session auth %s: %s", dest, e)
+        return False
+    if not _validate_codex_auth_file(dest):
+        logger.warning(
+            "Refusing to promote invalid/corrupt session auth %s (host %s untouched)",
+            dest,
+            host,
+        )
         return False
     if not _atomic_copy_auth(dest, host):
         logger.error(
@@ -515,8 +561,15 @@ def _build_codex_command(prompt: str, prefs: dict, first: bool, thread_id: str =
 # Output parser (pure function for testability)
 # ---------------------------------------------------------------------------
 
-def _collect_codex_artifact(path: str, session_dir: str, since: float, seen: set, artifacts: list) -> None:
-    """Resolve a file_change path to an absolute one and append if fresh enough."""
+def _collect_codex_artifact(
+    path: str,
+    session_dir: str,
+    since: float,
+    seen: set,
+    artifacts: list,
+    allowed_roots: list | None = None,
+) -> None:
+    """Resolve a file_change path to an absolute one and append if inside allowed roots & fresh."""
     if not path:
         return
     if not os.path.isabs(path):
@@ -524,6 +577,9 @@ def _collect_codex_artifact(path: str, session_dir: str, since: float, seen: set
     try:
         path = os.path.realpath(path)
     except (OSError, ValueError):
+        return
+    roots = [r for r in ([session_dir] + list(allowed_roots or [])) if r]
+    if roots and not any(path_is_under(path, r) for r in roots):
         return
     if is_sensitive_artifact_path(path, session_dir):
         return
@@ -568,7 +624,11 @@ def _snapshot_regular_files(roots: list) -> dict:
 
 
 def _parse_codex_output_ex(
-    stdout_text: str, session_dir: str, since: float = 0.0, model: str = ""
+    stdout_text: str,
+    session_dir: str,
+    since: float = 0.0,
+    model: str = "",
+    allowed_roots: list | None = None,
 ) -> tuple[str, list, str, bool, bool, ErrorCategory]:
     """Parse codex JSONL into (display, artifacts, thread_id, parse_failed, is_empty, error_category).
 
@@ -634,7 +694,14 @@ def _parse_codex_output_ex(
                     continue
                 for ch in item.get("changes", []) or []:
                     if isinstance(ch, dict) and ch.get("kind") in ("add", "update"):
-                        _collect_codex_artifact(ch.get("path", ""), session_dir, since, seen, artifacts)
+                        _collect_codex_artifact(
+                            ch.get("path", ""),
+                            session_dir,
+                            since,
+                            seen,
+                            artifacts,
+                            allowed_roots=allowed_roots,
+                        )
         elif t == "turn.failed":
             err = d.get("error") or {}
             msg = err.get("message", "") if isinstance(err, dict) else str(err)
@@ -650,6 +717,8 @@ def _parse_codex_output_ex(
     # 全部非 JSON（或空）：回退为纯文本
     if not parsed_any:
         cleaned = clean_output(stdout_text)
+        if cleaned:
+            cleaned = redact_sensitive_text(cleaned, session_dir=session_dir)
         return cleaned or EMPTY_REPLY, [], "", False, not bool(cleaned), ErrorCategory.NONE
 
     if parse_failed:
@@ -657,7 +726,7 @@ def _parse_codex_output_ex(
 
     last = agent_texts[-1] if agent_texts else ""
     if not last:
-        last = EMPTY_REPLY
+        return EMPTY_REPLY, artifacts, thread_id, False, True, ErrorCategory.NONE
 
     # 去掉文件里的 file:/// 链接（避免把内部路径直出给微信用户）
     last = re.sub(
@@ -671,11 +740,17 @@ def _parse_codex_output_ex(
         last,
     )
     cleaned = clean_output(last)
+    if cleaned:
+        cleaned = redact_sensitive_text(cleaned, session_dir=session_dir)
     return cleaned or EMPTY_REPLY, artifacts, thread_id, False, not bool(cleaned), ErrorCategory.NONE
 
 
 def _parse_codex_output(
-    stdout_text: str, session_dir: str, since: float = 0.0, model: str = ""
+    stdout_text: str,
+    session_dir: str,
+    since: float = 0.0,
+    model: str = "",
+    allowed_roots: list | None = None,
 ) -> tuple[str, list, str, bool]:
     """Backwards-compatible 4-tuple view of :func:`_parse_codex_output_ex`.
 
@@ -684,7 +759,7 @@ def _parse_codex_output(
     structured ``is_empty`` / ``error_category``.
     """
     display, artifacts, thread_id, parse_failed, _is_empty, _cat = _parse_codex_output_ex(
-        stdout_text, session_dir, since, model
+        stdout_text, session_dir, since, model, allowed_roots=allowed_roots
     )
     return display, artifacts, thread_id, parse_failed
 
@@ -816,6 +891,7 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
         logger.info("Continuing conversation, running: codex exec resume ...")
 
     process = None
+    pgid = None
     try:
         env = sanitize_env(session_dir)
         # 显式覆盖服务环境的全局 CODEX_HOME：codex 默认把会话/日志/缓存写进
@@ -843,6 +919,7 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
             env=env,
             preexec_fn=os.setsid if hasattr(os, "setsid") else None,
         )
+        pgid = _pgid_of(process)
 
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             process.communicate(),
@@ -853,7 +930,7 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         display, artifacts, parsed_thread_id, parse_failed, parsed_empty, parsed_cat = await asyncio.to_thread(
-            _parse_codex_output_ex, stdout_text, session_dir, t0, model_name
+            _parse_codex_output_ex, stdout_text, session_dir, t0, model_name, validated_add_dirs
         )
         if parse_failed and process.returncode == 0:
             logger.warning(
@@ -895,92 +972,106 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
             raw_err_check = "\n".join([stderr_text or "", *structured_errs])
             if _is_resume_session_lost(raw_err_check):
                 logger.warning("codex resume failed, retrying without resume")
+                await terminate_process(process, graceful=False, pgid=pgid)
                 clear_initialized(session_dir, backend="codex")
                 _delete_codex_thread_id(session_dir)
                 retry_cmd = _build_codex_command(safe_prompt, prefs, True, "")
-                retry_process = await asyncio.create_subprocess_exec(
-                    *retry_cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    cwd=session_dir,
-                    env=env,
-                    preexec_fn=os.setsid if hasattr(os, "setsid") else None,
-                )
+                retry_process = None
+                retry_pgid = None
                 try:
-                    r_stdout, r_stderr = await asyncio.wait_for(
-                        retry_process.communicate(),
-                        timeout=float(timeout),
+                    retry_process = await asyncio.create_subprocess_exec(
+                        *retry_cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        cwd=session_dir,
+                        env=env,
+                        preexec_fn=os.setsid if hasattr(os, "setsid") else None,
                     )
-                except asyncio.TimeoutError:
-                    await terminate_process(retry_process, graceful=True)
-                    return build_timeout_result(timeout, backend="codex")
-                except (asyncio.CancelledError, Exception):
-                    await terminate_process(retry_process, graceful=False)
-                    raise
+                    retry_pgid = _pgid_of(retry_process)
+                    try:
+                        r_stdout, r_stderr = await asyncio.wait_for(
+                            retry_process.communicate(),
+                            timeout=float(timeout),
+                        )
+                    except asyncio.TimeoutError:
+                        await terminate_process(retry_process, graceful=True, pgid=retry_pgid)
+                        return build_timeout_result(timeout, backend="codex")
+                    except (asyncio.CancelledError, Exception):
+                        await terminate_process(retry_process, graceful=False, pgid=retry_pgid)
+                        raise
 
-                r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
-                r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
-                r_display, r_artifacts, r_thread_id, r_parse_failed, r_empty, r_cat = await asyncio.to_thread(
-                    _parse_codex_output_ex, r_stdout_text, session_dir, t0, model_name
-                )
-                if r_parse_failed and retry_process.returncode == 0:
-                    logger.warning(
-                        "codex reported structured error (rc=0): %s",
-                        clean_output(r_display or r_stderr_text)[:500],
+                    r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
+                    r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
+                    r_display, r_artifacts, r_thread_id, r_parse_failed, r_empty, r_cat = await asyncio.to_thread(
+                        _parse_codex_output_ex, r_stdout_text, session_dir, t0, model_name, validated_add_dirs
                     )
-                r_failed = retry_process.returncode != 0 or r_parse_failed
-                if retry_process.returncode != 0:
-                    logger.warning(
-                        "codex retry exited with code %s: %.200s",
-                        retry_process.returncode, r_stderr_text,
+                    if r_parse_failed and retry_process.returncode == 0:
+                        logger.warning(
+                            "codex reported structured error (rc=0): %s",
+                            clean_output(r_display or r_stderr_text)[:500],
+                        )
+                    r_failed = retry_process.returncode != 0 or r_parse_failed
+                    if retry_process.returncode != 0:
+                        logger.warning(
+                            "codex retry exited with code %s: %.200s",
+                            retry_process.returncode, r_stderr_text,
+                        )
+                        r_artifacts = []
+                        if not r_parse_failed:
+                            raw_err = r_stderr_text or ("" if r_empty else r_display) or "process exited abnormally"
+                            built = build_cli_error_result(raw_err, backend="codex", model=model_name)
+                            r_display = built.text
+                            r_cat = built.error_category
+                    if not r_failed and not r_empty:
+                        mark_initialized(session_dir, backend="codex")
+                        if r_thread_id:
+                            _write_codex_thread_id(session_dir, r_thread_id)
+                    # Fallback: 重试成功也扫本轮新建/覆盖的文件，与 file_change 合并
+                    if not r_failed:
+                        extra = await asyncio.to_thread(
+                            _collect_fallback_artifacts, session_dir, snapshot_before, t0
+                        )
+                        if extra:
+                            before = len(r_artifacts)
+                            r_artifacts = _merge_codex_artifacts(r_artifacts, extra)
+                            added = len(r_artifacts) - before
+                            if added:
+                                logger.info(
+                                    "Fallback scan collected %d additional files on retry",
+                                    added,
+                                )
+                    elapsed = time.time() - t0
+                    logger.info(
+                        "codex retry done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
+                        elapsed, len(r_artifacts), len(r_display), r_failed,
                     )
-                    r_artifacts = []
-                    if not r_parse_failed:
-                        raw_err = r_stderr_text or ("" if r_empty else r_display) or "process exited abnormally"
-                        built = build_cli_error_result(raw_err, backend="codex", model=model_name)
-                        r_display = built.text
-                        r_cat = built.error_category
-                if not r_failed and not r_empty:
-                    mark_initialized(session_dir, backend="codex")
-                    if r_thread_id:
-                        _write_codex_thread_id(session_dir, r_thread_id)
-                # Fallback: 重试成功也扫本轮新建/覆盖的文件，与 file_change 合并
-                if not r_failed:
-                    extra = await asyncio.to_thread(
-                        _collect_fallback_artifacts, session_dir, snapshot_before, t0
+                    # Structured upstream status: rate-limit/quota/timeout failures
+                    # must reach _run_llm_with_guard so throttle backoff and quota
+                    # circuit-breaking actually fire (never collapse to ERROR).
+                    if r_failed:
+                        retry_status = (
+                            status_for_category(r_cat)
+                            if r_cat is not ErrorCategory.NONE else RunStatus.ERROR
+                        )
+                    else:
+                        retry_status = RunStatus.OK
+                    return RunResult(
+                        text=r_display, artifacts=r_artifacts,
+                        status=(RunStatus.EMPTY if (r_empty and not r_cat and not r_failed)
+                                else retry_status),
+                        error_category=r_cat, backend="codex", model=model_name,
+                        elapsed_s=elapsed, continued=True,
                     )
-                    if extra:
-                        before = len(r_artifacts)
-                        r_artifacts = _merge_codex_artifacts(r_artifacts, extra)
-                        added = len(r_artifacts) - before
-                        if added:
-                            logger.info(
-                                "Fallback scan collected %d additional files on retry",
-                                added,
-                            )
-                elapsed = time.time() - t0
-                logger.info(
-                    "codex retry done: elapsed=%.1fs artifacts=%d output=%d chars failed=%s",
-                    elapsed, len(r_artifacts), len(r_display), r_failed,
-                )
-                # Structured upstream status: rate-limit/quota/timeout failures
-                # must reach _run_llm_with_guard so throttle backoff and quota
-                # circuit-breaking actually fire (never collapse to ERROR).
-                if r_failed:
-                    retry_status = (
-                        status_for_category(r_cat)
-                        if r_cat is not ErrorCategory.NONE else RunStatus.ERROR
-                    )
-                else:
-                    retry_status = RunStatus.OK
-                return RunResult(
-                    text=r_display, artifacts=r_artifacts,
-                    status=(RunStatus.EMPTY if (r_empty and not r_cat and not r_failed)
-                            else retry_status),
-                    error_category=r_cat, backend="codex", model=model_name,
-                    elapsed_s=elapsed, continued=True,
-                )
+                finally:
+                    if retry_process is not None:
+                        process = retry_process
+                        pgid = retry_pgid
+                        await terminate_process(
+                            retry_process,
+                            graceful=retry_process.returncode is None,
+                            pgid=retry_pgid,
+                        )
 
         # S2: only a genuinely non-empty, successful reply marks initialized.
         if first and not failed and not parsed_empty:
@@ -1027,16 +1118,16 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
 
     except asyncio.TimeoutError:
         logger.warning("codex execution timed out after %ss", timeout)
-        await terminate_process(process, graceful=True)
+        await terminate_process(process, graceful=True, pgid=pgid)
         return build_timeout_result(timeout, backend="codex")
 
     except asyncio.CancelledError:
         # 任务被取消（如重登录前排空）：必须杀掉子进程再传递取消
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         raise
 
     except FileNotFoundError as e:
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         if _is_cli_binary_missing(e, config.codex_binary_path):
             logger.error("CLI binary not found for %s: %s", "codex", e)
             return RunResult(
@@ -1056,7 +1147,7 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
 
     except Exception as e:
         logger.exception("Unexpected error running codex: %s", e)
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         return RunResult(
             text=format_error(
                 "执行出错",
@@ -1067,6 +1158,12 @@ async def run_codex(prompt: str, timeout: int = None) -> RunResult:
         )
 
     finally:
+        if process is not None:
+            await terminate_process(
+                process,
+                graceful=process.returncode is None,
+                pgid=pgid,
+            )
         # 子进程结束后立刻 harvest：CLI 可能刚用 rename 拆掉 symlink 刷新了
         # 凭证，普通文件一律回流 host（成功/非零退出/超时/取消均覆盖）
         _promote_session_auth(codex_dir)
@@ -1087,6 +1184,7 @@ async def _run_codex_subcommand(subcmd_args: list) -> RunResult:
     codex_dir = os.path.join(session_dir, ".codex")
     cmd = [config.codex_binary_path] + list(subcmd_args)
     process = None
+    pgid = None
     try:
         env = sanitize_env(session_dir)
         env["CODEX_HOME"] = os.path.join(session_dir, ".codex")
@@ -1107,6 +1205,7 @@ async def _run_codex_subcommand(subcmd_args: list) -> RunResult:
             env=env,
             preexec_fn=os.setsid if hasattr(os, "setsid") else None,
         )
+        pgid = _pgid_of(process)
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             process.communicate(), timeout=30.0
         )
@@ -1127,16 +1226,17 @@ async def _run_codex_subcommand(subcmd_args: list) -> RunResult:
         cleaned = clean_output(stdout_text)
         if not cleaned:
             return RunResult(text=EMPTY_REPLY, status=RunStatus.EMPTY, backend="codex")
+        cleaned = redact_sensitive_text(cleaned, session_dir=session_dir)
         return RunResult(text=cleaned, status=RunStatus.OK, backend="codex")
 
     except asyncio.TimeoutError:
-        await terminate_process(process, graceful=True)
+        await terminate_process(process, graceful=True, pgid=pgid)
         return build_timeout_result(30, backend="codex")
     except asyncio.CancelledError:
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         raise
     except FileNotFoundError as e:
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         if _is_cli_binary_missing(e, config.codex_binary_path):
             logger.error("CLI binary not found for %s: %s", "codex", e)
             return RunResult(
@@ -1152,7 +1252,7 @@ async def _run_codex_subcommand(subcmd_args: list) -> RunResult:
         )
     except Exception as e:
         logger.exception("codex subcommand error: %s", e)
-        await terminate_process(process, graceful=False)
+        await terminate_process(process, graceful=False, pgid=pgid)
         return RunResult(
             text=format_error("执行出错", "命令执行失败，请稍后重试。"),
             status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
@@ -1160,6 +1260,12 @@ async def _run_codex_subcommand(subcmd_args: list) -> RunResult:
         )
 
     finally:
+        if process is not None:
+            await terminate_process(
+                process,
+                graceful=process.returncode is None,
+                pgid=pgid,
+            )
         _promote_session_auth(codex_dir)
 
 

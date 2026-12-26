@@ -9,6 +9,7 @@
 # HOSTS format: "host:instance host:instance ..." (edit the default below or
 # pass a space-separated list as the first positional argument).
 set -euo pipefail
+umask 077
 
 HOSTS_DEFAULT="tokyo:default dmit:default"
 # Only expand hive's own $HOME when WECHATBRIDGE_DATA_ROOT is EXPLICITLY set.
@@ -21,7 +22,6 @@ else
   REMOTE_DATA_ROOT_SET=0
 fi
 SNAPSHOT_SCRIPT="${WECHATBRIDGE_SNAPSHOT_SCRIPT:-deploy/memory-snapshot.py}"
-BACKUP_ROOT="${WECHATBRIDGE_BACKUP_ROOT:-${HOME:-/tmp}/wechatbridge-backups}"
 KEEP_N="${WECHATBRIDGE_KEEP_N:-14}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 VERIFY_RESTORE=0
@@ -42,16 +42,42 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Never fall back to world-writable /tmp when both WECHATBRIDGE_BACKUP_ROOT and HOME are unset.
+if [[ -n "${WECHATBRIDGE_BACKUP_ROOT:-}" ]]; then
+  BACKUP_ROOT="$WECHATBRIDGE_BACKUP_ROOT"
+elif [[ -n "${HOME:-}" ]]; then
+  BACKUP_ROOT="$HOME/wechatbridge-backups"
+else
+  echo "ERROR: neither WECHATBRIDGE_BACKUP_ROOT nor HOME is set; refusing to fall back to /tmp" >&2
+  exit 1
+fi
+# Normalize BACKUP_ROOT to an absolute path so rsync --link-dest never resolves relative to dest.
+BACKUP_ROOT="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$BACKUP_ROOT")"
+if [[ -L "$BACKUP_ROOT" ]]; then
+  echo "ERROR: BACKUP_ROOT must not be a symlink: $BACKUP_ROOT" >&2
+  exit 1
+fi
+
 verify_snapshot() {
   local snap="$1"
-  local tmpdir
+  local tmpdir py_pid="" rc=0
+  local _old_umask
+  _old_umask="$(umask)"
+  umask 077
   tmpdir="$(mktemp -d /tmp/wcb-restore-drill.XXXXXX)"
-  local rc=0
+  umask "$_old_umask"
+  local _q_tmp
+  printf -v _q_tmp '%q' "$tmpdir"
+  # Register cleanup traps in the executing shell and run python3 in the
+  # background + wait so SIGINT/SIGTERM/SIGHUP immediately interrupts wait,
+  # stops the child, removes the plaintext drill copy, and re-signals.
+  trap "kill \${py_pid:-} 2>/dev/null || true; rm -rf -- $_q_tmp" EXIT
+  trap "kill \${py_pid:-} 2>/dev/null || true; rm -rf -- $_q_tmp; trap - INT EXIT; kill -INT \$\$" INT
+  trap "kill \${py_pid:-} 2>/dev/null || true; rm -rf -- $_q_tmp; trap - TERM EXIT; kill -TERM \$\$" TERM
+  trap "kill \${py_pid:-} 2>/dev/null || true; rm -rf -- $_q_tmp; trap - HUP EXIT; kill -HUP \$\$" HUP
   cp "$snap" "$tmpdir/memory.db"
-  # `if ! ...` preserves the python exit status reliably; never add a second
-  # `rc=$?` here (that was the fake-green bug: it overwrote the failure with
-  # 0). Do NOT swallow FTS integrity-check errors.
-  if ! python3 - "$tmpdir/memory.db" <<'PY'
+  chmod 600 "$tmpdir/memory.db"
+  python3 - "$tmpdir/memory.db" <<'PY' &
 import sqlite3, sys
 db = sys.argv[1]
 conn = sqlite3.connect(db)
@@ -65,10 +91,13 @@ finally:
     conn.close()
 print("restore drill ok")
 PY
-  then
+  py_pid=$!
+  if ! wait "$py_pid"; then
     rc=1
   fi
-  rm -rf "$tmpdir"
+  py_pid=""
+  rm -rf -- "$tmpdir"
+  trap - EXIT INT TERM HUP
   return "$rc"
 }
 

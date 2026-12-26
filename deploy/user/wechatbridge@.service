@@ -7,8 +7,8 @@ Type=simple
 # Runs as the current user without root/sudo; make sure you have run:
 #   pipx install wechatbridge-cli
 ExecStart=%h/.local/bin/wechatbridge
-# Instance-specific config: ~/.config/wechatbridge/%i.env
-# Falls back to ~/.config/wechatbridge/.env
+# Shared defaults first, then instance-specific overrides (%i.env wins)
+EnvironmentFile=-%h/.config/wechatbridge/.env
 EnvironmentFile=-%h/.config/wechatbridge/%i.env
 Environment=WECHATBRIDGE_INSTANCE=%i
 Environment=PYTHONUNBUFFERED=1
