@@ -527,7 +527,7 @@ def _resolve_grok_artifact_path(
         fp = os.path.realpath(fp)
     except (OSError, ValueError):
         return
-    roots = [r for r in ([session_dir] + list(allowed_roots or [])) if r]
+    roots = list(dict.fromkeys(r for r in ([session_dir] + list(allowed_roots or [])) if r))
     if roots and not any(path_is_under(fp, r) for r in roots):
         return
     # mtime pre-filter BEFORE the credential content scan: old files
@@ -857,6 +857,24 @@ def _snapshot_grok_history_sizes(session_dir: str) -> dict:
     return out
 
 
+def _resolve_add_dirs(raw_dirs) -> list[str]:
+    """Validate prefs add_dirs via validate_add_dir, capped at MAX_ADD_DIRS."""
+    validated: list[str] = []
+    if not raw_dirs or isinstance(raw_dirs, (str, bytes)):
+        return validated
+    for d in list(raw_dirs)[:MAX_ADD_DIRS]:
+        if not d:
+            continue
+        try:
+            ok, resolved = validate_add_dir(d)
+        except Exception as e:
+            logger.warning("validate_add_dir failed for %s: %s", d, e)
+            continue
+        if ok and resolved:
+            validated.append(resolved)
+    return validated
+
+
 def _parse_grok_output(
     stdout_text: str,
     session_dir: str,
@@ -1004,6 +1022,10 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
     prefs = load_prefs()
     # Effective model name shown to the user if this turn hits a quota error.
     model_name = prefs.get("model", "")
+    validated_add_dirs = _resolve_add_dirs(
+        prefs.get("add_dirs") if isinstance(prefs, dict) else None
+    )
+    allowed_roots = [session_dir] + validated_add_dirs
     persona_content = _read_persona(session_dir)
     if isinstance(persona_content, str) and len(persona_content) > _MAX_PERSONA_CHARS:
         persona_content = persona_content[:_MAX_PERSONA_CHARS]
@@ -1055,7 +1077,13 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         parsed = await asyncio.to_thread(
-            _parse_grok_output, stdout_text, session_dir, t0, history_offsets, model_name
+            _parse_grok_output,
+            stdout_text,
+            session_dir,
+            t0,
+            history_offsets,
+            model_name,
+            allowed_roots=allowed_roots,
         )
         display = parsed.text
         artifacts = list(parsed.artifacts)
@@ -1111,7 +1139,13 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
                     r_stdout_text = r_stdout.decode("utf-8", errors="replace").strip()
                     r_stderr_text = r_stderr.decode("utf-8", errors="replace").strip()
                     r_parsed = await asyncio.to_thread(
-                        _parse_grok_output, r_stdout_text, session_dir, t0, history_offsets, model_name
+                        _parse_grok_output,
+                        r_stdout_text,
+                        session_dir,
+                        t0,
+                        history_offsets,
+                        model_name,
+                        allowed_roots=allowed_roots,
                     )
                     r_display = r_parsed.text
                     r_artifacts = list(r_parsed.artifacts)

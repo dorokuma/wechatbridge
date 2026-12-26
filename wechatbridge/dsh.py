@@ -59,8 +59,11 @@ from .runner_common import (
     is_dangerous,
     is_first_message,
     is_sensitive_artifact_path,
+    load_prefs,
     mark_initialized,
+    MAX_ADD_DIRS,
     path_is_under,
+    validate_add_dir,
     redact_sensitive_text,
     sanitize_env,
     terminate_process,
@@ -509,6 +512,24 @@ def clear_session_id() -> bool:
     return removed
 
 
+def _resolve_add_dirs(raw_dirs) -> list[str]:
+    """Validate prefs add_dirs via validate_add_dir, capped at MAX_ADD_DIRS."""
+    validated: list[str] = []
+    if not raw_dirs or isinstance(raw_dirs, (str, bytes)):
+        return validated
+    for d in list(raw_dirs)[:MAX_ADD_DIRS]:
+        if not d:
+            continue
+        try:
+            ok, resolved = validate_add_dir(d)
+        except Exception as e:
+            logger.warning("validate_add_dir failed for %s: %s", d, e)
+            continue
+        if ok and resolved:
+            validated.append(resolved)
+    return validated
+
+
 def extract_artifacts(
     text: str, cwd: str = "", allowed_roots: list | None = None
 ) -> list[tuple[str, str]]:
@@ -903,6 +924,15 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
         )
 
     first = is_first_message(session_dir, backend="dsh")
+    try:
+        prefs = load_prefs()
+    except Exception as e:
+        logger.warning("load_prefs failed in run_dsh: %s", e)
+        prefs = {}
+    validated_add_dirs = _resolve_add_dirs(
+        prefs.get("add_dirs") if isinstance(prefs, dict) else None
+    )
+    allowed_roots = [session_dir] + validated_add_dirs
 
     resume_mode = bool(getattr(config, "dsh_resume", False))
     notice_bubble: str | None = None
@@ -1000,9 +1030,9 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
-        # Artifacts come from raw stdout (before clean_output), pre-filtered to session_dir
+        # Artifacts come from raw stdout (before clean_output), pre-filtered to allowed_roots
         artifacts = await asyncio.to_thread(
-            extract_artifacts, stdout_text, session_dir, [session_dir]
+            extract_artifacts, stdout_text, session_dir, allowed_roots=allowed_roots
         )
 
         display = clean_display(stdout_text, session_dir=session_dir)

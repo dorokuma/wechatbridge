@@ -1060,6 +1060,151 @@ class TestDefect9GrokCapAndArtifactAllowedRoots(unittest.IsolatedAsyncioTestCase
         d_arts_with_add = dsh.extract_artifacts(d_text, cwd=sess, allowed_roots=[add_dir])
         self.assertEqual(d_arts_with_add, [("ok", in_sess), ("ext", in_add)])
 
+    async def test_run_grok_primary_and_retry_pass_validated_add_dirs(self):
+        from wechatbridge import grok
+        from wechatbridge.config import config
+        from wechatbridge.runner_common import MAX_ADD_DIRS, save_prefs
+
+        sess_base = os.path.join(self.td.name, "grok_sessions")
+        host_home = os.path.join(self.td.name, "grok_host")
+        approved_root = os.path.join(self.td.name, "approved")
+        add_dir = os.path.join(approved_root, "work")
+        unapproved_dir = os.path.join(self.td.name, "unapproved")
+        outside_dir = os.path.join(self.td.name, "outside_tmp")
+        overflow_dir = os.path.join(approved_root, "overflow")
+        fillers = [os.path.join(approved_root, f"pad_{i}") for i in range(MAX_ADD_DIRS - 2)]
+        for d in (sess_base, host_home, add_dir, unapproved_dir, outside_dir, overflow_dir, *fillers):
+            os.makedirs(d, exist_ok=True)
+
+        shim_path = os.path.join(self.td.name, "fake-grok-adddirs.py")
+        with open(shim_path, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys, urllib.parse\n"
+                "if '--continue' in sys.argv:\n"
+                "    print('Error: no session found', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "cwd = os.getcwd()\n"
+                "sid = 'sid-retry' if os.environ.get('GROK_TEST_PHASE') == 'retry' else 'sid-primary'\n"
+                "paths = json.loads(os.environ['GROK_TEST_PATHS'])\n"
+                "for p in paths:\n"
+                "    if p != '/etc/hosts':\n"
+                "        with open(p, 'w', encoding='utf-8') as out:\n"
+                "            out.write('artifact payload')\n"
+                "hdir = os.path.join(cwd, '.grok', 'sessions', urllib.parse.quote(cwd, safe=''), sid)\n"
+                "os.makedirs(hdir, exist_ok=True)\n"
+                "tcs = [{'name': 'write', 'arguments': json.dumps({'file_path': p})} for p in paths]\n"
+                "with open(os.path.join(hdir, 'chat_history.jsonl'), 'w', encoding='utf-8') as hf:\n"
+                "    print(json.dumps({'type': 'assistant', 'tool_calls': tcs}), file=hf)\n"
+                "print(json.dumps({'text': 'grok ok', 'sessionId': sid}))\n"
+            )
+        os.chmod(shim_path, 0o755)
+
+        with mock.patch.object(config, "session_base_dir", sess_base), \
+             mock.patch.object(config, "add_dir_roots", [approved_root]), \
+             mock.patch.object(config, "grok_binary_path", shim_path), \
+             mock.patch.object(grok, "_grok_has_credentials", return_value=True), \
+             mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home}):
+            sess = grok.ensure_grok_dir()
+            in_sess = os.path.join(sess, "sess_art.txt")
+            in_add = os.path.join(add_dir, "add_art.txt")
+            in_unapproved = os.path.join(unapproved_dir, "unauth_art.txt")
+            in_overflow = os.path.join(overflow_dir, "overflow_art.txt")
+            in_outside = os.path.join(outside_dir, "outside_art.txt")
+            all_paths = [in_sess, in_add, in_unapproved, in_overflow, in_outside, "/etc/hosts"]
+
+            save_prefs({"add_dirs": [add_dir, unapproved_dir, *fillers, overflow_dir]})
+
+            orig_apply = grok._apply_grok_runtime_env
+
+            def _inject_env(phase):
+                def _wrapped(env):
+                    out = orig_apply(env)
+                    out["GROK_TEST_PATHS"] = json.dumps(all_paths)
+                    out["GROK_TEST_PHASE"] = phase
+                    return out
+                return _wrapped
+
+            # 1) Primary execution path
+            with mock.patch.object(grok, "_apply_grok_runtime_env", side_effect=_inject_env("primary")):
+                res1 = await grok.run_grok("generate artifacts", timeout=15)
+            self.assertEqual(res1.text, "grok ok")
+            paths1 = {os.path.realpath(p) for _, p in res1.artifacts}
+            self.assertEqual(paths1, {os.path.realpath(in_sess), os.path.realpath(in_add)})
+            for blocked in (in_unapproved, in_overflow, in_outside, "/etc/hosts"):
+                self.assertNotIn(os.path.realpath(blocked), paths1)
+
+            # 2) --continue failure -> retry execution path
+            # Primary run marked initialized & created a real session dir, so next turn tries --continue first.
+            with mock.patch.object(grok, "_apply_grok_runtime_env", side_effect=_inject_env("retry")):
+                res2 = await grok.run_grok("generate again", timeout=15)
+            self.assertEqual(res2.text, "grok ok")
+            self.assertTrue(res2.continued)
+            paths2 = {os.path.realpath(p) for _, p in res2.artifacts}
+            self.assertEqual(paths2, {os.path.realpath(in_sess), os.path.realpath(in_add)})
+            for blocked in (in_unapproved, in_overflow, in_outside, "/etc/hosts"):
+                self.assertNotIn(os.path.realpath(blocked), paths2)
+
+    async def test_run_dsh_passes_validated_add_dirs_and_filters_outside(self):
+        from wechatbridge import dsh
+        from wechatbridge.config import config
+        from wechatbridge.runner_common import MAX_ADD_DIRS, save_prefs
+
+        sess_base = os.path.join(self.td.name, "dsh_sessions")
+        dsh_home = os.path.join(self.td.name, "dsh_home")
+        dsh_state = os.path.join(self.td.name, "dsh_state")
+        host_home = os.path.join(self.td.name, "dsh_host")
+        approved_root = os.path.join(self.td.name, "dsh_approved")
+        add_dir = os.path.join(approved_root, "work")
+        unapproved_dir = os.path.join(self.td.name, "dsh_unapproved")
+        outside_dir = os.path.join(self.td.name, "dsh_outside")
+        overflow_dir = os.path.join(approved_root, "overflow")
+        fillers = [os.path.join(approved_root, f"pad_{i}") for i in range(MAX_ADD_DIRS - 2)]
+        for d in (sess_base, dsh_home, dsh_state, host_home, add_dir, unapproved_dir, outside_dir, overflow_dir, *fillers):
+            os.makedirs(d, exist_ok=True)
+        with open(os.path.join(dsh_home, ".credentials.yaml"), "w", encoding="utf-8") as f:
+            f.write("default: {}\n")
+
+        with mock.patch.object(config, "session_base_dir", sess_base), \
+             mock.patch.object(config, "dsh_home", dsh_home), \
+             mock.patch.object(config, "dsh_state_dir", dsh_state), \
+             mock.patch.object(config, "dsh_resume", False), \
+             mock.patch.object(config, "add_dir_roots", [approved_root]), \
+             mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": host_home}):
+            sess = dsh.ensure_session_dir()
+            in_sess = os.path.join(sess, "sess_doc.txt")
+            in_add = os.path.join(add_dir, "add_doc.txt")
+            in_unapproved = os.path.join(unapproved_dir, "unauth_doc.txt")
+            in_overflow = os.path.join(overflow_dir, "overflow_doc.txt")
+            in_outside = os.path.join(outside_dir, "outside_doc.txt")
+            for fp in (in_sess, in_add, in_unapproved, in_overflow, in_outside):
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.write("doc\n")
+
+            save_prefs({"add_dirs": [add_dir, unapproved_dir, *fillers, overflow_dir]})
+
+            stdout_msg = (
+                f"Done: [sess](./sess_doc.txt) [add]({in_add}) "
+                f"[unauth]({in_unapproved}) [ovf]({in_overflow}) "
+                f"[outside](file://{in_outside}) [hosts](/etc/hosts)"
+            )
+            shim_path = os.path.join(self.td.name, "fake-dsh-adddirs.py")
+            with open(shim_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    f"print({stdout_msg!r})\n"
+                )
+            os.chmod(shim_path, 0o755)
+
+            with mock.patch.object(config, "dsh_binary_path", shim_path):
+                res = await dsh.run_dsh("list outputs", timeout=15)
+
+            self.assertIn("Done:", res.text)
+            got_paths = {os.path.realpath(p) for _, p in res.artifacts}
+            self.assertEqual(got_paths, {os.path.realpath(in_sess), os.path.realpath(in_add)})
+            for blocked in (in_unapproved, in_overflow, in_outside, "/etc/hosts"):
+                self.assertNotIn(os.path.realpath(blocked), got_paths)
+
 
 # ===========================================================================
 # Defect #10: send_media caption short-circuit/dedup + outbox caption + no bogus failure card
