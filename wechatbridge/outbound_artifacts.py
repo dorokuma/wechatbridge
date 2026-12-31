@@ -123,7 +123,7 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                         ok_root = True
                         break
                 if not ok_root:
-                    logger.debug("skip non-allowed artifact: %s", art_path)
+                    logger.debug("skip non-allowed artifact: %s", _redact_live_key(art_path))
                     await _notify_failure(art_name, "skipped")
                     continue
             real_path = os.path.realpath(art_path)
@@ -140,13 +140,13 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
             except OSError:
                 st = None
             if st is None or not stat.S_ISREG(st.st_mode):
-                logger.warning("Artifact not found: %s", art_path)
+                logger.warning("Artifact not found: %s", _redact_live_key(art_path))
                 await _notify_failure(art_name, "not_found")
                 continue
             if st.st_nlink > 1:
                 logger.warning(
                     "Blocked hardlinked artifact (st_nlink=%d): %s",
-                    st.st_nlink, real_path,
+                    st.st_nlink, _redact_live_key(real_path),
                 )
                 await _notify_failure(art_name, "skipped")
                 continue
@@ -166,7 +166,7 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                 size_mb = file_size / (1024 * 1024)
                 logger.info(
                     "Artifact too large (%.1f MB), kept on server: %s",
-                    size_mb, art_path,
+                    size_mb, _redact_live_key(art_path),
                 )
                 await send_to_user(
                     client,
@@ -195,7 +195,11 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                 logger.warning("Failed to send artifact: %s", art_name)
                 await _notify_failure(art_name, "send_failed", queue_on_failure=False)
         except Exception as e:
-            logger.exception("Error sending artifact %s: %s", art_name, e)
+            logger.exception(
+                "Error sending artifact %s: %s",
+                _redact_live_key(art_name),
+                _redact_live_key(str(e)),
+            )
             try:
                 await _notify_failure(art_name, "error")
             except Exception:

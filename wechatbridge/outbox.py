@@ -436,24 +436,48 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
         # Pre-count deliverable entries for the merge header.  Text entries
         # and readable media count; missing/unreadable media must NOT inflate
         # the "补发 N 条" count.  Recomputed fresh on every flush (S7).
-        def _media_unreadable(path: str) -> bool:
-            if not path or not os.path.exists(path):
+        def _media_unreadable_sync(path: str) -> bool:
+            if not path:
                 return True
             try:
-                with open(path, "rb"):
-                    return False
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode):
+                    return True
+                open_flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(path, open_flags)
+                try:
+                    return not stat.S_ISREG(os.fstat(fd).st_mode)
+                finally:
+                    os.close(fd)
             except OSError:
                 return True
 
-        valid_count = sum(
-            1 for it in items
-            if it.get("kind") != _OUTBOX_MEDIA
-            or not _media_unreadable(it.get("path", ""))
-        )
+        valid_count = 0
+        media_unreadable_cache: dict[str, bool] = {}
+        for it in items:
+            if it.get("kind") != _OUTBOX_MEDIA:
+                valid_count += 1
+                continue
+            mp = it.get("path", "")
+            if mp not in media_unreadable_cache:
+                media_unreadable_cache[mp] = await asyncio.to_thread(_media_unreadable_sync, mp)
+            if not media_unreadable_cache[mp]:
+                valid_count += 1
         if valid_count > 1:
             flush_header = f"> **补发 {valid_count} 条未送达回复**\n---\n\n"
         else:
             flush_header = "> **补发未送达回复**\n---\n\n"
+
+        raw_limit = getattr(config, "message_chunk_chars", 2000)
+        chunk_limit = (
+            raw_limit
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit > 0
+            else 2000
+        )
 
         deliver = _resolve_facade("_deliver_now", _ORIG_DELIVER_NOW)
         send_text = _resolve_facade("send_to_user", _ORIG_SEND_TO_USER)
@@ -463,10 +487,27 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
         # otherwise the next flush re-sends everything that already went out.
         cancelled_exc: BaseException | None = None
 
+        async def _deliver_shielded(payload_item: dict):
+            nonlocal cancelled_exc
+            deliver_task = asyncio.ensure_future(deliver(client, payload_item, token))
+            try:
+                return await asyncio.shield(deliver_task)
+            except asyncio.CancelledError as exc:
+                if cancelled_exc is None:
+                    cancelled_exc = exc
+                try:
+                    res = await _wait_real_outcome(deliver_task)
+                    return None if res is _SEND_DIED else res
+                except Exception:
+                    return None
+
         for idx, item in enumerate(items):
             if item.get("kind") == _OUTBOX_MEDIA:
                 media_path = item.get("path", "")
-                if _media_unreadable(media_path):
+                unreadable = media_unreadable_cache.get(media_path)
+                if unreadable is None:
+                    unreadable = await asyncio.to_thread(_media_unreadable_sync, media_path)
+                if unreadable:
                     logger.warning("待发队列媒体文件不存在或不可读，跳过: %s", media_path)
                     notify_task = asyncio.ensure_future(send_text(
                         client,
@@ -500,6 +541,43 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
                     continue
             payload = item
             attach_header = item.get("kind") == _OUTBOX_TEXT and not header_sent
+            if (
+                attach_header
+                and chunk_limit > len(flush_header)
+                and len(flush_header) + len(item["text"]) > chunk_limit
+            ):
+                body_budget = chunk_limit - len(flush_header)
+                body_chunks = split_message_chunks(item["text"], body_budget)
+                first_payload = {"kind": _OUTBOX_TEXT, "text": flush_header + body_chunks[0]}
+                first_res = await _deliver_shielded(first_payload)
+                if not send_succeeded(first_res):
+                    remaining.extend(items[idx:])
+                    break
+                header_sent = True
+                tail_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in body_chunks[1:] if c]
+                _outbox_save_state(
+                    OutboxState(items=tail_items + items[idx + 1:], flush_header_sent=header_sent)
+                )
+                if cancelled_exc is not None:
+                    raise cancelled_exc
+                sub_items = tail_items
+                failed_sub = False
+                for sidx, sub_item in enumerate(sub_items):
+                    sub_res = await _deliver_shielded(sub_item)
+                    if not send_succeeded(sub_res):
+                        remaining.extend(sub_items[sidx:])
+                        remaining.extend(items[idx + 1:])
+                        failed_sub = True
+                        break
+                    _outbox_save_state(
+                        OutboxState(items=sub_items[sidx + 1:] + items[idx + 1:], flush_header_sent=header_sent)
+                    )
+                    if cancelled_exc is not None:
+                        raise cancelled_exc
+                if failed_sub:
+                    break
+                logger.info("待发队列已冲刷第 %d/%d 条", idx + 1, len(items))
+                continue
             if attach_header:
                 payload = {"kind": _OUTBOX_TEXT, "text": flush_header + item["text"]}
             # Cancellation-safe delivery: shield the in-flight send so an
@@ -507,17 +585,7 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
             # included); wait for its REAL outcome -- even under multiple
             # interleaved cancels -- persist the queue, then re-raise. The
             # failure path below keeps its original semantics.
-            deliver_task = asyncio.ensure_future(deliver(client, payload, token))
-            try:
-                result = await asyncio.shield(deliver_task)
-            except asyncio.CancelledError as exc:
-                cancelled_exc = exc
-                try:
-                    result = await _wait_real_outcome(deliver_task)
-                    if result is _SEND_DIED:
-                        result = None  # the send itself died: keep this item
-                except Exception:
-                    result = None
+            result = await _deliver_shielded(payload)
             if send_succeeded(result):
                 if attach_header:
                     header_sent = True

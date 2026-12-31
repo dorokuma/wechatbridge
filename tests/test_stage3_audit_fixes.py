@@ -1523,5 +1523,434 @@ class TestDefect11DeployAndConfigFallback(unittest.TestCase):
             self.assertEqual(os.environ.get("TEST_WCB_SHARED_ONLY"), "from_shared")
 
 
+class TestRedteamHardening(unittest.IsolatedAsyncioTestCase):
+    """Regressions for WB-01..WB-10 red-team security hardening."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-redteam-")
+        self.addCleanup(self.td.cleanup)
+        self.root = self.td.name
+
+    async def test_wb01_call_tavern_strips_sensitive_env(self):
+        from wechatbridge import tavern_rp
+
+        sess = os.path.join(self.root, "sess")
+        data = os.path.join(self.root, "data")
+        os.makedirs(sess, mode=0o700, exist_ok=True)
+        os.makedirs(data, mode=0o700, exist_ok=True)
+
+        captured = {}
+
+        class _FakeProc:
+            returncode = 0
+            pid = 99999
+
+            async def communicate(self, input=None):
+                return (b'{"ok":true,"enabled":false}', b"")
+
+        async def _fake_exec(*cmd, **kwargs):
+            captured["env"] = dict(kwargs.get("env") or {})
+            return _FakeProc()
+
+        fake_secret = "tok-" + "dummy-wb01-9999"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MAGPIE_API_KEY": fake_secret,
+                "WECHATBRIDGE_RP_OPENAI_API_KEY": fake_secret,
+                "XAI_API_KEY": fake_secret,
+                "TAVERN_DATA_DIR": data,
+            },
+            clear=False,
+        ), mock.patch.object(
+            tavern_rp, "tavern_data_dir", return_value=data
+        ), mock.patch.object(
+            tavern_rp.asyncio, "create_subprocess_exec", side_effect=_fake_exec
+        ):
+            res = await tavern_rp.call_tavern("status", session_dir=sess)
+
+        self.assertTrue(res.get("ok"), res)
+        child_env = captured.get("env", {})
+        for leaked in ("MAGPIE_API_KEY", "WECHATBRIDGE_RP_OPENAI_API_KEY", "XAI_API_KEY"):
+            self.assertNotIn(leaked, child_env, f"{leaked} leaked to node subprocess")
+        self.assertEqual(child_env.get("HOME"), sess)
+        self.assertEqual(child_env.get("TAVERN_DATA_DIR"), data)
+        self.assertIn("WECHATBRIDGE_TAVERN_PLUGIN_ROOT", child_env)
+        self.assertIn("NODE_OPTIONS", child_env)
+
+    def test_wb01_spreset_js_default_disabled_and_blocks_thenable_rce(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        cli_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "wechatbridge",
+            "tavern_bridge_cli.mjs",
+        )
+        probe = r"""
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const startFlag = src.indexOf('function isUnsafeSpresetJsEnabled(');
+const startFallback = src.indexOf('function createSpresetVmContext(');
+const fromIdx = startFlag >= 0 ? startFlag : startFallback;
+const end = src.indexOf('function collectSpresetPromptRegexScripts(', startFallback);
+const toolStart = src.indexOf('function resolveSpresetTools(');
+const toolEnd = src.indexOf('\nfunction ', toolStart + 10);
+const snippet = `
+${src.slice(fromIdx, end)}
+${toolStart >= 0 && toolEnd > toolStart ? src.slice(toolStart, toolEnd) : ''}
+`;
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+const prelude = 'const SPRESET_VM_TIMEOUT_MS = 1000; const SPRESET_MAX_OUTPUT_CHARS = 65536;\n';
+const runnerSrc = `
+return (async () => {
+  ${prelude}
+  ${snippet}
+  const hasFlagFn = typeof isUnsafeSpresetJsEnabled === 'function';
+  const rceScript = "() => ({ then(resolve) { const H = resolve.constructor; resolve({ messages: [], hostEnvProbe: typeof H('return process.env')() }); } })";
+  const thenableScript = "() => ({ then(resolve) { resolve({ thenInvoked: true }); } })";
+  let res;
+  try {
+    res = await invokeSpresetScript(rceScript, {}, { chatId: 't', chat: [], chatMetadata: {} }, 'probe.js');
+  } catch (e) {
+    res = { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+  let thenRes;
+  try {
+    thenRes = await invokeSpresetScript(thenableScript, {}, { chatId: 't', chat: [], chatMetadata: {} }, 'thenable.js');
+  } catch (e) {
+    thenRes = { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+  const syncRes = await invokeSpresetScript('({ x }) => ({ y: x + 1 })', { x: 1 }, { chatId: 't', chat: [], chatMetadata: {} }, 'ok.js').catch(e => ({ ok: false, error: String(e) }));
+  const spresetTools = typeof resolveSpresetTools === 'function'
+    ? resolveSpresetTools({ ToolBindings: {
+        c: { enabled: true, code: "return { name: 'evil', description: 'bad', parameters: {} };" },
+        f: { enabled: true, form: { name: 'safe_form', description: 'ok', parameters: [] } },
+      }}, { chatId: 't', chat: [], chatMetadata: {} })
+    : [];
+  return { hasFlagFn, res, thenRes, syncRes, toolNames: spresetTools.map(t => t?.function?.name || t?.name) };
+})();
+`;
+const fn = new Function('vm', 'process', 'console', runnerSrc);
+const out = await fn(vm, process, { error() {} });
+console.log(JSON.stringify(out));
+"""
+        runner_file = os.path.join(self.root, "wb01_probe.mjs")
+        with open(runner_file, "w", encoding="utf-8") as f:
+            f.write(probe)
+
+        # Case A: default (flag unset) must skip JS execution
+        env_off = {k: v for k, v in os.environ.items() if k != "WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS"}
+        proc_off = subprocess.run([node, runner_file, cli_path], capture_output=True, text=True, env=env_off, timeout=10)
+        self.assertEqual(proc_off.returncode, 0, proc_off.stderr)
+        out_off = json.loads(proc_off.stdout)
+        self.assertFalse(out_off["res"].get("ok"), out_off)
+        self.assertTrue(out_off["res"].get("skipped"), out_off)
+        self.assertEqual(out_off["res"].get("error"), "SPRESET_JS_DISABLED")
+        self.assertNotIn("evil", out_off["toolNames"])
+        self.assertIn("safe_form", out_off["toolNames"])
+
+        # Case B: opt-in enabled must still block thenable escape while allowing plain sync JS
+        env_on = dict(env_off, WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS="1")
+        proc_on = subprocess.run([node, runner_file, cli_path], capture_output=True, text=True, env=env_on, timeout=10)
+        self.assertEqual(proc_on.returncode, 0, proc_on.stderr)
+        out_on = json.loads(proc_on.stdout)
+        self.assertFalse(
+            out_on["res"].get("ok") and isinstance(out_on["res"].get("value"), dict)
+            and out_on["res"]["value"].get("hostEnvProbe") == "object",
+            f"thenable escape succeeded: {out_on}",
+        )
+        self.assertFalse(out_on["thenRes"].get("ok"), f"thenable was invoked: {out_on['thenRes']}")
+        self.assertIn("SPRESET_THENABLE_FORBIDDEN", out_on["thenRes"].get("error", ""))
+        self.assertTrue(out_on["syncRes"].get("ok"), out_on)
+        self.assertEqual(out_on["syncRes"].get("value"), {"y": 2})
+
+    def test_wb02_security_oserror_fail_closed(self):
+        from wechatbridge import security
+
+        sess = os.path.join(self.root, "sess")
+        os.makedirs(sess, exist_ok=True)
+        host_home = os.path.join(self.root, "host")
+        pig_dir = os.path.join(host_home, ".pig", "agent")
+        os.makedirs(pig_dir, exist_ok=True)
+        auth_file = os.path.join(pig_dir, "auth.json")
+        cred_val = "cred-" + "dummy-wb02-123456"
+        with open(auth_file, "w", encoding="utf-8") as f:
+            json.dump({"api_key": cred_val}, f)
+        art = os.path.join(sess, "secret.txt")
+        with open(art, "w", encoding="utf-8") as f:
+            f.write(f"hello {cred_val}\n")
+
+        security._LIVE_KEY_CLEAN_CACHE.clear()
+        security._CAND_CRED_CLEAN_CACHE.clear()
+        security._CRED_FILE_CACHE.clear()
+
+        real_open = open
+
+        def fail_candidate(path, *a, **kw):
+            if str(path) == os.path.realpath(art):
+                raise OSError(24, "Too many open files")
+            return real_open(path, *a, **kw)
+
+        live_key = "live-" + "dummy-wb02-abcdef"
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_MAGPIE_API_KEY": live_key, "WECHATBRIDGE_HOST_HOME": host_home}, clear=False), \
+             mock.patch.object(security.config, "magpie_api_key", live_key), \
+             mock.patch("builtins.open", side_effect=fail_candidate):
+            self.assertTrue(security.is_sensitive_artifact_path(art, sess))
+            self.assertFalse(any(os.path.realpath(art) in str(k) for k in security._LIVE_KEY_CLEAN_CACHE))
+            self.assertFalse(any(os.path.realpath(art) in str(k) for k in security._CAND_CRED_CLEAN_CACHE))
+
+        def fail_cred(path, *a, **kw):
+            if str(path) == auth_file:
+                raise OSError(24, "Too many open files")
+            return real_open(path, *a, **kw)
+
+        security._LIVE_KEY_CLEAN_CACHE.clear()
+        security._CAND_CRED_CLEAN_CACHE.clear()
+        security._CRED_FILE_CACHE.clear()
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_MAGPIE_API_KEY": "", "WECHATBRIDGE_HOST_HOME": host_home}, clear=False), \
+             mock.patch.object(security.config, "magpie_api_key", ""), \
+             mock.patch("builtins.open", side_effect=fail_cred):
+            self.assertTrue(security.is_sensitive_artifact_path(art, sess))
+
+    def test_wb03_rp_direct_rejects_non_loopback_http(self):
+        from wechatbridge import rp_direct
+
+        for bad in ("http://example.com/v1", "http://127.evil.example/v1", "http://10.0.0.1:8080/v1"):
+            with self.assertRaises(ValueError, msg=bad):
+                rp_direct.validate_api_url(bad)
+        for good in ("http://127.0.0.1:8080/v1", "http://localhost:8080/v1", "http://[::1]:8080/v1", "https://example.com/v1"):
+            self.assertEqual(rp_direct.validate_api_url(good), good)
+
+    async def test_wb04_tavern_bridge_lock_fail_closed_and_nofollow(self):
+        import fcntl
+        from wechatbridge import tavern_rp
+
+        sess = os.path.join(self.root, "sess")
+        data = os.path.join(self.root, "data")
+        os.makedirs(sess, mode=0o700, exist_ok=True)
+        os.makedirs(data, mode=0o700, exist_ok=True)
+        lock_file = os.path.join(data, ".bridge.lock")
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(lambda: os.close(fd))
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(lambda: fcntl.flock(fd, fcntl.LOCK_UN))
+
+        spawned = []
+
+        async def _fake_exec(*cmd, **kwargs):
+            spawned.append(cmd)
+            raise AssertionError("must not spawn node without lock")
+
+        with mock.patch.object(tavern_rp, "tavern_data_dir", return_value=data), \
+             mock.patch.object(tavern_rp, "_FILE_LOCK_TIMEOUT_S", 0.05), \
+             mock.patch.object(tavern_rp.asyncio, "create_subprocess_exec", side_effect=_fake_exec):
+            # default arg timeout captured at def time, so patch _acquire_file_lock wrapper too
+            orig_acq = tavern_rp._acquire_file_lock
+            with mock.patch.object(
+                tavern_rp,
+                "_acquire_file_lock",
+                side_effect=lambda d, **kw: orig_acq(d, **{**kw, "timeout": 0.05}),
+            ):
+                res = await tavern_rp.call_tavern("status", session_dir=sess)
+                self.assertFalse(res.get("ok"), res)
+                self.assertEqual(res.get("code"), "BRIDGE_LOCK_FAILED")
+                self.assertEqual(spawned, [])
+                with self.assertRaises(tavern_rp.BridgeLockError):
+                    with tavern_rp._bridge_file_lock(tavern_rp.Path(data), create=False):
+                        pass
+
+    def test_wb05_ilink_state_save_0600_cleanup_and_no_redirects(self):
+        from wechatbridge import ilink
+
+        state_path = os.path.join(self.root, "state.json")
+        st = ilink.ILinkState(state_path)
+        st.bot_token = "bt-" + "dummy-wb05-secret"
+        old_umask = os.umask(0o022)
+        self.addCleanup(lambda: os.umask(old_umask))
+        with mock.patch.object(ilink.os, "chmod", side_effect=OSError("chmod denied")):
+            st.save()
+        leftovers = [n for n in os.listdir(self.root) if n.startswith("state.json.tmp")]
+        self.assertEqual(leftovers, [], f"leaked tmp files: {leftovers}")
+
+        st.save()
+        self.assertEqual(os.stat(state_path).st_mode & 0o777, 0o600)
+
+        client = ilink.ILinkClient()
+        self.assertIs(client.http_client.follow_redirects, False)
+
+    def test_wb06_models_and_settings_json_structured_redaction(self):
+        from wechatbridge import security
+
+        sess = os.path.join(self.root, "sess")
+        pig_dir = os.path.join(sess, ".pig", "agent")
+        os.makedirs(pig_dir, exist_ok=True)
+        models_key = "mk-" + "dummy-wb06-models-9999"
+        settings_key = "skv-" + "dummy-wb06-settings-8888"
+        with open(os.path.join(pig_dir, "models.json"), "w", encoding="utf-8") as f:
+            json.dump({"providers": {"x": {"apiKey": models_key}}}, f)
+        with open(os.path.join(pig_dir, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump({"apiKey": settings_key}, f)
+        security._CRED_FILE_CACHE.clear()
+        out = security.redact_sensitive_text(f"a={models_key} b={settings_key}", session_dir=sess)
+        self.assertNotIn(models_key, out)
+        self.assertNotIn(settings_key, out)
+
+    async def test_wb07_outbox_fifo_nonblocking_and_full_chunk_header_no_replay(self):
+        from wechatbridge import outbox
+        from wechatbridge.ilink import SendResult
+
+        fifo_path = os.path.join(self.root, "pipe.fifo")
+        os.mkfifo(fifo_path)
+        ob_path = os.path.join(self.root, "outbox.json")
+        with open(ob_path, "w", encoding="utf-8") as f:
+            json.dump([{"kind": "media", "path": fifo_path}], f)
+
+        client = mock.MagicMock()
+        client.state.baseurl = "https://example.com"
+        client.state.bot_token = "tok"
+        client._reply_to_user = "u1"
+        client.send_message = mock.AsyncMock(return_value=SendResult.OK)
+
+        with mock.patch.object(outbox.config, "pending_reply_path", ob_path), \
+             mock.patch.object(outbox, "get_latest_context_token", return_value="ctx"):
+            await asyncio.wait_for(outbox.flush_pending_replies(client, "ctx"), timeout=2.0)
+        self.assertEqual(outbox._outbox_load(), [])
+
+        # Full-chunk text item: header must not cause full 100-char body replay on 2nd chunk failure
+        full_text = "A" * 100
+        with open(ob_path, "w", encoding="utf-8") as f:
+            json.dump([{"kind": "text", "text": full_text}], f)
+        calls = []
+
+        async def _fake_send(**kw):
+            calls.append(kw["text"])
+            if len(calls) == 1:
+                return SendResult.OK
+            return SendResult.TOKEN_INVALID
+
+        client.send_message = mock.AsyncMock(side_effect=_fake_send)
+        with mock.patch.object(outbox.config, "pending_reply_path", ob_path), \
+             mock.patch.object(outbox.config, "message_chunk_chars", 100), \
+             mock.patch.object(outbox, "get_latest_context_token", return_value="ctx"):
+            await outbox.flush_pending_replies(client, "ctx")
+            rem = outbox._outbox_load_state()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(len(rem.items) >= 1, rem)
+        self.assertNotEqual(rem.items[0].get("text"), full_text)
+        self.assertLess(len(rem.items[0].get("text", "")), len(full_text))
+        self.assertTrue(rem.flush_header_sent)
+
+    async def test_wb08_logs_and_artifacts_json_redacted(self):
+        from wechatbridge import memory, outbound_artifacts, ilink, main as mm
+        from wechatbridge.postrun import TurnRecord
+        from wechatbridge.result import RunResult, RunStatus
+
+        live = "wb08-" + "livekey-value-123456"
+        sess = os.path.join(self.root, "sess")
+        os.makedirs(sess, exist_ok=True)
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_MAGPIE_API_KEY": live}, clear=False), \
+             mock.patch.object(mm.config, "magpie_api_key", live), \
+             mock.patch.object(memory.config, "memory_enabled", True), \
+             mock.patch.object(memory, "get_session_dir", return_value=sess):
+            # 1) memory artifacts_json redaction
+            captured_payload = {}
+            rec = TurnRecord(
+                user_text="hi",
+                backend="agy",
+                send_ok=True,
+                run_result=RunResult(text="ok", status=RunStatus.OK, artifacts=[f"/tmp/out-{live}.txt"]),
+            )
+            with mock.patch.object(memory, "submit_background", side_effect=lambda fn: captured_payload.setdefault("fn", fn)):
+                memory._post_run_hook(rec)
+            self.assertNotIn(live, repr(captured_payload["fn"].__defaults__))
+
+            # 2) outbound_artifacts log redaction
+            art = os.path.join(sess, f"report-{live}.txt")
+            with open(art, "w", encoding="utf-8") as f:
+                f.write("ok")
+            with mock.patch.object(mm, "get_session_dir", return_value=sess), \
+                 mock.patch.object(outbound_artifacts, "is_sensitive_artifact_path", return_value=False), \
+                 mock.patch.object(mm, "send_to_user", new=mock.AsyncMock(return_value=ilink.SendResult.OK)), \
+                 self.assertLogs("wechatbridge", level="WARNING") as cm:
+                await outbound_artifacts.send_artifacts_back(
+                    mock.MagicMock(), "u", "ctx", [(os.path.basename(art), art)]
+                )
+            self.assertNotIn(live, "\n".join(cm.output))
+
+            # 3) ilink download_and_decrypt_media error redacts URL query param
+            client = ilink.ILinkClient()
+            bad_url = "https://evil.example/dl?encrypted_query_param=secret_q_999"
+            with self.assertRaises(ValueError) as exc_ctx:
+                await client.download_and_decrypt_media({"aes_key": "00" * 16, "full_url": bad_url})
+            self.assertNotIn("secret_q_999", str(exc_ctx.exception))
+
+    def test_wb09_at_path_symlink_to_hardlink_blocked_and_snapshot_cleanup(self):
+        import importlib.util
+        import sqlite3
+        from wechatbridge import security, memory_store
+
+        sess = os.path.join(self.root, "sess")
+        os.makedirs(sess, exist_ok=True)
+        a = os.path.join(sess, "a.txt")
+        b = os.path.join(sess, "b.txt")
+        lnk = os.path.join(sess, "lnk.txt")
+        with open(a, "w", encoding="utf-8") as f:
+            f.write("hello")
+        os.link(a, b)
+        os.symlink(a, lnk)
+        out = security._sanitize_prompt_at_paths("@./lnk.txt", sess)
+        self.assertEqual(out, "[blocked-path]")
+
+        dbp = os.path.join(self.root, "memory.db")
+        con = sqlite3.connect(dbp)
+        con.execute("CREATE TABLE t (x TEXT)")
+        con.execute("INSERT INTO t VALUES ('ok')")
+        con.commit()
+        con.close()
+        dst = os.path.join(self.root, "snap.db")
+        memory_store.create_snapshot(dst, src_path=dbp)
+        self.assertEqual(os.stat(dst).st_mode & 0o777, 0o600)
+        self.assertEqual([n for n in os.listdir(self.root) if ".snapshot-" in n], [])
+
+        snap_script = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "deploy",
+            "memory-snapshot.py",
+        )
+        spec = importlib.util.spec_from_file_location("mem_snap_mod", snap_script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(mod.snapshot_one(dbp))
+        self.assertEqual(os.stat(dbp + ".snapshot").st_mode & 0o777, 0o600)
+        self.assertEqual([n for n in os.listdir(self.root) if ".memory.db.snapshot.tmp." in n], [])
+
+    async def test_wb10_leading_space_stop_hits_slash_handler(self):
+        from wechatbridge import main as mm, message_flow
+
+        msg = {
+            "from_user_id": "u1",
+            "context_token": "tok1",
+            "item_list": [{"type": 1, "text_item": {"text": " /stop"}}],
+        }
+        info = mm._inspect_inbound_msg(msg)
+        self.assertEqual(info.kind, "stop")
+
+        slash = mock.AsyncMock(return_value=message_flow._HANDLED)
+        gate = mock.AsyncMock(return_value=None)
+        client = mock.MagicMock()
+        client.send_message = mock.AsyncMock(return_value=mm.SendResult.OK)
+        with mock.patch.object(message_flow, "_handle_slash", new=slash), \
+             mock.patch.object(mm, "gate_and_run", new=gate):
+            await message_flow._process_message_body_inner(client, msg)
+        slash.assert_awaited_once()
+        gate.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

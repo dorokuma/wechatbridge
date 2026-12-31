@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 
 from .config import config
 from .result import resolve_facade_attr
@@ -373,16 +374,27 @@ def save_prefs(prefs: dict) -> None:
             payload["rp_api"] = _normalize_rp_api(prefs.get("rp_api"))
         # Current backend slot always mirrors active model/effort/mode
         sync_active_to_memory(payload)
-        # tmp + os.replace 原子写，强制 0600 保护可能存在的 API Key
-        tmp_path = prefs_path + ".tmp"
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # tmp + os.replace 原子写，随机后缀 + O_CREAT|O_EXCL|O_NOFOLLOW + 0600 保护可能存在的 API Key
+        tmp_path = f"{prefs_path}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        tmp_created = False
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, prefs_path)
+            fd = os.open(tmp_path, open_flags, 0o600)
+            tmp_created = True
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, prefs_path)
+            tmp_created = False
+        finally:
+            if tmp_created:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
         try:
             os.chmod(prefs_path, 0o600)
         except OSError:

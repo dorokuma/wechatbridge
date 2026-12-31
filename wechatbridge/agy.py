@@ -16,7 +16,7 @@ from urllib.parse import unquote
 
 from .config import config
 from . import tavern_rp
-from .security import _write_persona_atomic
+from .security import _write_persona_atomic, redact_sensitive_text
 from .runner_common import (
     MAX_ADD_DIRS,
     _sanitize_prompt_at_paths,
@@ -604,7 +604,7 @@ async def _run_agy_impl(
     if rp_data_dir:
         logger.info("[AUDIT] rp_prompt_len=%d", len(prompt))
     else:
-        logger.info("[AUDIT] prompt=%.200s", prompt)
+        logger.info("[AUDIT] prompt=%.200s", redact_sensitive_text(prompt, session_dir))
     if is_dangerous(prompt):
         logger.warning("[AUDIT] dangerous keyword in prompt")
 

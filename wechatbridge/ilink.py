@@ -13,6 +13,7 @@ import hashlib
 import mimetypes
 import os
 import random
+import secrets
 import stat
 import time
 import uuid
@@ -501,12 +502,24 @@ class ILinkState:
                     os.chmod(parent, 0o700)
                 except OSError:
                     pass
-            # tmp + os.replace 原子写，避免崩溃留下半截 state 文件
-            tmp_path = self.path + ".tmp"
-            with open(tmp_path, "w") as f:
-                json.dump(data, f)
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.path)
+            # tmp + os.replace 原子写，随机后缀 + O_CREAT|O_EXCL|O_NOFOLLOW + 0600，避免默认 umask 窗口和失败残留
+            tmp_path = f"{self.path}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            tmp_created = False
+            try:
+                fd = os.open(tmp_path, open_flags, 0o600)
+                tmp_created = True
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, self.path)
+                tmp_created = False
+            finally:
+                if tmp_created:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
         except OSError as e:
             logger.error("Failed to save iLink state: %s", e)
 
@@ -532,7 +545,7 @@ class ILinkClient:
     def __init__(self):
         self.http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0),
-            follow_redirects=True,
+            follow_redirects=False,
         )
         self.state = ILinkState()
         self._last_media_caption_sent: bool = False
@@ -721,12 +734,13 @@ class ILinkClient:
             upload_full_url = str(data.get("upload_full_url", "") or "")
             if not upload_param and not upload_full_url:
                 logger.warning(
-                    "getUploadUrl returned neither upload_param nor upload_full_url: %s",
-                    data,
+                    "getUploadUrl returned neither upload_param nor upload_full_url (keys=%s)",
+                    sorted(data.keys()) if isinstance(data, dict) else type(data).__name__,
                 )
             logger.debug(
-                "getUploadUrl success: upload_param=%.80s upload_full_url=%.200s",
-                upload_param, upload_full_url,
+                "getUploadUrl success: has_upload_param=%s upload_full_url_host=%s",
+                bool(upload_param),
+                _media_log_host(upload_full_url) if upload_full_url else "",
             )
             return upload_param, upload_full_url
         except httpx.HTTPStatusError as e:
@@ -1179,21 +1193,21 @@ class ILinkClient:
                 url = full_url
             elif encrypt_query_param:
                 logger.warning(
-                    "CDN full_url %s 不在白名单内，回退到构造URL", full_url[:120]
+                    "CDN full_url host=%s 不在白名单内，回退到构造URL", _media_log_host(full_url)
                 )
                 url = f"{config.cdn_base_url}/download?encrypted_query_param={quote(encrypt_query_param)}"
             else:
-                raise ValueError(f"拒绝非微信 CDN 下载地址: {full_url[:120]}")
+                raise ValueError(f"拒绝非微信 CDN 下载地址: {_media_log_host(full_url)}")
         else:
             url = f"{config.cdn_base_url}/download?encrypted_query_param={quote(encrypt_query_param)}"
 
         if not _is_allowed_media_url(url):
-            raise ValueError(f"拒绝非微信 CDN 下载地址: {url[:120]}")
+            raise ValueError(f"拒绝非微信 CDN 下载地址: {_media_log_host(url)}")
 
         # Stream download with Accept-Encoding: identity, compression rejection,
         # and ONE monotonic total deadline across headers + every chunk.
         max_in = max(int(config.max_inbound_file_bytes), 1)
-        logger.info("Downloading encrypted media from CDN: %s", url[:80])
+        logger.info("Downloading encrypted media from CDN host=%s", _media_log_host(url))
         t0 = time.time()
         deadline = time.monotonic() + float(timeout)
 

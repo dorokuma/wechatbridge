@@ -905,7 +905,7 @@ async def run_dsh(prompt: str, timeout: int = None) -> RunResult:
     session_dir = ensure_session_dir()
 
     # Audit logging
-    logger.info("[AUDIT] prompt=%.200s", prompt)
+    logger.info("[AUDIT] prompt=%.200s", redact_sensitive_text(prompt, session_dir))
     if is_dangerous(prompt):
         logger.warning("[AUDIT] dangerous keyword in prompt")
 

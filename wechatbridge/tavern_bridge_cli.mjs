@@ -3022,6 +3022,10 @@ function loadActiveSpreset(baseDataDir, presetId) {
   }
 }
 
+function isUnsafeSpresetJsEnabled() {
+  return process.env.WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS === '1';
+}
+
 function createSpresetVmContext({ chatId = 'default', chat = [], chatMetadata = {}, substituteParams } = {}) {
   const vmCtx = vm.createContext(Object.create(null), {
     name: 'spreset-sandbox',
@@ -3139,46 +3143,57 @@ function createSpresetVmContext({ chatId = 'default', chat = [], chatMetadata = 
   return vmCtx;
 }
 
-async function runSpresetAsyncWithTimeout(valueOrPromise, timeoutMs = SPRESET_VM_TIMEOUT_MS) {
-  let timer = null;
-  try {
-    return await Promise.race([
-      Promise.resolve(valueOrPromise),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('SPRESET_VM_TIMEOUT')), timeoutMs);
-        if (typeof timer.unref === 'function') timer.unref();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
+async function runSpresetAsyncWithTimeout(valueOrPromise, _timeoutMs = SPRESET_VM_TIMEOUT_MS) {
+  // Never pass untrusted VM objects to host Promise.resolve (thenable escape risk).
+  if (valueOrPromise !== null && (typeof valueOrPromise === 'object' || typeof valueOrPromise === 'function')) {
+    if (typeof valueOrPromise.then === 'function') {
+      throw new TypeError('SPRESET_THENABLE_FORBIDDEN');
+    }
   }
+  return valueOrPromise;
 }
 
 async function invokeSpresetScript(scriptSource, inputArg, vmOpts, filename) {
+  if (!isUnsafeSpresetJsEnabled()) {
+    console.error('[tavern-bridge-cli] SPreset JS disabled (set WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS=1 to enable):', filename);
+    return { ok: false, skipped: true, error: 'SPRESET_JS_DISABLED' };
+  }
   const src = String(scriptSource || '').trim().replace(/;+\s*$/, '');
   if (!src) return { ok: false, error: 'EMPTY_SCRIPT' };
   const vmCtx = createSpresetVmContext(vmOpts);
   vmCtx.__spresetInputJson = JSON.stringify(inputArg);
   try {
     const runnerCode = `(function() {
-      const __input = JSON.parse(globalThis.__spresetInputJson);
+      const __jsonStringify = JSON.stringify;
+      const __jsonParse = JSON.parse;
+      const __input = __jsonParse(globalThis.__spresetInputJson);
       delete globalThis.__spresetInputJson;
       const __fn = (\n${src}\n);
       if (typeof __fn !== 'function') throw new TypeError('SPreset script did not evaluate to a function');
-      return __fn(__input);
+      const __res = __fn(__input);
+      if (__res === undefined) return undefined;
+      if (typeof __res === 'function') throw new TypeError('SPRESET_FUNCTION_RETURN_FORBIDDEN');
+      if (__res !== null && typeof __res === 'object' && typeof __res.then === 'function') {
+        throw new TypeError('SPRESET_THENABLE_FORBIDDEN');
+      }
+      const __out = __jsonStringify(__res);
+      if (__out === undefined) return undefined;
+      if (typeof __out !== 'string') throw new TypeError('SPRESET_INVALID_OUTPUT');
+      return __out;
     })()`;
-    const rawResult = vm.runInContext(runnerCode, vmCtx, {
+    const outJson = vm.runInContext(runnerCode, vmCtx, {
       filename,
       timeout: SPRESET_VM_TIMEOUT_MS,
       breakOnSigint: true,
     });
-    const resolved = await runSpresetAsyncWithTimeout(rawResult, SPRESET_VM_TIMEOUT_MS);
-    if (resolved === undefined) return { ok: true, value: undefined };
-    const outJson = JSON.stringify(resolved);
-    if (typeof outJson === 'string' && outJson.length > SPRESET_MAX_OUTPUT_CHARS) {
+    if (outJson === undefined) return { ok: true, value: undefined };
+    if (typeof outJson !== 'string') {
+      throw new Error('SPRESET_INVALID_OUTPUT');
+    }
+    if (outJson.length > SPRESET_MAX_OUTPUT_CHARS) {
       throw new Error('SPRESET_OUTPUT_TOO_LARGE');
     }
-    return { ok: true, value: outJson !== undefined ? JSON.parse(outJson) : undefined };
+    return { ok: true, value: JSON.parse(outJson) };
   } finally {
     delete vmCtx.__spresetInputJson;
   }
@@ -3226,17 +3241,29 @@ function resolveSpresetTools(spreset, vmOpts) {
     if (!entry || typeof entry !== 'object' || entry.enabled === false) continue;
     let def = null;
     if (typeof entry.code === 'string' && entry.code.trim()) {
+      if (!isUnsafeSpresetJsEnabled()) {
+        console.error('[tavern-bridge-cli] SPreset ToolBinding code skipped (set WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS=1 to enable)');
+        continue;
+      }
       try {
         const vmCtx = createSpresetVmContext(vmOpts);
-        const toolCode = `(function() {\n${entry.code}\n})()`;
-        const evaluated = vm.runInContext(toolCode, vmCtx, {
+        const toolCode = `(function() {
+          const __jsonStringify = JSON.stringify;
+          const __res = (function() {\n${entry.code}\n})();
+          if (!__res || typeof __res !== 'object') return undefined;
+          if (typeof __res.then === 'function') throw new TypeError('SPRESET_THENABLE_FORBIDDEN');
+          const __out = __jsonStringify(__res);
+          if (__out === undefined) return undefined;
+          if (typeof __out !== 'string') throw new TypeError('SPRESET_INVALID_OUTPUT');
+          return __out;
+        })()`;
+        const outJson = vm.runInContext(toolCode, vmCtx, {
           filename: 'spreset-tool-binding.js',
           timeout: SPRESET_VM_TIMEOUT_MS,
           breakOnSigint: true,
         });
-        if (evaluated && typeof evaluated === 'object') {
-          const outJson = JSON.stringify(evaluated);
-          if (typeof outJson === 'string' && outJson.length <= SPRESET_MAX_OUTPUT_CHARS) {
+        if (typeof outJson === 'string') {
+          if (outJson.length <= SPRESET_MAX_OUTPUT_CHARS) {
             def = JSON.parse(outJson);
           } else {
             console.error('[tavern-bridge-cli] SPreset ToolBinding output exceeds size limit, ignoring');
@@ -3873,7 +3900,10 @@ async function assembleDirectMessages(ctx, payload) {
         const candidate = (frpRes.ok && frpRes.value && typeof frpRes.value === 'object' && !Array.isArray(frpRes.value))
           ? frpRes.value
           : null;
-        if (candidate && Array.isArray(candidate.messages)) {
+        if (frpRes.skipped && (spresetTools.length > 0 || spreset.ChatSquash?.enabled === true)) {
+          delete baseRequest.chat_completion_source;
+          requestPayload = baseRequest;
+        } else if (candidate && Array.isArray(candidate.messages)) {
           delete candidate.chat_completion_source;
           requestPayload = candidate;
           prefillText = '';

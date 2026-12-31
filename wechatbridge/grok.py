@@ -1005,7 +1005,7 @@ async def run_grok(prompt: str, timeout: int = None) -> RunResult:
         )
 
     # Audit logging
-    logger.info("[AUDIT] prompt=%.200s", prompt)
+    logger.info("[AUDIT] prompt=%.200s", redact_sensitive_text(prompt, session_dir))
     if is_dangerous(prompt):
         logger.warning("[AUDIT] dangerous keyword in prompt")
 

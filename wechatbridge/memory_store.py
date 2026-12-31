@@ -25,8 +25,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import secrets
+import shutil
 import sqlite3
 import stat
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -587,18 +590,29 @@ def archive_media(
             return rel
         os.makedirs(ddir, exist_ok=True)
         os.chmod(ddir, 0o700)
-        tmp = os.path.join(ddir, f".tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp = os.path.join(ddir, f".tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}")
+        src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        tmp_created = False
         try:
-            with open(src_path, "rb") as rf, open(tmp, "wb") as wf:
-                while True:
-                    b = rf.read(1 << 20)
-                    if not b:
-                        break
-                    wf.write(b)
+            rfd = os.open(src_path, src_flags)
+            with os.fdopen(rfd, "rb") as rf:
+                rst = os.fstat(rf.fileno())
+                if not stat.S_ISREG(rst.st_mode):
+                    return None
+                wfd = os.open(tmp, dst_flags, 0o600)
+                tmp_created = True
+                with os.fdopen(wfd, "wb") as wf:
+                    while True:
+                        b = rf.read(1 << 20)
+                        if not b:
+                            break
+                        wf.write(b)
             os.chmod(tmp, 0o600)
             os.replace(tmp, dst)
+            tmp_created = False
         finally:
-            if os.path.exists(tmp):
+            if tmp_created:
                 try:
                     os.unlink(tmp)
                 except OSError:
@@ -850,20 +864,17 @@ def create_snapshot(dst_path: str, src_path: str | None = None) -> str:
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
     dst = os.path.abspath(dst_path)
-    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-    tmp = f"{dst}.tmp.{os.getpid()}"
-    for stale in (tmp, tmp + "-wal", tmp + "-shm"):
-        if os.path.exists(stale):
-            try:
-                os.unlink(stale)
-            except OSError:
-                pass
-    conn = sqlite3.connect(src, timeout=30.0)
+    dst_dir = os.path.dirname(dst) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+    tmpdir = tempfile.mkdtemp(prefix=".snapshot-", dir=dst_dir)
+    os.chmod(tmpdir, 0o700)
+    tmp = os.path.join(tmpdir, "memory.db.snapshot")
     try:
-        conn.execute("VACUUM INTO ?", (tmp,))
-    finally:
-        conn.close()
-    try:
+        conn = sqlite3.connect(src, timeout=30.0)
+        try:
+            conn.execute("VACUUM INTO ?", (tmp,))
+        finally:
+            conn.close()
         check = sqlite3.connect(tmp)
         try:
             result = check.execute("PRAGMA quick_check").fetchone()[0]
@@ -875,11 +886,6 @@ def create_snapshot(dst_path: str, src_path: str | None = None) -> str:
             raise sqlite3.DatabaseError("snapshot has WAL sidecars")
         os.chmod(tmp, 0o600)
         os.replace(tmp, dst)
-    except Exception:
-        if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        raise
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
     return dst

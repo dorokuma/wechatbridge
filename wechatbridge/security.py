@@ -538,7 +538,7 @@ def _extract_secret_tokens_from_bytes(sf: str, data: bytes) -> list[str]:
     base = os.path.basename(sf).lower()
     state_path = getattr(config, "state_file_path", "") or ""
     is_state_file = bool(state_path and sf == state_path) or base in (".ilink_state.json", "ilink_state.json")
-    is_json_cred = base in ("auth.json", "prefs.json", "credentials.json") or is_state_file
+    is_json_cred = base in ("auth.json", "prefs.json", "credentials.json", "models.json", "settings.json") or is_state_file
     is_yaml_cred = base in (".credentials.yaml", "credentials.yaml", "credentials.yml") or base.endswith((".yaml", ".yml"))
 
     parsed = None
@@ -721,7 +721,8 @@ def _matches_session_secret_content(
             else:
                 # Disk I/O / hash scan always runs OUTSIDE the cache lock.
                 lk_dirty = _file_contains_live_key(candidate_real, key_scan_cap, keys=keys)
-                if lk_dirty is True:
+                if lk_dirty is not False:
+                    # True (key found) or None (OSError read failure): fail closed, never cache.
                     return True
                 if lk_dirty is False and cache_safe:
                     # Only a *confirmed* full read (not an OSError) may be
@@ -737,7 +738,7 @@ def _matches_session_secret_content(
                         pass
         else:
             # Not cache-safe: still scan, but never write the clean cache.
-            if _file_contains_live_key(candidate_real, key_scan_cap, keys=keys) is True:
+            if _file_contains_live_key(candidate_real, key_scan_cap, keys=keys) is not False:
                 return True
 
     if st.st_size > 256 * 1024:
@@ -844,15 +845,18 @@ def _matches_session_secret_content(
                 with open(candidate_real, "rb") as cf:
                     cand_bytes = cf.read(256 * 1024)
             except OSError:
-                # Candidate read failed — we cannot prove it clean; bail out
-                # without writing any clean cache below.
-                return False
+                # Candidate read failed — fail closed and never write clean cache.
+                return True
         if secret_data in cand_bytes:
             return True
         for tok in _extract_secret_tokens_from_bytes(sf, secret_data):
             tok_bytes = tok.encode("utf-8", "ignore")
             if len(tok_bytes) >= 6 and tok_bytes in cand_bytes:
                 return True
+
+    if cred_read_failed:
+        # At least one credential file failed to read this pass — fail closed.
+        return True
 
     if cache_safe and not cred_read_failed:
         try:
@@ -1094,9 +1098,11 @@ def _sanitize_prompt_at_paths(
                 return "[blocked-path]" + trailing_punct
             try:
                 if os.path.lexists(target_path):
-                    st = os.lstat(target_path)
-                    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
-                        return "[blocked-path]" + trailing_punct
+                    real_target = os.path.realpath(target_path)
+                    if os.path.lexists(real_target):
+                        st = os.lstat(real_target)
+                        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                            return "[blocked-path]" + trailing_punct
             except OSError:
                 return "[blocked-path]" + trailing_punct
             if is_tilde:
