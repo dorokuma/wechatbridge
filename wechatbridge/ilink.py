@@ -607,6 +607,9 @@ class ILinkClient:
     """iLink API client for WeChat ClawBot."""
 
     def __init__(self):
+        httpx_logger = logging.getLogger("httpx")
+        if httpx_logger.level == logging.NOTSET or httpx_logger.level < logging.WARNING:
+            httpx_logger.setLevel(logging.WARNING)
         self.http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0),
             follow_redirects=False,
@@ -636,8 +639,9 @@ class ILinkClient:
         qrcode_img_content = data.get("qrcode_img_content", "")
 
         if not qrcode_str:
+            keys = sorted(data.keys()) if isinstance(data, dict) else type(data).__name__
             raise RuntimeError(
-                f"get_bot_qrcode response missing 'qrcode': {data}"
+                f"get_bot_qrcode response missing 'qrcode' (keys={keys})"
             )
 
         logger.info("QR code received successfully")
@@ -687,11 +691,19 @@ class ILinkClient:
                 backoff = min(backoff * 2 * random.uniform(0.5, 1.5), 30.0)
 
             except httpx.HTTPStatusError as e:
-                logger.warning("HTTP error polling QR code status: %s", e)
+                logger.warning(
+                    "HTTP error polling QR code status: status=%s url=%s",
+                    e.response.status_code if e.response is not None else "?",
+                    _safe_log_url(url),
+                )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2 * random.uniform(0.5, 1.5), 30.0)
             except httpx.RequestError as e:
-                logger.warning("Request error polling QR code status: %s", e)
+                logger.warning(
+                    "Request error polling QR code status: type=%s url=%s",
+                    type(e).__name__,
+                    _safe_log_url(url),
+                )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2 * random.uniform(0.5, 1.5), 30.0)
 
