@@ -2780,6 +2780,47 @@ console.log(JSON.stringify(out));
                 self.assertIn(expected_marker, log_out)
                 self.assertIn(safe_url, log_out)
 
+    async def test_ilink_client_clamps_httpx_logger_level_floor(self):
+        import logging
+        from wechatbridge import ilink
+
+        httpx_logger = logging.getLogger("httpx")
+        orig_level = httpx_logger.level
+        self.addCleanup(httpx_logger.setLevel, orig_level)
+
+        for initial_level, expected_level in (
+            (logging.NOTSET, logging.WARNING),
+            (logging.INFO, logging.WARNING),
+            (logging.ERROR, logging.ERROR),
+        ):
+            with self.subTest(initial_level=initial_level):
+                httpx_logger.setLevel(initial_level)
+                client = ilink.ILinkClient()
+                self.addAsyncCleanup(client.close)
+                self.assertEqual(httpx_logger.level, expected_level)
+
+    async def test_get_qrcode_missing_qrcode_redacts_response_body(self):
+        from wechatbridge import ilink
+
+        fake_qr_img = "WB_FAKE_QR_IMG_CONTENT_777"
+        client = ilink.ILinkClient()
+        self.addAsyncCleanup(client.close)
+
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.json = MagicMock(return_value={"qrcode_img_content": fake_qr_img, "errcode": -1})
+        get_mock = AsyncMock(return_value=resp)
+
+        with mock.patch.object(client.http_client, "get", new=get_mock):
+            with self.assertRaises(RuntimeError) as ctx:
+                await client.get_qrcode()
+
+        self.assertEqual(get_mock.await_count, 1)
+        msg = str(ctx.exception)
+        self.assertNotIn(fake_qr_img, msg)
+        self.assertIn("errcode", msg)
+        self.assertIn("qrcode_img_content", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

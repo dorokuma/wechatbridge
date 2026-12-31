@@ -607,6 +607,9 @@ class ILinkClient:
     """iLink API client for WeChat ClawBot."""
 
     def __init__(self):
+        httpx_logger = logging.getLogger("httpx")
+        if httpx_logger.level == logging.NOTSET or httpx_logger.level < logging.WARNING:
+            httpx_logger.setLevel(logging.WARNING)
         self.http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0),
             follow_redirects=False,
@@ -636,8 +639,9 @@ class ILinkClient:
         qrcode_img_content = data.get("qrcode_img_content", "")
 
         if not qrcode_str:
+            keys = sorted(data.keys()) if isinstance(data, dict) else type(data).__name__
             raise RuntimeError(
-                f"get_bot_qrcode response missing 'qrcode': {data}"
+                f"get_bot_qrcode response missing 'qrcode' (keys={keys})"
             )
 
         logger.info("QR code received successfully")
