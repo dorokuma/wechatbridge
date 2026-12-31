@@ -1279,7 +1279,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 _record_media(rec, item)
                 logger.info(
                     "图片已保存 %s (%d bytes, ext=%s)",
-                    save_path, nbytes, ext,
+                    _redact_live_key(save_path), nbytes, ext,
                 )
 
                 # Build prompt: user's caption if present, else default
@@ -1370,7 +1370,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 item = _fill_media_provenance(item, msg)
                 _record_media(rec, item)
                 logger.info(
-                    "文件已保存 %s (%d bytes)", save_path, nbytes,
+                    "文件已保存 %s (%d bytes)", _redact_live_key(save_path), nbytes,
                 )
 
                 raw_caption = text.strip()
@@ -1567,7 +1567,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     item = _fill_media_provenance(item, msg)
                     _record_media(rec, item)
                     logger.info(
-                        "视频已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext,
+                        "视频已保存 %s (%d bytes, ext=%s)", _redact_live_key(save_path), nbytes, ext,
                     )
                 except Exception as e:
                     # ilink 细节（aes_key / CDN / 字节数等）只写日志，不直出给用户

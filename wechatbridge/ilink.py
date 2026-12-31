@@ -140,6 +140,50 @@ def _media_log_host(url: str) -> str:
         return "?"
 
 
+def _safe_log_url(url: str) -> str:
+    """Return scheme://host[:port]/path with query, fragment, and userinfo stripped."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "?"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port else ""
+        scheme = parsed.scheme or "https"
+        return f"{scheme}://{host}{port}{parsed.path or ''}"
+    except Exception:
+        return "https://invalid/"
+
+
+def _sanitize_httpx_http_error(err: httpx.HTTPStatusError, fallback_url: str) -> httpx.HTTPStatusError:
+    """Build a same-type HTTPStatusError without query/userinfo on request or response."""
+    orig_req = err.request
+    method = orig_req.method if orig_req is not None else "POST"
+    raw_url = str(orig_req.url) if orig_req is not None else fallback_url
+    safe_url = _safe_log_url(raw_url)
+    safe_req = httpx.Request(method, safe_url)
+    status_code = err.response.status_code if err.response is not None else 500
+    safe_resp = httpx.Response(status_code, request=safe_req)
+    return httpx.HTTPStatusError(
+        f"HTTP {status_code} for {safe_url}",
+        request=safe_req,
+        response=safe_resp,
+    )
+
+
+def _sanitize_httpx_request_error(err: httpx.RequestError, fallback_url: str) -> httpx.RequestError:
+    """Build a same-type RequestError without query/userinfo on the request."""
+    orig_req = getattr(err, "_request", None)
+    method = orig_req.method if orig_req is not None else "POST"
+    raw_url = str(orig_req.url) if orig_req is not None else fallback_url
+    safe_url = _safe_log_url(raw_url)
+    safe_req = httpx.Request(method, safe_url)
+    msg = f"{type(err).__name__} for {safe_url}"
+    try:
+        return type(err)(msg, request=safe_req)
+    except TypeError:
+        return httpx.RequestError(msg, request=safe_req)
+
+
 def _is_allowed_media_url(url: str) -> bool:
     """Only allow downloads from WeChat CDN hosts or the configured CDN base host."""
     try:
@@ -373,7 +417,7 @@ def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
     try:
         fd = os.open(path, open_flags)
     except OSError as e:
-        logger.error("Cannot read file %s: %s", _redact_live_key(path), e)
+        logger.error("Cannot read file %s: %s", _redact_live_key(path), _redact_live_key(str(e)))
         return None
     try:
         st = os.fstat(fd)
@@ -431,7 +475,7 @@ def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
             ct_chunks.append(encryptor.finalize())
             return total, md5.hexdigest(), b"".join(ct_chunks)
     except OSError as e:
-        logger.error("Cannot read file %s: %s", _redact_live_key(path), e)
+        logger.error("Cannot read file %s: %s", _redact_live_key(path), _redact_live_key(str(e)))
         return None
     finally:
         if fd >= 0:
@@ -769,14 +813,14 @@ class ILinkClient:
                 e.response.status_code,
                 _media_log_host(url),
             )
-            raise
+            raise _sanitize_httpx_http_error(e, url) from None
         except httpx.RequestError as e:
             logger.error(
                 "Network error in get_upload_url: type=%s host=%s",
                 type(e).__name__,
                 _media_log_host(url),
             )
-            raise
+            raise _sanitize_httpx_request_error(e, url) from None
 
     async def upload_ciphertext(self, upload_url: str, ciphertext: bytes) -> str:
         """Upload encrypted media bytes to the CDN via POST.
@@ -811,16 +855,23 @@ class ILinkClient:
                 len(ciphertext), elapsed, len(encrypted_param),
             )
             return encrypted_param
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as e:
             logger.error("CDN upload timed out after %ss", config.cdn_upload_timeout)
-            raise
+            raise _sanitize_httpx_request_error(e, upload_url) from None
         except httpx.HTTPStatusError as e:
             logger.error(
                 "CDN upload HTTP %s: host=%s",
                 e.response.status_code,
                 _media_log_host(upload_url),
             )
-            raise
+            raise _sanitize_httpx_http_error(e, upload_url) from None
+        except httpx.RequestError as e:
+            logger.error(
+                "CDN upload network error: type=%s host=%s",
+                type(e).__name__,
+                _media_log_host(upload_url),
+            )
+            raise _sanitize_httpx_request_error(e, upload_url) from None
 
     async def send_media(
         self,

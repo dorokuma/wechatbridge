@@ -566,25 +566,37 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
                 """Send header chunks then body chunks strictly <= chunk_limit.
 
                 Persists exact progress after every chunk; marks header_sent=True
-                immediately after all header chunks succeed. Returns False if a
-                chunk failed (caller must break out of outer loop).
+                immediately after the first header chunk succeeds. Returns False
+                if a chunk failed (caller must break out of outer loop).
                 """
                 nonlocal header_sent
-                for h_chunk in h_chunks:
+                body_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in b_chunks]
+                for hidx, h_chunk in enumerate(h_chunks):
                     h_res = await _deliver_shielded({"kind": _OUTBOX_TEXT, "text": h_chunk})
                     if not send_succeeded(h_res):
-                        remaining.extend(items[idx:])
+                        if hidx == 0:
+                            remaining.extend(items[idx:])
+                        else:
+                            rem_h_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in h_chunks[hidx:]]
+                            remaining.extend(rem_h_items)
+                            remaining.extend(body_items)
+                            remaining.extend(items[idx + 1:])
                         return False
+                    header_sent = True
+                    rem_h_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in h_chunks[hidx + 1:]]
+                    _outbox_save_state(
+                        OutboxState(
+                            items=rem_h_items + body_items + items[idx + 1:],
+                            flush_header_sent=True,
+                        )
+                    )
                     if cancelled_exc is not None and not finish_on_cancel:
-                        remaining.extend(items[idx:])
-                        return False
-                header_sent = True
-                body_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in b_chunks]
-                _outbox_save_state(
-                    OutboxState(items=body_items + items[idx + 1:], flush_header_sent=True)
-                )
-                if cancelled_exc is not None and not finish_on_cancel:
-                    raise cancelled_exc
+                        raise cancelled_exc
+                if not h_chunks:
+                    header_sent = True
+                    _outbox_save_state(
+                        OutboxState(items=body_items + items[idx + 1:], flush_header_sent=True)
+                    )
                 for bidx, b_item in enumerate(body_items):
                     b_res = await _deliver_shielded(b_item)
                     if not send_succeeded(b_res):

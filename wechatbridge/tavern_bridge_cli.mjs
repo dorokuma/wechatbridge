@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Local JSON protocol. Tavern supplies the parser/storage/formatter; no network here.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
+import { types } from 'node:util';
 
 // Reserve stdout exclusively for the final single-line JSON protocol reply.
 const writeStdout = line => process.stdout.write(line + '\n');
@@ -3030,6 +3032,7 @@ function createSpresetVmContext({ chatId = 'default', chat = [], chatMetadata = 
   const vmCtx = vm.createContext(Object.create(null), {
     name: 'spreset-sandbox',
     codeGeneration: { strings: false, wasm: false },
+    microtaskMode: 'afterEvaluate',
   });
   const initPayload = {
     chatId: String(chatId || 'default'),
@@ -3146,11 +3149,12 @@ function createSpresetVmContext({ chatId = 'default', chat = [], chatMetadata = 
 
 function safeVmErrorMessage(err) {
   if (typeof err === 'string') return err;
-  try {
-    if (err && typeof err === 'object' && typeof err.message === 'string') {
-      return err.message;
+  if (err && typeof err === 'object' && !types.isProxy(err) && types.isNativeError(err)) {
+    const desc = Object.getOwnPropertyDescriptor(err, 'message');
+    if (desc && 'value' in desc && typeof desc.value === 'string') {
+      return desc.value;
     }
-  } catch { /* ignore hostile getter */ }
+  }
   return 'SPRESET_SCRIPT_ERROR';
 }
 
@@ -3163,14 +3167,22 @@ function captureSpresetIntrinsics(vmCtx) {
 }
 
 function runSpresetStage2(vmCtx, intrinsics, targetFn, inputJson, filename, requireObject) {
+  const suffix = crypto.randomBytes(8).toString('hex');
+  const kFn = `__spresetS2Fn_${suffix}`;
+  const kInputJson = `__spresetS2InputJson_${suffix}`;
+  const kJsonStringify = `__spresetS2JsonStringify_${suffix}`;
+  const kJsonParse = `__spresetS2JsonParse_${suffix}`;
+  const kTypeError = `__spresetS2TypeError_${suffix}`;
+  const kError = `__spresetS2Error_${suffix}`;
+  const kRequireObject = `__spresetS2RequireObject_${suffix}`;
   const props = {
-    __spresetS2Fn: targetFn,
-    __spresetS2InputJson: inputJson,
-    __spresetS2JsonStringify: intrinsics.jsonStringify,
-    __spresetS2JsonParse: intrinsics.jsonParse,
-    __spresetS2TypeError: intrinsics.typeError,
-    __spresetS2Error: intrinsics.error,
-    __spresetS2RequireObject: requireObject ? '1' : '0',
+    [kFn]: targetFn,
+    [kInputJson]: inputJson,
+    [kJsonStringify]: intrinsics.jsonStringify,
+    [kJsonParse]: intrinsics.jsonParse,
+    [kTypeError]: intrinsics.typeError,
+    [kError]: intrinsics.error,
+    [kRequireObject]: requireObject ? '1' : '0',
   };
   const keys = Object.keys(props);
   try {
@@ -3182,21 +3194,21 @@ function runSpresetStage2(vmCtx, intrinsics, targetFn, inputJson, filename, requ
         enumerable: false,
       });
     }
-    const stage2Code = `(function() {
-      const __fn = globalThis.__spresetS2Fn;
-      const __inputJson = globalThis.__spresetS2InputJson;
-      const __jsonStringify = globalThis.__spresetS2JsonStringify;
-      const __jsonParse = globalThis.__spresetS2JsonParse;
-      const __TypeError = globalThis.__spresetS2TypeError;
-      const __Error = globalThis.__spresetS2Error;
-      const __reqObj = globalThis.__spresetS2RequireObject === '1';
-      delete globalThis.__spresetS2Fn;
-      delete globalThis.__spresetS2InputJson;
-      delete globalThis.__spresetS2JsonStringify;
-      delete globalThis.__spresetS2JsonParse;
-      delete globalThis.__spresetS2TypeError;
-      delete globalThis.__spresetS2Error;
-      delete globalThis.__spresetS2RequireObject;
+    const stage2Code = `(function(__g) {
+      const __fn = __g[${JSON.stringify(kFn)}];
+      const __inputJson = __g[${JSON.stringify(kInputJson)}];
+      const __jsonStringify = __g[${JSON.stringify(kJsonStringify)}];
+      const __jsonParse = __g[${JSON.stringify(kJsonParse)}];
+      const __TypeError = __g[${JSON.stringify(kTypeError)}];
+      const __Error = __g[${JSON.stringify(kError)}];
+      const __reqObj = __g[${JSON.stringify(kRequireObject)}] === '1';
+      delete __g[${JSON.stringify(kFn)}];
+      delete __g[${JSON.stringify(kInputJson)}];
+      delete __g[${JSON.stringify(kJsonStringify)}];
+      delete __g[${JSON.stringify(kJsonParse)}];
+      delete __g[${JSON.stringify(kTypeError)}];
+      delete __g[${JSON.stringify(kError)}];
+      delete __g[${JSON.stringify(kRequireObject)}];
       try {
         if (typeof __fn !== 'function') {
           return 'E:SPreset script did not evaluate to a function';
@@ -3221,7 +3233,7 @@ function runSpresetStage2(vmCtx, intrinsics, targetFn, inputJson, filename, requ
         } catch { /* ignore hostile error getter */ }
         return 'E:SPRESET_SCRIPT_ERROR';
       }
-    })()`;
+    })(this)`;
     const tagged = vm.runInContext(stage2Code, vmCtx, {
       filename,
       timeout: SPRESET_VM_TIMEOUT_MS,
