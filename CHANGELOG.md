@@ -5,6 +5,18 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.26.3] - 2026-12-31
+
+### Security & Fixed
+
+- **iLink 扫码轮询重试告警日志脱敏**：`wechatbridge/ilink.py` 的 `poll_qrcode_status` 在 `HTTPStatusError` 与 `RequestError` 分支不再原样输出包含 `?qrcode=...` 临时扫码票据的异常对象，改为仅记录状态码或异常类名与经 `_safe_log_url` 脱敏的 URL；`tests/test_stage3_audit_fixes.py` 新增回归测试覆盖两种错误路径与超时语义。
+- **iLink HTTP/网络错误全链路脱敏与客户端加固（WB-05/WB-07/WB-08/R4）**：`wechatbridge/ilink.py` 新增 `_safe_log_url`、`_sanitize_httpx_http_error` 与 `_sanitize_httpx_request_error`，脱敏 `get_upload_url`、`upload_ciphertext` 与 `download_and_decrypt_media` 的日志及重抛异常，拦截非白名单主机细节回显；`ILinkClient` 禁用重定向（`follow_redirects=False`），`ILinkState.save` 改用随机后缀 + `O_CREAT|O_EXCL|O_NOFOLLOW` + `0600` 原子写并在失败时清理临时文件；`message_flow.py` 的 `login_flow` 对二维码图片/URL 采用同样原子写并在 `finally` 中无条件清理临时扫码文件。
+- **SPreset 无头 `node:vm` 沙箱与子进程环境隔离（WB-01/R3）**：`wechatbridge/tavern_rp.py` 的 `call_tavern` 通过 `sanitize_env` 剥离敏感环境变量，仅在显式设置 `WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS=1` 时透传；`wechatbridge/tavern_bridge_cli.mjs` 默认禁用 SPreset JS 执行并升级 `node:vm` 沙箱（`microtaskMode: 'afterEvaluate'`、阶段 1/2 隔离、预捕获内建对象与随机临时键、`safeVmErrorMessage` 防宿主 Proxy/getter 挂起或逃逸、拦截函数与 thenable 返回）。
+- **凭据扫描 fail-closed 与结构化字段扩展（WB-02/WB-06）**：`wechatbridge/security.py` 将 `models.json` 与 `settings.json` 纳入结构化凭据提取；凭据扫描遇到非 `ENOENT`/`ENOTDIR` 的 `OSError` 或读取失败时按 fail-closed 拦截且不写入 clean 缓存。
+- **RP 直连 URL HTTPS 校验与酒馆文件锁 fail-closed（WB-03/WB-04）**：`wechatbridge/rp_direct.py` 的 `validate_api_url` 禁止非回环地址使用明文 `http://`（回环判定改用 `ipaddress.ip_address(...).is_loopback`）；`wechatbridge/tavern_rp.py` 对锁文件启用 `O_NOFOLLOW`、新增 `BridgeLockError` 在 POSIX 拿锁失败时拒绝继续执行，并由 `agy.py` 与斜杠命令入口统一捕获返回友好错误。
+- **Outbox/媒体防 FIFO 阻塞与超长补发头防重放（WB-07/R3）**：`wechatbridge/outbox.py` 与 `wechatbridge/ilink.py` 打开媒体文件使用 `O_NONBLOCK|O_NOFOLLOW` 并校验 `S_ISREG`；`outbox.py` 在补发合并头超长或代码围栏溢出时按 `chunk_limit` 严格分片发送、逐片持久化进度并维持取消语义，防止已发送前缀重复投递。
+- **日志与持久化记忆脱敏、防符号链接绕过及斜杠命令归一化（WB-08/WB-09/WB-10）**：`agy.py`、`codex.py`、`dsh.py`、`grok.py`、`pig.py`、`main.py`、`message_flow.py`、`outbound_artifacts.py`、`outbox.py` 与 `memory.py` 统一脱敏审计 prompt、路径日志、异常消息与持久化 `artifacts`；`security.py` 的 `_sanitize_prompt_at_paths` 在 `realpath` 解析后校验 `st_nlink > 1`；`memory_store.py` 与 `deploy/memory-snapshot.py` 将快照改为在 `0700` 私有临时目录内执行 `VACUUM INTO` 并清理，`archive_media` 改用 `O_NOFOLLOW`；`message_flow.py` 使用 `text.lstrip().startswith("/")` 防止前导空格绕过 `/stop` 等控制指令。
+
 ## [1.26.2] - 2026-12-26
 
 ### Security & Fixed

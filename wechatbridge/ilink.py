@@ -687,11 +687,19 @@ class ILinkClient:
                 backoff = min(backoff * 2 * random.uniform(0.5, 1.5), 30.0)
 
             except httpx.HTTPStatusError as e:
-                logger.warning("HTTP error polling QR code status: %s", e)
+                logger.warning(
+                    "HTTP error polling QR code status: status=%s url=%s",
+                    e.response.status_code if e.response is not None else "?",
+                    _safe_log_url(url),
+                )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2 * random.uniform(0.5, 1.5), 30.0)
             except httpx.RequestError as e:
-                logger.warning("Request error polling QR code status: %s", e)
+                logger.warning(
+                    "Request error polling QR code status: type=%s url=%s",
+                    type(e).__name__,
+                    _safe_log_url(url),
+                )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2 * random.uniform(0.5, 1.5), 30.0)
 
