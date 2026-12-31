@@ -1358,6 +1358,20 @@ class ILinkClient:
         except asyncio.TimeoutError:
             logger.error("媒体下载超时（%.0fs）", timeout)
             raise RuntimeError(f"媒体下载超时（{timeout:.0f}s）") from None
+        except httpx.HTTPStatusError as e:
+            logger.error(
+                "媒体下载 HTTP %s: host=%s",
+                e.response.status_code,
+                _media_log_host(url),
+            )
+            raise _sanitize_httpx_http_error(e, url) from None
+        except httpx.RequestError as e:
+            logger.error(
+                "媒体下载网络错误: type=%s host=%s",
+                type(e).__name__,
+                _media_log_host(url),
+            )
+            raise _sanitize_httpx_request_error(e, url) from None
         enc_len = len(buf)
         if enc_len > max_in:
             raise ValueError(

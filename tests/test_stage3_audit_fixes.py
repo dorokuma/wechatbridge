@@ -2579,6 +2579,135 @@ console.log(JSON.stringify(out));
                     self.assertIn(expected_marker, "\n".join(h_wcb.lines))
                 self.assertNotIn(live, "\n".join(h_wcb.lines))
 
+    async def test_r4_download_and_decrypt_media_redacts_http_and_request_errors(self):
+        import logging
+        import httpx
+        from wechatbridge import ilink
+
+        dl_cap = "WB_R4_FAKE_DL_CAP_777"
+        extra_param = "WB_R4_EXTRA_QUERY_888"
+        aes_key = base64.b64encode(bytes(range(16))).decode()
+
+        class _BufHandler(logging.Handler):
+            def __init__(self):
+                super().__init__()
+                self.lines = []
+                self.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+
+            def emit(self, record):
+                self.lines.append(self.format(record))
+
+        def _attach(logger_name: str):
+            lg = logging.getLogger(logger_name)
+            h = _BufHandler()
+            old_level = lg.level
+            lg.setLevel(logging.ERROR)
+            lg.addHandler(h)
+
+            def _cleanup():
+                lg.removeHandler(h)
+                lg.setLevel(old_level)
+
+            self.addCleanup(_cleanup)
+            return lg, h
+
+        _, h_ilink = _attach("ilink")
+        tb_logger, h_tb = _attach("wechatbridge.test_r4_tb")
+
+        client = ilink.ILinkClient()
+        self.addAsyncCleanup(client.close)
+
+        cases = [
+            (
+                "encrypt_query_param",
+                {"aes_key": aes_key, "encrypt_query_param": dl_cap},
+                "novac2c.cdn.weixin.qq.com/c2c/download",
+            ),
+            (
+                "full_url",
+                {
+                    "aes_key": aes_key,
+                    "full_url": f"https://novac2c.cdn.weixin.qq.com/download?encrypted_query_param={dl_cap}&sig={extra_param}",
+                },
+                "novac2c.cdn.weixin.qq.com/download",
+            ),
+        ]
+
+        for label, media, expected_host_path in cases:
+            # 1) HTTPStatusError via real httpx.Response(403).raise_for_status()
+            with self.subTest(case=f"{label}_http_403"):
+                h_ilink.lines.clear()
+                h_tb.lines.clear()
+
+                class _Status403Stream:
+                    def __init__(self, method, req_url, **_kw):
+                        self._req = httpx.Request(method, req_url)
+
+                    async def __aenter__(self):
+                        return httpx.Response(403, request=self._req)
+
+                    async def __aexit__(self, *a):
+                        return False
+
+                exc = None
+                with mock.patch.object(client.http_client, "stream", new=_Status403Stream):
+                    try:
+                        await client.download_and_decrypt_media(media)
+                    except Exception as e:
+                        exc = e
+                        tb_logger.exception("Download failed: %s", e)
+
+                self.assertIsInstance(exc, httpx.HTTPStatusError)
+                self.assertEqual(exc.response.status_code, 403)
+                tb_out = "\n".join(h_tb.lines)
+                ilink_out = "\n".join(h_ilink.lines)
+                for blob in (str(exc), str(exc.request.url), str(exc.response.url), tb_out, ilink_out):
+                    self.assertNotIn(dl_cap, blob)
+                    self.assertNotIn(extra_param, blob)
+                self.assertIn(expected_host_path, str(exc))
+                self.assertIn(expected_host_path, str(exc.request.url))
+                self.assertIn("403", ilink_out)
+                self.assertIn("novac2c.cdn.weixin.qq.com", ilink_out)
+
+            # 2) httpx.ReadError (subclass of httpx.RequestError)
+            with self.subTest(case=f"{label}_read_error"):
+                h_ilink.lines.clear()
+                h_tb.lines.clear()
+
+                class _ReadErrorStream:
+                    def __init__(self, method, req_url, **_kw):
+                        self._req = httpx.Request(method, req_url)
+                        self._raw_url = req_url
+
+                    async def __aenter__(self):
+                        raise httpx.ReadError(
+                            f"read failed for {self._raw_url}",
+                            request=self._req,
+                        )
+
+                    async def __aexit__(self, *a):
+                        return False
+
+                exc = None
+                with mock.patch.object(client.http_client, "stream", new=_ReadErrorStream):
+                    try:
+                        await client.download_and_decrypt_media(media)
+                    except Exception as e:
+                        exc = e
+                        tb_logger.exception("Download failed: %s", e)
+
+                self.assertIsInstance(exc, httpx.RequestError)
+                self.assertIsInstance(exc, httpx.ReadError)
+                tb_out = "\n".join(h_tb.lines)
+                ilink_out = "\n".join(h_ilink.lines)
+                for blob in (str(exc), str(exc.request.url), tb_out, ilink_out):
+                    self.assertNotIn(dl_cap, blob)
+                    self.assertNotIn(extra_param, blob)
+                self.assertIn(expected_host_path, str(exc))
+                self.assertIn(expected_host_path, str(exc.request.url))
+                self.assertIn("ReadError", ilink_out)
+                self.assertIn("novac2c.cdn.weixin.qq.com", ilink_out)
+
 
 if __name__ == "__main__":
     unittest.main()
