@@ -449,7 +449,7 @@ def ensure_gemini_dir() -> str:
     session_dir = _ensure_gemini_dir_core()
     try:
         tavern_rp.ensure_tavern_runtime(session_dir, rp_enabled=tavern_rp.is_rp_mode_active())
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, tavern_rp.BridgeLockError) as e:
         logger.warning("Tavern runtime sync skipped: %s", e)
     return session_dir
 
@@ -466,7 +466,7 @@ async def _ensure_gemini_dir_async() -> str:
         await tavern_rp.ensure_tavern_runtime_async(
             session_dir, rp_enabled=tavern_rp.is_rp_mode_active()
         )
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, tavern_rp.BridgeLockError) as e:
         logger.warning("Tavern runtime sync skipped: %s", e)
     return session_dir
 
@@ -550,7 +550,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
         if rp_notices:
             fallback = "\n\n".join(rp_notices) + "\n\n" + fallback
         return replace(result, text=fallback, artifacts=[])
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, tavern_rp.BridgeLockError) as e:
         logger.warning("Tavern RP turn failed (%s)", type(e).__name__)
         return RunResult(
             text=format_error("酒馆 RP", "酒馆准备未完成，请检查插件配置后重试。"),

@@ -25,6 +25,7 @@ import httpx
 from .config import config
 from .formatting import split_message_chunks
 from .ref_index import record_ref_message
+from .security import _redact_live_key
 
 logger = logging.getLogger("ilink")
 
@@ -364,24 +365,36 @@ def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
     """
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     try:
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, open_flags)
+    except OSError as e:
+        logger.error("Cannot read file %s: %s", _redact_live_key(path), e)
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            safe_path = _redact_live_key(path)
+            logger.warning("Refusing non-regular file in send_media: %s", safe_path)
+            os.close(fd)
+            fd = -1
+            raise ValueError(f"Refusing non-regular file in send_media: {safe_path}")
         with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                logger.warning("Refusing non-regular file in send_media: %s", path)
-                return None
+            fd = -1
             if st.st_nlink > 1:
                 logger.warning(
                     "Refusing hard-linked file in send_media (nlink=%d): %s",
-                    st.st_nlink, path,
+                    st.st_nlink, _redact_live_key(path),
                 )
                 return None
             if st.st_size > max_out:
                 logger.warning(
                     "Refusing oversized file in send_media (%d > %d): %s",
-                    st.st_size, max_out, path,
+                    st.st_size, max_out, _redact_live_key(path),
                 )
                 return None
             md5 = hashlib.md5()
@@ -400,7 +413,8 @@ def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
                     total += n
                     if total > max_out:
                         logger.warning(
-                            "File grew beyond max_outbound_file_bytes during read: %s", path
+                            "File grew beyond max_outbound_file_bytes during read: %s",
+                            _redact_live_key(path),
                         )
                         return None
                     block = rem + read_buf[:n]
@@ -417,8 +431,14 @@ def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
             ct_chunks.append(encryptor.finalize())
             return total, md5.hexdigest(), b"".join(ct_chunks)
     except OSError as e:
-        logger.error("Cannot read file %s: %s", path, e)
+        logger.error("Cannot read file %s: %s", _redact_live_key(path), e)
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _aes_padded_size(rawsize: int) -> int:
@@ -744,10 +764,18 @@ class ILinkClient:
             )
             return upload_param, upload_full_url
         except httpx.HTTPStatusError as e:
-            logger.error("HTTP error in get_upload_url: %s", e)
+            logger.error(
+                "HTTP error in get_upload_url: status=%s host=%s",
+                e.response.status_code,
+                _media_log_host(url),
+            )
             raise
         except httpx.RequestError as e:
-            logger.error("Network error in get_upload_url: %s", e)
+            logger.error(
+                "Network error in get_upload_url: type=%s host=%s",
+                type(e).__name__,
+                _media_log_host(url),
+            )
             raise
 
     async def upload_ciphertext(self, upload_url: str, ciphertext: bytes) -> str:
@@ -787,7 +815,11 @@ class ILinkClient:
             logger.error("CDN upload timed out after %ss", config.cdn_upload_timeout)
             raise
         except httpx.HTTPStatusError as e:
-            logger.error("CDN upload HTTP %s: %s", e.response.status_code, e)
+            logger.error(
+                "CDN upload HTTP %s: host=%s",
+                e.response.status_code,
+                _media_log_host(upload_url),
+            )
             raise
 
     async def send_media(
@@ -816,15 +848,18 @@ class ILinkClient:
         Reference: hermes weixin.py _send_media ~L2110-2170
         """
         self._last_media_caption_sent = False
-        logger.info("send_media: %s for user %s", path, to_user_id)
+        logger.info("send_media: %s for user %s", _redact_live_key(path), to_user_id)
         max_out = max(int(config.max_outbound_file_bytes), 1)
         aes_key = os.urandom(16)
         # Streaming read + MD5 + AES run in a worker thread so disk I/O and
         # hashing never block the event loop. Returns an immutable ``bytes``
         # ciphertext (never bytearray) for httpx's fixed Content-Length path.
-        prepared = await asyncio.to_thread(
-            _read_hash_and_encrypt_media, path, max_out, aes_key
-        )
+        try:
+            prepared = await asyncio.to_thread(
+                _read_hash_and_encrypt_media, path, max_out, aes_key
+            )
+        except ValueError:
+            return SendResult.FAILED
         if prepared is None:
             return SendResult.FAILED
         rawsize, rawfilemd5, ciphertext = prepared

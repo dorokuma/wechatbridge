@@ -43,6 +43,7 @@ from .config import config
 from .formatting import split_message_chunks
 from .ilink import ILinkClient, SendResult, send_succeeded
 from .result import resolve_facade_attr
+from .security import _redact_live_key
 
 # No assertLogs("wechatbridge.main"/"wechatbridge.outbox") exists in the test
 # suite; use the same root logger name as main.py so any root-level log
@@ -185,7 +186,7 @@ def _outbox_load_state() -> OutboxState:
         cached_state, cached_sig = entry
         if cached_sig == _disk_sig(path):
             return copy.deepcopy(cached_state)
-        logger.warning("待发队列磁盘已被外部改写，丢弃内存兜底槽: %s", path)
+        logger.warning("待发队列磁盘已被外部改写，丢弃内存兜底槽: %s", _redact_live_key(path))
         _dirty_pop(abs_path)
 
     state = OutboxState()
@@ -508,7 +509,7 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
                 if unreadable is None:
                     unreadable = await asyncio.to_thread(_media_unreadable_sync, media_path)
                 if unreadable:
-                    logger.warning("待发队列媒体文件不存在或不可读，跳过: %s", media_path)
+                    logger.warning("待发队列媒体文件不存在或不可读，跳过: %s", _redact_live_key(media_path))
                     notify_task = asyncio.ensure_future(send_text(
                         client,
                         f"待发文件已失效，已跳过：{os.path.basename(media_path) or '未知文件'}",
@@ -541,36 +542,132 @@ async def flush_pending_replies(client: ILinkClient, context_token: str = "") ->
                     continue
             payload = item
             attach_header = item.get("kind") == _OUTBOX_TEXT and not header_sent
-            if (
-                attach_header
-                and chunk_limit > len(flush_header)
-                and len(flush_header) + len(item["text"]) > chunk_limit
-            ):
-                body_budget = chunk_limit - len(flush_header)
-                body_chunks = split_message_chunks(item["text"], body_budget)
-                first_payload = {"kind": _OUTBOX_TEXT, "text": flush_header + body_chunks[0]}
-                first_res = await _deliver_shielded(first_payload)
-                if not send_succeeded(first_res):
-                    remaining.extend(items[idx:])
-                    break
+
+            def _split_within_limit(text: str, limit: int) -> list[str]:
+                if not text:
+                    return []
+                out_chunks: list[str] = []
+                for part in split_message_chunks(text, limit):
+                    if not part:
+                        continue
+                    if len(part) <= limit:
+                        out_chunks.append(part)
+                    else:
+                        for start in range(0, len(part), limit):
+                            out_chunks.append(part[start:start + limit])
+                return out_chunks
+
+            async def _send_strict_header_and_body(
+                h_chunks: list[str],
+                b_chunks: list[str],
+                *,
+                finish_on_cancel: bool,
+            ) -> bool:
+                """Send header chunks then body chunks strictly <= chunk_limit.
+
+                Persists exact progress after every chunk; marks header_sent=True
+                immediately after all header chunks succeed. Returns False if a
+                chunk failed (caller must break out of outer loop).
+                """
+                nonlocal header_sent
+                for h_chunk in h_chunks:
+                    h_res = await _deliver_shielded({"kind": _OUTBOX_TEXT, "text": h_chunk})
+                    if not send_succeeded(h_res):
+                        remaining.extend(items[idx:])
+                        return False
+                    if cancelled_exc is not None and not finish_on_cancel:
+                        remaining.extend(items[idx:])
+                        return False
                 header_sent = True
-                tail_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in body_chunks[1:] if c]
+                body_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in b_chunks]
                 _outbox_save_state(
-                    OutboxState(items=tail_items + items[idx + 1:], flush_header_sent=header_sent)
+                    OutboxState(items=body_items + items[idx + 1:], flush_header_sent=True)
                 )
+                if cancelled_exc is not None and not finish_on_cancel:
+                    raise cancelled_exc
+                for bidx, b_item in enumerate(body_items):
+                    b_res = await _deliver_shielded(b_item)
+                    if not send_succeeded(b_res):
+                        remaining.extend(body_items[bidx:])
+                        remaining.extend(items[idx + 1:])
+                        return False
+                    _outbox_save_state(
+                        OutboxState(items=body_items[bidx + 1:] + items[idx + 1:], flush_header_sent=True)
+                    )
+                    if cancelled_exc is not None and not finish_on_cancel:
+                        raise cancelled_exc
+                return True
+
+            if attach_header and len(flush_header) + len(item["text"]) > chunk_limit:
+                if chunk_limit > len(flush_header):
+                    body_budget = chunk_limit - len(flush_header)
+                    body_chunks = [c for c in split_message_chunks(item["text"], body_budget) if c]
+                    if body_chunks and len(flush_header) + len(body_chunks[0]) <= chunk_limit:
+                        first_payload = {"kind": _OUTBOX_TEXT, "text": flush_header + body_chunks[0]}
+                        first_res = await _deliver_shielded(first_payload)
+                        if not send_succeeded(first_res):
+                            remaining.extend(items[idx:])
+                            break
+                        header_sent = True
+                        tail_texts: list[str] = []
+                        for c in body_chunks[1:]:
+                            tail_texts.extend(_split_within_limit(c, chunk_limit))
+                        tail_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in tail_texts]
+                        _outbox_save_state(
+                            OutboxState(items=tail_items + items[idx + 1:], flush_header_sent=header_sent)
+                        )
+                        if cancelled_exc is not None:
+                            raise cancelled_exc
+                        failed_sub = False
+                        for sidx, sub_item in enumerate(tail_items):
+                            sub_res = await _deliver_shielded(sub_item)
+                            if not send_succeeded(sub_res):
+                                remaining.extend(tail_items[sidx:])
+                                remaining.extend(items[idx + 1:])
+                                failed_sub = True
+                                break
+                            _outbox_save_state(
+                                OutboxState(items=tail_items[sidx + 1:] + items[idx + 1:], flush_header_sent=header_sent)
+                            )
+                            if cancelled_exc is not None:
+                                raise cancelled_exc
+                        if failed_sub:
+                            break
+                        logger.info("待发队列已冲刷第 %d/%d 条", idx + 1, len(items))
+                        continue
+                    # Fenced code block or edge case caused body_chunks[0] to overflow body_budget:
+                    # send header and body strictly within chunk_limit so send_to_user never re-splits.
+                    h_chunks = _split_within_limit(flush_header, chunk_limit)
+                    b_chunks = _split_within_limit(item["text"], chunk_limit)
+                    if not await _send_strict_header_and_body(h_chunks, b_chunks, finish_on_cancel=False):
+                        break
+                    logger.info("待发队列已冲刷第 %d/%d 条", idx + 1, len(items))
+                    continue
+                # chunk_limit <= len(flush_header): send header chunks then body chunks strictly <= chunk_limit.
+                # Finish remaining chunks of the current item while all succeed under cancel (preserving
+                # single-item cancel-safety), while stopping immediately on any chunk failure so delivered
+                # prefixes are never replayed.
+                h_chunks = _split_within_limit(flush_header, chunk_limit)
+                b_chunks = _split_within_limit(item["text"], chunk_limit)
+                if not await _send_strict_header_and_body(h_chunks, b_chunks, finish_on_cancel=True):
+                    break
                 if cancelled_exc is not None:
                     raise cancelled_exc
-                sub_items = tail_items
+                logger.info("待发队列已冲刷第 %d/%d 条", idx + 1, len(items))
+                continue
+            if item.get("kind") == _OUTBOX_TEXT and not attach_header and len(item["text"]) > chunk_limit:
+                b_chunks = _split_within_limit(item["text"], chunk_limit)
+                body_items = [{"kind": _OUTBOX_TEXT, "text": c} for c in b_chunks]
                 failed_sub = False
-                for sidx, sub_item in enumerate(sub_items):
+                for sidx, sub_item in enumerate(body_items):
                     sub_res = await _deliver_shielded(sub_item)
                     if not send_succeeded(sub_res):
-                        remaining.extend(sub_items[sidx:])
+                        remaining.extend(body_items[sidx:])
                         remaining.extend(items[idx + 1:])
                         failed_sub = True
                         break
                     _outbox_save_state(
-                        OutboxState(items=sub_items[sidx + 1:] + items[idx + 1:], flush_header_sent=header_sent)
+                        OutboxState(items=body_items[sidx + 1:] + items[idx + 1:], flush_header_sent=header_sent)
                     )
                     if cancelled_exc is not None:
                         raise cancelled_exc
@@ -770,7 +867,7 @@ async def send_media_to_user(
             if send_succeeded(result):
                 return result
     if queue_on_failure and path:
-        logger.warning("文件发送失败（%s），已写入待发队列: %s", getattr(result, "name", result), path)
+        logger.warning("文件发送失败（%s），已写入待发队列: %s", getattr(result, "name", result), _redact_live_key(path))
         async with _outbox_lock:
             _outbox_append(_make_media_outbox_entry(path, pending_caption))
     return result

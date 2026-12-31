@@ -642,6 +642,7 @@ def _build_secret_scan_ctx(session_dir: str) -> dict:
         "sf_loaded": False,
         "sf_sig_list": [],
         "sf_read": [],
+        "sf_stat_failed": False,
         "cred_set_digest": b"",
         "cred_bytes": {},
     }
@@ -685,8 +686,11 @@ def _matches_session_secret_content(
         st = os.lstat(candidate_real)
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
             return False
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        # Non-ENOENT/ENOTDIR errors (e.g. EMFILE, EACCES) fail closed.
+        return True
     cand_sig = _stat_sig(st)
     cache_safe = _is_cache_safe_age(scan_start_ns, st)
 
@@ -745,15 +749,20 @@ def _matches_session_secret_content(
         # Whole-file verbatim copy check keeps its historical 256KiB budget.
         return False
 
+    cred_read_failed = False
     if _scan_ctx is not None:
         if not _scan_ctx["sf_loaded"]:
             secret_files = _collect_secret_file_paths(sess_real)
             sf_sig_list = []
             sf_read = []
+            sf_stat_failed = False
             for sf in secret_files:
                 try:
                     ss = os.stat(sf)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
                 except OSError:
+                    sf_stat_failed = True
                     continue
                 if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0:
                     continue
@@ -761,6 +770,7 @@ def _matches_session_secret_content(
                 sf_read.append((sf, ss))
             _scan_ctx["sf_sig_list"] = sf_sig_list
             _scan_ctx["sf_read"] = sf_read
+            _scan_ctx["sf_stat_failed"] = sf_stat_failed
             _scan_ctx["cred_set_digest"] = (
                 hashlib.sha256(repr(sorted(sf_sig_list)).encode("utf-8", "replace")).digest()
                 if sf_sig_list else b""
@@ -768,8 +778,10 @@ def _matches_session_secret_content(
             _scan_ctx["sf_loaded"] = True
         sf_sig_list = _scan_ctx["sf_sig_list"]
         sf_read = _scan_ctx["sf_read"]
+        if _scan_ctx.get("sf_stat_failed"):
+            cred_read_failed = True
         if not sf_sig_list:
-            return False
+            return cred_read_failed
         cred_set_digest = _scan_ctx["cred_set_digest"]
     else:
         secret_files = _collect_secret_file_paths(sess_real)
@@ -782,20 +794,23 @@ def _matches_session_secret_content(
         for sf in secret_files:
             try:
                 ss = os.stat(sf)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
             except OSError:
+                cred_read_failed = True
                 continue
             if not stat.S_ISREG(ss.st_mode) or ss.st_size <= 0:
                 continue
             sf_sig_list.append((sf, *_stat_sig(ss)))
             sf_read.append((sf, ss))
         if not sf_sig_list:
-            return False
+            return cred_read_failed
         cred_set_digest = hashlib.sha256(
             repr(sorted(sf_sig_list)).encode("utf-8", "replace")
         ).digest()
 
     csc_key = (candidate_real, *cand_sig, cred_set_digest)
-    if cache_safe:
+    if cache_safe and not cred_read_failed:
         hit, _ = _ordered_cache_get(
             _CAND_CRED_CLEAN_CACHE, csc_key, _CAND_CRED_CLEAN_CACHE_MAX
         )
@@ -804,7 +819,6 @@ def _matches_session_secret_content(
 
     # Read/refresh credential bytes with a bounded per-file memory cache. Only
     # the OrderedDict mutation is under the lock; disk I/O is outside it.
-    cred_read_failed = False
 
     def _secret_bytes(sf: str, ss: os.stat_result) -> bytes:
         nonlocal cred_read_failed
@@ -1061,9 +1075,11 @@ def _sanitize_prompt_at_paths(
                     if os.path.lexists(local_cand):
                         if not path_is_under(local_cand, session_dir):
                             return "[blocked-path]" + trailing_punct
-                        st = os.lstat(local_cand)
-                        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
-                            return "[blocked-path]" + trailing_punct
+                        real_cand = os.path.realpath(local_cand)
+                        if os.path.lexists(real_cand):
+                            st = os.lstat(real_cand)
+                            if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                                return "[blocked-path]" + trailing_punct
                 except OSError:
                     return "[blocked-path]" + trailing_punct
             return m.group(0)

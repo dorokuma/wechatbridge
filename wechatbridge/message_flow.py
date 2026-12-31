@@ -898,13 +898,13 @@ async def _process_batch_body(
                             has_text = True
                         continue
                 if kind == "video":
-                    logger.info("批量视频已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
+                    logger.info("批量视频已保存 %s (%d bytes, ext=%s)", _redact_live_key(save_path), nbytes, ext)
                     video_count += 1
                 elif kind == "image":
-                    logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
+                    logger.info("批量图片已保存 %s (%d bytes, ext=%s)", _redact_live_key(save_path), nbytes, ext)
                     image_count += 1
                 else:
-                    logger.info("批量文件已保存 %s (%d bytes)", save_path, nbytes)
+                    logger.info("批量文件已保存 %s (%d bytes)", _redact_live_key(save_path), nbytes)
                     file_count += 1
                 if composed:
                     parts.append(composed)
@@ -1613,7 +1613,11 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # ---- Case 1.6: Voice message (text transcription passthrough) ----
     elif has_voice:
         if voice_text.strip():
-            logger.info("语音转文字 from=%s: %.100s", from_user, voice_text.strip())
+            logger.info(
+                "语音转文字 from=%s: %.100s",
+                from_user,
+                redact_sensitive_text(voice_text.strip(), _get_session_dir()),
+            )
             vtext = voice_text.strip()
             # Voice transcription is a media item too (transcript, no file).
             _vitem = _fill_media_provenance(
@@ -1656,7 +1660,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 logger.debug("Skipping non-text message from %s", from_user)
             return
 
-        safe_log_text = _redact_live_key(redact_rp_api_key_command(text))
+        safe_log_text = redact_sensitive_text(redact_rp_api_key_command(text), _get_session_dir())
         logger.info("收到消息 from=%s: %.100s", from_user, safe_log_text)
 
         # Slash command interception
@@ -1824,23 +1828,23 @@ async def login_flow(client: ILinkClient) -> bool:
         _cfg.qrcode_png_path,
     )
 
-    # Render ASCII QR code for terminal scanning
     try:
-        import qrcode as qrcode_lib
+        # Render ASCII QR code for terminal scanning
+        try:
+            import qrcode as qrcode_lib
 
-        qr = qrcode_lib.QRCode(border=1)
-        qr.add_data(qrcode_url)
-        qr.make(fit=True)
-        buf = StringIO()
-        qr.print_ascii(out=buf)
-        ascii_art = buf.getvalue()
-        logger.info("ASCII 二维码:\n%s", ascii_art)
-    except Exception as e:
-        logger.debug("无法渲染 ASCII 二维码: %s", e)
+            qr = qrcode_lib.QRCode(border=1)
+            qr.add_data(qrcode_url)
+            qr.make(fit=True)
+            buf = StringIO()
+            qr.print_ascii(out=buf)
+            ascii_art = buf.getvalue()
+            logger.info("ASCII 二维码:\n%s", ascii_art)
+        except Exception as e:
+            logger.debug("无法渲染 ASCII 二维码: %s", e)
 
-    logger.info("等待扫码...（超时 %d 秒）", _cfg.qrcode_poll_timeout)
+        logger.info("等待扫码...（超时 %d 秒）", _cfg.qrcode_poll_timeout)
 
-    try:
         bot_token, baseurl = await client.poll_qrcode_status(
             qrcode_str,
             timeout=_cfg.qrcode_poll_timeout,
@@ -1850,19 +1854,15 @@ async def login_flow(client: ILinkClient) -> bool:
         client.state.bound_at = int(time.time())
         client.state.save()
         logger.info("绑定成功！bot_token 已持久化")
-        # 登录成功后清理二维码临时文件，避免遗留可复用的登录 URL / 图片
-        for stale_path in (_cfg.qrcode_png_path, _cfg.qrcode_url_path):
-            try:
-                os.remove(stale_path)
-            except OSError:
-                pass
         return True
     except TimeoutError:
         logger.error("扫码超时，退出")
+        return False
+    finally:
+        # 无论成功、超时、取消还是异常，均清理二维码临时文件，避免遗留可复用的登录 URL / 图片
         for stale_path in (_cfg.qrcode_png_path, _cfg.qrcode_url_path):
             try:
                 os.remove(stale_path)
             except OSError:
                 pass
-        return False
 

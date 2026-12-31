@@ -160,7 +160,7 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                 continue
             file_size = st.st_size
             if file_size == 0:
-                logger.warning("Artifact is empty (0 bytes), skipping: %s", art_path)
+                logger.warning("Artifact is empty (0 bytes), skipping: %s", _redact_live_key(art_path))
                 continue
             if file_size > cfg.max_outbound_file_bytes:
                 size_mb = file_size / (1024 * 1024)
@@ -182,17 +182,17 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                 to_user=from_user,
             )
             if send_succeeded(media_result):
-                logger.info("Artifact sent: %s -> %s", art_name, from_user)
+                logger.info("Artifact sent: %s -> %s", _redact_live_key(art_name), from_user)
             elif media_result is SendResult.TOKEN_INVALID:
                 # send_media_to_user has already queued the file in outbox for
                 # delivery on the next inbound token; do NOT append a bogus
                 # failure notice behind it.
                 logger.info(
                     "Artifact deferred to outbox (context_token invalid): %s -> %s",
-                    art_name, from_user,
+                    _redact_live_key(art_name), from_user,
                 )
             else:
-                logger.warning("Failed to send artifact: %s", art_name)
+                logger.warning("Failed to send artifact: %s", _redact_live_key(art_name))
                 await _notify_failure(art_name, "send_failed", queue_on_failure=False)
         except Exception as e:
             logger.exception(
@@ -203,4 +203,4 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
             try:
                 await _notify_failure(art_name, "error")
             except Exception:
-                logger.exception("Failed to notify user about artifact error: %s", art_name)
+                logger.exception("Failed to notify user about artifact error: %s", _redact_live_key(art_name))

@@ -660,7 +660,7 @@ async def disable_rp_mode(session_dir: str) -> dict:
     finally:
         try:
             await ensure_tavern_runtime_async(session_dir, False)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, BridgeLockError) as exc:
             logger.warning("Tavern runtime cleanup failed: %s", _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
             reply = {"ok": False, "code": "BRIDGE_ERROR"}
         clear_initialized(session_dir, backend="agy")
@@ -808,7 +808,7 @@ async def _handle_rp_engine_cmd(raw_val: str, session_dir: str) -> str:
             else:
                 try:
                     await ensure_tavern_runtime_async(session_dir, True)
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, BridgeLockError) as exc:
                     logger.warning("Tavern runtime mount failed: %s", _sanitize_error_snippet(str(exc)))
                     note = "\n- 提示：酒馆运行环境挂载未完成，请检查插件配置。"
         return _card_ok("RP 引擎已切换", f"- 引擎：`{current}` → `agy`{note}")
@@ -939,7 +939,7 @@ async def handle_rp_command(args: str, session_dir: str) -> str:
             "常用指令：`/cards` · `/slots` · `/mvu` · `/last` · `/rollback [步数]` · `/retry [新内容]` · `/format` · `/rp api status`"
         )
         return _card_ok("酒馆 RP 已开启", detail)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, BridgeLockError) as exc:
         logger.warning("Tavern RP enable failed: %s", _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
         return format_error("酒馆 RP", _FAILURE)
 
