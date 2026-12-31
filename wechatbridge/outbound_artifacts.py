@@ -123,7 +123,7 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                         ok_root = True
                         break
                 if not ok_root:
-                    logger.debug("skip non-allowed artifact: %s", art_path)
+                    logger.debug("skip non-allowed artifact: %s", _redact_live_key(art_path))
                     await _notify_failure(art_name, "skipped")
                     continue
             real_path = os.path.realpath(art_path)
@@ -140,13 +140,13 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
             except OSError:
                 st = None
             if st is None or not stat.S_ISREG(st.st_mode):
-                logger.warning("Artifact not found: %s", art_path)
+                logger.warning("Artifact not found: %s", _redact_live_key(art_path))
                 await _notify_failure(art_name, "not_found")
                 continue
             if st.st_nlink > 1:
                 logger.warning(
                     "Blocked hardlinked artifact (st_nlink=%d): %s",
-                    st.st_nlink, real_path,
+                    st.st_nlink, _redact_live_key(real_path),
                 )
                 await _notify_failure(art_name, "skipped")
                 continue
@@ -160,13 +160,13 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                 continue
             file_size = st.st_size
             if file_size == 0:
-                logger.warning("Artifact is empty (0 bytes), skipping: %s", art_path)
+                logger.warning("Artifact is empty (0 bytes), skipping: %s", _redact_live_key(art_path))
                 continue
             if file_size > cfg.max_outbound_file_bytes:
                 size_mb = file_size / (1024 * 1024)
                 logger.info(
                     "Artifact too large (%.1f MB), kept on server: %s",
-                    size_mb, art_path,
+                    size_mb, _redact_live_key(art_path),
                 )
                 await send_to_user(
                     client,
@@ -182,21 +182,25 @@ async def send_artifacts_back(client, from_user, context_token, artifacts) -> No
                 to_user=from_user,
             )
             if send_succeeded(media_result):
-                logger.info("Artifact sent: %s -> %s", art_name, from_user)
+                logger.info("Artifact sent: %s -> %s", _redact_live_key(art_name), from_user)
             elif media_result is SendResult.TOKEN_INVALID:
                 # send_media_to_user has already queued the file in outbox for
                 # delivery on the next inbound token; do NOT append a bogus
                 # failure notice behind it.
                 logger.info(
                     "Artifact deferred to outbox (context_token invalid): %s -> %s",
-                    art_name, from_user,
+                    _redact_live_key(art_name), from_user,
                 )
             else:
-                logger.warning("Failed to send artifact: %s", art_name)
+                logger.warning("Failed to send artifact: %s", _redact_live_key(art_name))
                 await _notify_failure(art_name, "send_failed", queue_on_failure=False)
         except Exception as e:
-            logger.exception("Error sending artifact %s: %s", art_name, e)
+            logger.exception(
+                "Error sending artifact %s: %s",
+                _redact_live_key(art_name),
+                _redact_live_key(str(e)),
+            )
             try:
                 await _notify_failure(art_name, "error")
             except Exception:
-                logger.exception("Failed to notify user about artifact error: %s", art_name)
+                logger.exception("Failed to notify user about artifact error: %s", _redact_live_key(art_name))

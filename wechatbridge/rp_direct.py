@@ -8,6 +8,7 @@ Never embeds API keys in URL queries, logs, or user-facing error cards.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import re
@@ -129,12 +130,21 @@ def validate_api_url(url: str) -> str:
         raise ValueError("禁止在 URL 中内嵌用户名或密码凭据，请改用 `/rp api key` 配置。")
     if parsed.query or parsed.fragment:
         raise ValueError("URL 不应包含查询参数或锚点（API Key 会通过请求头安全发送）。")
+    if parsed.scheme.lower() == "http" and not _is_loopback_url(raw):
+        raise ValueError("非回环地址必须使用 https://，禁止以明文 http:// 发送 API Key。")
     return raw.rstrip("/")
 
 
 def _is_loopback_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").strip().lower()
-    return host in ("localhost", "::1") or host.startswith("127.")
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def normalize_openai_completions_url(base_url: str) -> str:

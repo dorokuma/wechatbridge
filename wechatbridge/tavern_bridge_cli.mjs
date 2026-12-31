@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Local JSON protocol. Tavern supplies the parser/storage/formatter; no network here.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
+import { types } from 'node:util';
 
 // Reserve stdout exclusively for the final single-line JSON protocol reply.
 const writeStdout = line => process.stdout.write(line + '\n');
@@ -3022,10 +3024,15 @@ function loadActiveSpreset(baseDataDir, presetId) {
   }
 }
 
+function isUnsafeSpresetJsEnabled() {
+  return process.env.WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS === '1';
+}
+
 function createSpresetVmContext({ chatId = 'default', chat = [], chatMetadata = {}, substituteParams } = {}) {
   const vmCtx = vm.createContext(Object.create(null), {
     name: 'spreset-sandbox',
     codeGeneration: { strings: false, wasm: false },
+    microtaskMode: 'afterEvaluate',
   });
   const initPayload = {
     chatId: String(chatId || 'default'),
@@ -3037,10 +3044,11 @@ function createSpresetVmContext({ chatId = 'default', chat = [], chatMetadata = 
   vmCtx.__spresetInitJson = JSON.stringify(initPayload);
   if (typeof substituteParams === 'function') {
     const hostSub = s => {
+      if (typeof s !== 'string') return '';
       try {
-        return String(substituteParams(String(s ?? '')) ?? '');
+        return String(substituteParams(s) ?? '');
       } catch {
-        return String(s ?? '');
+        return s;
       }
     };
     Object.setPrototypeOf(hostSub, null);
@@ -3139,49 +3147,147 @@ function createSpresetVmContext({ chatId = 'default', chat = [], chatMetadata = 
   return vmCtx;
 }
 
-async function runSpresetAsyncWithTimeout(valueOrPromise, timeoutMs = SPRESET_VM_TIMEOUT_MS) {
-  let timer = null;
-  try {
-    return await Promise.race([
-      Promise.resolve(valueOrPromise),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('SPRESET_VM_TIMEOUT')), timeoutMs);
-        if (typeof timer.unref === 'function') timer.unref();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
+function safeVmErrorMessage(err) {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object' && !types.isProxy(err) && types.isNativeError(err)) {
+    const desc = Object.getOwnPropertyDescriptor(err, 'message');
+    if (desc && 'value' in desc && typeof desc.value === 'string') {
+      return desc.value;
+    }
   }
+  return 'SPRESET_SCRIPT_ERROR';
 }
 
-async function invokeSpresetScript(scriptSource, inputArg, vmOpts, filename) {
-  const src = String(scriptSource || '').trim().replace(/;+\s*$/, '');
-  if (!src) return { ok: false, error: 'EMPTY_SCRIPT' };
-  const vmCtx = createSpresetVmContext(vmOpts);
-  vmCtx.__spresetInputJson = JSON.stringify(inputArg);
+function captureSpresetIntrinsics(vmCtx) {
+  return vm.runInContext(
+    '({ jsonStringify: JSON.stringify, jsonParse: JSON.parse, typeError: TypeError, error: Error })',
+    vmCtx,
+    { filename: 'spreset-capture.js', timeout: SPRESET_VM_TIMEOUT_MS, breakOnSigint: true }
+  );
+}
+
+function runSpresetStage2(vmCtx, intrinsics, targetFn, inputJson, filename, requireObject) {
+  const suffix = crypto.randomBytes(8).toString('hex');
+  const kFn = `__spresetS2Fn_${suffix}`;
+  const kInputJson = `__spresetS2InputJson_${suffix}`;
+  const kJsonStringify = `__spresetS2JsonStringify_${suffix}`;
+  const kJsonParse = `__spresetS2JsonParse_${suffix}`;
+  const kTypeError = `__spresetS2TypeError_${suffix}`;
+  const kError = `__spresetS2Error_${suffix}`;
+  const kRequireObject = `__spresetS2RequireObject_${suffix}`;
+  const props = {
+    [kFn]: targetFn,
+    [kInputJson]: inputJson,
+    [kJsonStringify]: intrinsics.jsonStringify,
+    [kJsonParse]: intrinsics.jsonParse,
+    [kTypeError]: intrinsics.typeError,
+    [kError]: intrinsics.error,
+    [kRequireObject]: requireObject ? '1' : '0',
+  };
+  const keys = Object.keys(props);
   try {
-    const runnerCode = `(function() {
-      const __input = JSON.parse(globalThis.__spresetInputJson);
-      delete globalThis.__spresetInputJson;
-      const __fn = (\n${src}\n);
-      if (typeof __fn !== 'function') throw new TypeError('SPreset script did not evaluate to a function');
-      return __fn(__input);
-    })()`;
-    const rawResult = vm.runInContext(runnerCode, vmCtx, {
+    for (const k of keys) {
+      Object.defineProperty(vmCtx, k, {
+        value: props[k],
+        writable: false,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+    const stage2Code = `(function(__g) {
+      const __fn = __g[${JSON.stringify(kFn)}];
+      const __inputJson = __g[${JSON.stringify(kInputJson)}];
+      const __jsonStringify = __g[${JSON.stringify(kJsonStringify)}];
+      const __jsonParse = __g[${JSON.stringify(kJsonParse)}];
+      const __TypeError = __g[${JSON.stringify(kTypeError)}];
+      const __Error = __g[${JSON.stringify(kError)}];
+      const __reqObj = __g[${JSON.stringify(kRequireObject)}] === '1';
+      delete __g[${JSON.stringify(kFn)}];
+      delete __g[${JSON.stringify(kInputJson)}];
+      delete __g[${JSON.stringify(kJsonStringify)}];
+      delete __g[${JSON.stringify(kJsonParse)}];
+      delete __g[${JSON.stringify(kTypeError)}];
+      delete __g[${JSON.stringify(kError)}];
+      delete __g[${JSON.stringify(kRequireObject)}];
+      try {
+        if (typeof __fn !== 'function') {
+          return 'E:SPreset script did not evaluate to a function';
+        }
+        const __res = __inputJson === undefined ? __fn() : __fn(__jsonParse(__inputJson));
+        if (__res === undefined) return 'U';
+        if (typeof __res === 'function') return 'E:SPRESET_FUNCTION_RETURN_FORBIDDEN';
+        if (__res !== null && typeof __res === 'object' && typeof __res.then === 'function') {
+          return 'E:SPRESET_THENABLE_FORBIDDEN';
+        }
+        if (__reqObj && (!__res || typeof __res !== 'object')) return 'U';
+        const __out = __jsonStringify(__res);
+        if (__out === undefined) return 'U';
+        if (typeof __out !== 'string') return 'E:SPRESET_INVALID_OUTPUT';
+        return 'O:' + __out;
+      } catch (e) {
+        if (typeof e === 'string') return 'E:' + e;
+        try {
+          if ((e instanceof __TypeError || e instanceof __Error) && typeof e.message === 'string') {
+            return 'E:' + e.message;
+          }
+        } catch { /* ignore hostile error getter */ }
+        return 'E:SPRESET_SCRIPT_ERROR';
+      }
+    })(this)`;
+    const tagged = vm.runInContext(stage2Code, vmCtx, {
       filename,
       timeout: SPRESET_VM_TIMEOUT_MS,
       breakOnSigint: true,
     });
-    const resolved = await runSpresetAsyncWithTimeout(rawResult, SPRESET_VM_TIMEOUT_MS);
-    if (resolved === undefined) return { ok: true, value: undefined };
-    const outJson = JSON.stringify(resolved);
-    if (typeof outJson === 'string' && outJson.length > SPRESET_MAX_OUTPUT_CHARS) {
-      throw new Error('SPRESET_OUTPUT_TOO_LARGE');
+    if (typeof tagged !== 'string') {
+      throw new Error('SPRESET_INVALID_OUTPUT');
     }
-    return { ok: true, value: outJson !== undefined ? JSON.parse(outJson) : undefined };
+    if (tagged === 'U') return undefined;
+    if (tagged.startsWith('E:')) {
+      throw new Error(tagged.slice(2) || 'SPRESET_SCRIPT_ERROR');
+    }
+    if (tagged.startsWith('O:')) {
+      return tagged.slice(2);
+    }
+    throw new Error('SPRESET_INVALID_OUTPUT');
   } finally {
-    delete vmCtx.__spresetInputJson;
+    for (const k of keys) {
+      try { delete vmCtx[k]; } catch { /* ignore */ }
+    }
   }
+}
+
+async function invokeSpresetScript(scriptSource, inputArg, vmOpts, filename) {
+  if (!isUnsafeSpresetJsEnabled()) {
+    console.error('[tavern-bridge-cli] SPreset JS disabled (set WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS=1 to enable):', filename);
+    return { ok: false, skipped: true, error: 'SPRESET_JS_DISABLED' };
+  }
+  const src = String(scriptSource || '').trim().replace(/;+\s*$/, '');
+  if (!src) return { ok: false, error: 'EMPTY_SCRIPT' };
+  const vmCtx = createSpresetVmContext(vmOpts);
+  const intrinsics = captureSpresetIntrinsics(vmCtx);
+  const inputJson = JSON.stringify(inputArg);
+  let userFn;
+  try {
+    // Stage 1: evaluate user source strictly alone — no validation logic in the same expression.
+    userFn = vm.runInContext(`(\n${src}\n)`, vmCtx, {
+      filename,
+      timeout: SPRESET_VM_TIMEOUT_MS,
+      breakOnSigint: true,
+    });
+  } catch (err) {
+    throw new Error(safeVmErrorMessage(err));
+  }
+  // Stage 2: fixed read-only invocation/validation/JSON serialization using pre-captured intrinsics.
+  const outJson = runSpresetStage2(vmCtx, intrinsics, userFn, inputJson, `${filename}:verify`, false);
+  if (outJson === undefined) return { ok: true, value: undefined };
+  if (typeof outJson !== 'string') {
+    throw new Error('SPRESET_INVALID_OUTPUT');
+  }
+  if (outJson.length > SPRESET_MAX_OUTPUT_CHARS) {
+    throw new Error('SPRESET_OUTPUT_TOO_LARGE');
+  }
+  return { ok: true, value: JSON.parse(outJson) };
 }
 
 function collectSpresetPromptRegexScripts(spreset, existingScripts = []) {
@@ -3226,24 +3332,30 @@ function resolveSpresetTools(spreset, vmOpts) {
     if (!entry || typeof entry !== 'object' || entry.enabled === false) continue;
     let def = null;
     if (typeof entry.code === 'string' && entry.code.trim()) {
+      if (!isUnsafeSpresetJsEnabled()) {
+        console.error('[tavern-bridge-cli] SPreset ToolBinding code skipped (set WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS=1 to enable)');
+        continue;
+      }
       try {
         const vmCtx = createSpresetVmContext(vmOpts);
-        const toolCode = `(function() {\n${entry.code}\n})()`;
-        const evaluated = vm.runInContext(toolCode, vmCtx, {
+        const intrinsics = captureSpresetIntrinsics(vmCtx);
+        // Stage 1: define tool factory function in isolation (no validation or serialization in same script).
+        const toolFn = vm.runInContext(`(\nfunction() {\n${entry.code}\n}\n)`, vmCtx, {
           filename: 'spreset-tool-binding.js',
           timeout: SPRESET_VM_TIMEOUT_MS,
           breakOnSigint: true,
         });
-        if (evaluated && typeof evaluated === 'object') {
-          const outJson = JSON.stringify(evaluated);
-          if (typeof outJson === 'string' && outJson.length <= SPRESET_MAX_OUTPUT_CHARS) {
+        // Stage 2: invoke and validate in a fixed read-only script using pre-captured intrinsics.
+        const outJson = runSpresetStage2(vmCtx, intrinsics, toolFn, undefined, 'spreset-tool-binding.js:verify', true);
+        if (typeof outJson === 'string') {
+          if (outJson.length <= SPRESET_MAX_OUTPUT_CHARS) {
             def = JSON.parse(outJson);
           } else {
             console.error('[tavern-bridge-cli] SPreset ToolBinding output exceeds size limit, ignoring');
           }
         }
       } catch (err) {
-        console.error('[tavern-bridge-cli] SPreset ToolBinding eval error:', err instanceof Error ? err.message : String(err));
+        console.error('[tavern-bridge-cli] SPreset ToolBinding eval error:', safeVmErrorMessage(err));
       }
     } else if (entry.form && typeof entry.form === 'object' && typeof entry.form.name === 'string') {
       const properties = {};
@@ -3873,7 +3985,10 @@ async function assembleDirectMessages(ctx, payload) {
         const candidate = (frpRes.ok && frpRes.value && typeof frpRes.value === 'object' && !Array.isArray(frpRes.value))
           ? frpRes.value
           : null;
-        if (candidate && Array.isArray(candidate.messages)) {
+        if (frpRes.skipped && (spresetTools.length > 0 || spreset.ChatSquash?.enabled === true)) {
+          delete baseRequest.chat_completion_source;
+          requestPayload = baseRequest;
+        } else if (candidate && Array.isArray(candidate.messages)) {
           delete candidate.chat_completion_source;
           requestPayload = candidate;
           prefillText = '';

@@ -16,7 +16,7 @@ from urllib.parse import unquote
 
 from .config import config
 from . import tavern_rp
-from .security import _write_persona_atomic
+from .security import _write_persona_atomic, redact_sensitive_text
 from .runner_common import (
     MAX_ADD_DIRS,
     _sanitize_prompt_at_paths,
@@ -449,7 +449,7 @@ def ensure_gemini_dir() -> str:
     session_dir = _ensure_gemini_dir_core()
     try:
         tavern_rp.ensure_tavern_runtime(session_dir, rp_enabled=tavern_rp.is_rp_mode_active())
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, tavern_rp.BridgeLockError) as e:
         logger.warning("Tavern runtime sync skipped: %s", e)
     return session_dir
 
@@ -466,7 +466,7 @@ async def _ensure_gemini_dir_async() -> str:
         await tavern_rp.ensure_tavern_runtime_async(
             session_dir, rp_enabled=tavern_rp.is_rp_mode_active()
         )
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, tavern_rp.BridgeLockError) as e:
         logger.warning("Tavern runtime sync skipped: %s", e)
     return session_dir
 
@@ -550,7 +550,7 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
         if rp_notices:
             fallback = "\n\n".join(rp_notices) + "\n\n" + fallback
         return replace(result, text=fallback, artifacts=[])
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, tavern_rp.BridgeLockError) as e:
         logger.warning("Tavern RP turn failed (%s)", type(e).__name__)
         return RunResult(
             text=format_error("酒馆 RP", "酒馆准备未完成，请检查插件配置后重试。"),
@@ -604,7 +604,7 @@ async def _run_agy_impl(
     if rp_data_dir:
         logger.info("[AUDIT] rp_prompt_len=%d", len(prompt))
     else:
-        logger.info("[AUDIT] prompt=%.200s", prompt)
+        logger.info("[AUDIT] prompt=%.200s", redact_sensitive_text(prompt, session_dir))
     if is_dangerous(prompt):
         logger.warning("[AUDIT] dangerous keyword in prompt")
 

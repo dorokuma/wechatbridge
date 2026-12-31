@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 import logging
@@ -28,7 +29,7 @@ from . import inbound_media, tavern_rp
 from .prefs import is_rp_api_key_command, redact_rp_api_key_command
 from .config import config
 from .runner_common import get_session_dir, load_prefs
-from .security import _sanitize_prompt_at_paths
+from .security import _redact_live_key, _sanitize_prompt_at_paths, redact_sensitive_text
 from .update_check import maybe_notify_admin
 from .outbox import flush_pending_replies, remember_context_token, send_media_to_user, send_to_user
 from .outbound_artifacts import send_artifacts_back
@@ -897,13 +898,13 @@ async def _process_batch_body(
                             has_text = True
                         continue
                 if kind == "video":
-                    logger.info("批量视频已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
+                    logger.info("批量视频已保存 %s (%d bytes, ext=%s)", _redact_live_key(save_path), nbytes, ext)
                     video_count += 1
                 elif kind == "image":
-                    logger.info("批量图片已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext)
+                    logger.info("批量图片已保存 %s (%d bytes, ext=%s)", _redact_live_key(save_path), nbytes, ext)
                     image_count += 1
                 else:
-                    logger.info("批量文件已保存 %s (%d bytes)", save_path, nbytes)
+                    logger.info("批量文件已保存 %s (%d bytes)", _redact_live_key(save_path), nbytes)
                     file_count += 1
                 if composed:
                     parts.append(composed)
@@ -1278,7 +1279,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 _record_media(rec, item)
                 logger.info(
                     "图片已保存 %s (%d bytes, ext=%s)",
-                    save_path, nbytes, ext,
+                    _redact_live_key(save_path), nbytes, ext,
                 )
 
                 # Build prompt: user's caption if present, else default
@@ -1329,7 +1330,12 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     if ref_text:
                         prompt = _format_ref_prompt(ref_text, prompt)
                     full_prompt = f"{prompt} @{save_path}"
-                    logger.info("识图 from=%s: %s @%s", from_user, prompt, save_path)
+                    logger.info(
+                        "识图 from=%s: %s @%s",
+                        from_user,
+                        redact_sensitive_text(prompt, session_dir),
+                        _redact_live_key(save_path),
+                    )
                     result = await _gate_and_run(client, from_user, context_token, full_prompt)
                     if result is None:
                         return
@@ -1364,7 +1370,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 item = _fill_media_provenance(item, msg)
                 _record_media(rec, item)
                 logger.info(
-                    "文件已保存 %s (%d bytes)", save_path, nbytes,
+                    "文件已保存 %s (%d bytes)", _redact_live_key(save_path), nbytes,
                 )
 
                 raw_caption = text.strip()
@@ -1426,7 +1432,12 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                             )
                     else:
                         full_prompt = f"{prompt} @{save_path}"
-                    logger.info("文件分析 from=%s: %s @%s", from_user, prompt, save_path)
+                    logger.info(
+                        "文件分析 from=%s: %s @%s",
+                        from_user,
+                        redact_sensitive_text(prompt, session_dir),
+                        _redact_live_key(save_path),
+                    )
                     result = await _gate_and_run(client, from_user, context_token, full_prompt)
                     if result is None:
                         return
@@ -1556,7 +1567,7 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     item = _fill_media_provenance(item, msg)
                     _record_media(rec, item)
                     logger.info(
-                        "视频已保存 %s (%d bytes, ext=%s)", save_path, nbytes, ext,
+                        "视频已保存 %s (%d bytes, ext=%s)", _redact_live_key(save_path), nbytes, ext,
                     )
                 except Exception as e:
                     # ilink 细节（aes_key / CDN / 字节数等）只写日志，不直出给用户
@@ -1587,7 +1598,12 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                     if ref_text:
                         prompt = _format_ref_prompt(ref_text, prompt)
                     full_prompt = f"{prompt} @{save_path}"
-                    logger.info("视频理解 from=%s: %s @%s", from_user, prompt, save_path)
+                    logger.info(
+                        "视频理解 from=%s: %s @%s",
+                        from_user,
+                        redact_sensitive_text(prompt, session_dir),
+                        _redact_live_key(save_path),
+                    )
                     result = await _gate_and_run(client, from_user, context_token, full_prompt)
                     if result is None:
                         return
@@ -1597,7 +1613,11 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
     # ---- Case 1.6: Voice message (text transcription passthrough) ----
     elif has_voice:
         if voice_text.strip():
-            logger.info("语音转文字 from=%s: %.100s", from_user, voice_text.strip())
+            logger.info(
+                "语音转文字 from=%s: %.100s",
+                from_user,
+                redact_sensitive_text(voice_text.strip(), _get_session_dir()),
+            )
             vtext = voice_text.strip()
             # Voice transcription is a media item too (transcript, no file).
             _vitem = _fill_media_provenance(
@@ -1640,11 +1660,11 @@ async def _process_message_body_inner(client: ILinkClient, msg: dict) -> None:
                 logger.debug("Skipping non-text message from %s", from_user)
             return
 
-        safe_log_text = redact_rp_api_key_command(text)
+        safe_log_text = redact_sensitive_text(redact_rp_api_key_command(text), _get_session_dir())
         logger.info("收到消息 from=%s: %.100s", from_user, safe_log_text)
 
         # Slash command interception
-        if text.startswith("/"):
+        if text.lstrip().startswith("/"):
             logger.info("Slash command from=%s: %.200s", from_user, safe_log_text)
             # S2: the flag is set HERE — only when the message actually enters
             # the control-command branch.  A slash-prefixed caption that rode
@@ -1755,11 +1775,23 @@ async def login_flow(client: ILinkClient) -> bool:
             parent = os.path.dirname(os.path.abspath(_cfg.qrcode_png_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            im.save(_cfg.qrcode_png_path)
+            tmp_png = f"{_cfg.qrcode_png_path}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            qr_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            tmp_png_created = False
             try:
-                os.chmod(_cfg.qrcode_png_path, 0o600)
-            except OSError:
-                pass
+                pfd = os.open(tmp_png, qr_flags, 0o600)
+                tmp_png_created = True
+                with os.fdopen(pfd, "wb") as pf:
+                    im.save(pf, format="PNG")
+                os.chmod(tmp_png, 0o600)
+                os.replace(tmp_png, _cfg.qrcode_png_path)
+                tmp_png_created = False
+            finally:
+                if tmp_png_created:
+                    try:
+                        os.unlink(tmp_png)
+                    except OSError:
+                        pass
             logger.info(
                 "二维码图片已保存到 %s", _cfg.qrcode_png_path
             )
@@ -1771,9 +1803,23 @@ async def login_flow(client: ILinkClient) -> bool:
             parent = os.path.dirname(os.path.abspath(_cfg.qrcode_url_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            with open(_cfg.qrcode_url_path, "w") as f:
-                f.write(qrcode_url)
-            os.chmod(_cfg.qrcode_url_path, 0o600)
+            tmp_url = f"{_cfg.qrcode_url_path}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            qr_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            tmp_url_created = False
+            try:
+                ufd = os.open(tmp_url, qr_flags, 0o600)
+                tmp_url_created = True
+                with os.fdopen(ufd, "w", encoding="utf-8") as f:
+                    f.write(qrcode_url)
+                os.chmod(tmp_url, 0o600)
+                os.replace(tmp_url, _cfg.qrcode_url_path)
+                tmp_url_created = False
+            finally:
+                if tmp_url_created:
+                    try:
+                        os.unlink(tmp_url)
+                    except OSError:
+                        pass
         except Exception as e:
             logger.warning("写入二维码 URL 文件失败: %s", e)
 
@@ -1782,23 +1828,23 @@ async def login_flow(client: ILinkClient) -> bool:
         _cfg.qrcode_png_path,
     )
 
-    # Render ASCII QR code for terminal scanning
     try:
-        import qrcode as qrcode_lib
+        # Render ASCII QR code for terminal scanning
+        try:
+            import qrcode as qrcode_lib
 
-        qr = qrcode_lib.QRCode(border=1)
-        qr.add_data(qrcode_url)
-        qr.make(fit=True)
-        buf = StringIO()
-        qr.print_ascii(out=buf)
-        ascii_art = buf.getvalue()
-        logger.info("ASCII 二维码:\n%s", ascii_art)
-    except Exception as e:
-        logger.debug("无法渲染 ASCII 二维码: %s", e)
+            qr = qrcode_lib.QRCode(border=1)
+            qr.add_data(qrcode_url)
+            qr.make(fit=True)
+            buf = StringIO()
+            qr.print_ascii(out=buf)
+            ascii_art = buf.getvalue()
+            logger.info("ASCII 二维码:\n%s", ascii_art)
+        except Exception as e:
+            logger.debug("无法渲染 ASCII 二维码: %s", e)
 
-    logger.info("等待扫码...（超时 %d 秒）", _cfg.qrcode_poll_timeout)
+        logger.info("等待扫码...（超时 %d 秒）", _cfg.qrcode_poll_timeout)
 
-    try:
         bot_token, baseurl = await client.poll_qrcode_status(
             qrcode_str,
             timeout=_cfg.qrcode_poll_timeout,
@@ -1808,14 +1854,15 @@ async def login_flow(client: ILinkClient) -> bool:
         client.state.bound_at = int(time.time())
         client.state.save()
         logger.info("绑定成功！bot_token 已持久化")
-        # 登录成功后清理二维码临时文件，避免遗留可复用的登录 URL / 图片
+        return True
+    except TimeoutError:
+        logger.error("扫码超时，退出")
+        return False
+    finally:
+        # 无论成功、超时、取消还是异常，均清理二维码临时文件，避免遗留可复用的登录 URL / 图片
         for stale_path in (_cfg.qrcode_png_path, _cfg.qrcode_url_path):
             try:
                 os.remove(stale_path)
             except OSError:
                 pass
-        return True
-    except TimeoutError:
-        logger.error("扫码超时，退出")
-        return False
 

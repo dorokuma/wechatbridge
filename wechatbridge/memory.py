@@ -255,7 +255,13 @@ def _post_run_hook(rec: TurnRecord) -> None:
     status_s = getattr(status, "value", str(status)) if status is not None else ""
     continued = bool(getattr(res, "continued", False))
     send_ok = rec.send_ok
-    artifacts = json.dumps(getattr(res, "artifacts", []) or [], ensure_ascii=False)
+    artifacts = json.dumps(
+        [
+            security.redact_sensitive_text(str(a), session_dir)
+            for a in (getattr(res, "artifacts", []) or [])
+        ],
+        ensure_ascii=False,
+    )
 
     payload = {
         "epoch": None, "ts": _now(), "user_text": user_text,

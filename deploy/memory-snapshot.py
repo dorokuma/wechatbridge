@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -46,8 +47,9 @@ def snapshot_one(db_path: str) -> bool:
         return False
     out_path = db_path + ".snapshot"
     directory = os.path.dirname(db_path)
-    fd, tmp_path = tempfile.mkstemp(prefix=".memory.db.snapshot.tmp.", dir=directory)
-    os.close(fd)
+    tmpdir = tempfile.mkdtemp(prefix=".memory.db.snapshot.tmp.", dir=directory)
+    os.chmod(tmpdir, 0o700)
+    tmp_path = os.path.join(tmpdir, "memory.db.snapshot")
     try:
         # Plain connect (matches memory_store.create_snapshot): a URI with an
         # unescaped path breaks on '?'/'#'/spaces, and a read-only connection
@@ -55,9 +57,6 @@ def snapshot_one(db_path: str) -> bool:
         # state consistently without modifying the source.
         src = sqlite3.connect(db_path, timeout=30.0)
         try:
-            # VACUUM INTO cannot target an existing file; the temp file from
-            # mkstemp exists, so remove it first and let VACUUM INTO create it.
-            os.unlink(tmp_path)
             src.execute("VACUUM INTO ?", (tmp_path,))
         finally:
             src.close()
@@ -73,11 +72,7 @@ def snapshot_one(db_path: str) -> bool:
         os.replace(tmp_path, out_path)
         return True
     finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

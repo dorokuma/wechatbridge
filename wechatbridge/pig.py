@@ -1030,7 +1030,7 @@ async def run_pig(prompt: str, timeout: int = None) -> RunResult:
             "No API key found for magpie", backend="pig"
         )
 
-    logger.info("[AUDIT] prompt=%.200s", prompt)
+    logger.info("[AUDIT] prompt=%.200s", redact_sensitive_text(prompt, session_dir))
     if is_dangerous(prompt):
         logger.warning("[AUDIT] dangerous keyword in prompt")
 

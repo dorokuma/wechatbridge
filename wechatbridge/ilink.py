@@ -13,6 +13,7 @@ import hashlib
 import mimetypes
 import os
 import random
+import secrets
 import stat
 import time
 import uuid
@@ -24,6 +25,7 @@ import httpx
 from .config import config
 from .formatting import split_message_chunks
 from .ref_index import record_ref_message
+from .security import _redact_live_key
 
 logger = logging.getLogger("ilink")
 
@@ -136,6 +138,50 @@ def _media_log_host(url: str) -> str:
         return (urlparse(url).hostname or "?").lower()
     except Exception:
         return "?"
+
+
+def _safe_log_url(url: str) -> str:
+    """Return scheme://host[:port]/path with query, fragment, and userinfo stripped."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "?"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port else ""
+        scheme = parsed.scheme or "https"
+        return f"{scheme}://{host}{port}{parsed.path or ''}"
+    except Exception:
+        return "https://invalid/"
+
+
+def _sanitize_httpx_http_error(err: httpx.HTTPStatusError, fallback_url: str) -> httpx.HTTPStatusError:
+    """Build a same-type HTTPStatusError without query/userinfo on request or response."""
+    orig_req = err.request
+    method = orig_req.method if orig_req is not None else "POST"
+    raw_url = str(orig_req.url) if orig_req is not None else fallback_url
+    safe_url = _safe_log_url(raw_url)
+    safe_req = httpx.Request(method, safe_url)
+    status_code = err.response.status_code if err.response is not None else 500
+    safe_resp = httpx.Response(status_code, request=safe_req)
+    return httpx.HTTPStatusError(
+        f"HTTP {status_code} for {safe_url}",
+        request=safe_req,
+        response=safe_resp,
+    )
+
+
+def _sanitize_httpx_request_error(err: httpx.RequestError, fallback_url: str) -> httpx.RequestError:
+    """Build a same-type RequestError without query/userinfo on the request."""
+    orig_req = getattr(err, "_request", None)
+    method = orig_req.method if orig_req is not None else "POST"
+    raw_url = str(orig_req.url) if orig_req is not None else fallback_url
+    safe_url = _safe_log_url(raw_url)
+    safe_req = httpx.Request(method, safe_url)
+    msg = f"{type(err).__name__} for {safe_url}"
+    try:
+        return type(err)(msg, request=safe_req)
+    except TypeError:
+        return httpx.RequestError(msg, request=safe_req)
 
 
 def _is_allowed_media_url(url: str) -> bool:
@@ -363,24 +409,36 @@ def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
     """
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     try:
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, open_flags)
+    except OSError as e:
+        logger.error("Cannot read file %s: %s", _redact_live_key(path), _redact_live_key(str(e)))
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            safe_path = _redact_live_key(path)
+            logger.warning("Refusing non-regular file in send_media: %s", safe_path)
+            os.close(fd)
+            fd = -1
+            raise ValueError(f"Refusing non-regular file in send_media: {safe_path}")
         with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                logger.warning("Refusing non-regular file in send_media: %s", path)
-                return None
+            fd = -1
             if st.st_nlink > 1:
                 logger.warning(
                     "Refusing hard-linked file in send_media (nlink=%d): %s",
-                    st.st_nlink, path,
+                    st.st_nlink, _redact_live_key(path),
                 )
                 return None
             if st.st_size > max_out:
                 logger.warning(
                     "Refusing oversized file in send_media (%d > %d): %s",
-                    st.st_size, max_out, path,
+                    st.st_size, max_out, _redact_live_key(path),
                 )
                 return None
             md5 = hashlib.md5()
@@ -399,7 +457,8 @@ def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
                     total += n
                     if total > max_out:
                         logger.warning(
-                            "File grew beyond max_outbound_file_bytes during read: %s", path
+                            "File grew beyond max_outbound_file_bytes during read: %s",
+                            _redact_live_key(path),
                         )
                         return None
                     block = rem + read_buf[:n]
@@ -416,8 +475,14 @@ def _read_hash_and_encrypt_media(path: str, max_out: int, aes_key: bytes):
             ct_chunks.append(encryptor.finalize())
             return total, md5.hexdigest(), b"".join(ct_chunks)
     except OSError as e:
-        logger.error("Cannot read file %s: %s", path, e)
+        logger.error("Cannot read file %s: %s", _redact_live_key(path), _redact_live_key(str(e)))
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _aes_padded_size(rawsize: int) -> int:
@@ -501,12 +566,24 @@ class ILinkState:
                     os.chmod(parent, 0o700)
                 except OSError:
                     pass
-            # tmp + os.replace 原子写，避免崩溃留下半截 state 文件
-            tmp_path = self.path + ".tmp"
-            with open(tmp_path, "w") as f:
-                json.dump(data, f)
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.path)
+            # tmp + os.replace 原子写，随机后缀 + O_CREAT|O_EXCL|O_NOFOLLOW + 0600，避免默认 umask 窗口和失败残留
+            tmp_path = f"{self.path}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            tmp_created = False
+            try:
+                fd = os.open(tmp_path, open_flags, 0o600)
+                tmp_created = True
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, self.path)
+                tmp_created = False
+            finally:
+                if tmp_created:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
         except OSError as e:
             logger.error("Failed to save iLink state: %s", e)
 
@@ -532,7 +609,7 @@ class ILinkClient:
     def __init__(self):
         self.http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0),
-            follow_redirects=True,
+            follow_redirects=False,
         )
         self.state = ILinkState()
         self._last_media_caption_sent: bool = False
@@ -721,20 +798,29 @@ class ILinkClient:
             upload_full_url = str(data.get("upload_full_url", "") or "")
             if not upload_param and not upload_full_url:
                 logger.warning(
-                    "getUploadUrl returned neither upload_param nor upload_full_url: %s",
-                    data,
+                    "getUploadUrl returned neither upload_param nor upload_full_url (keys=%s)",
+                    sorted(data.keys()) if isinstance(data, dict) else type(data).__name__,
                 )
             logger.debug(
-                "getUploadUrl success: upload_param=%.80s upload_full_url=%.200s",
-                upload_param, upload_full_url,
+                "getUploadUrl success: has_upload_param=%s upload_full_url_host=%s",
+                bool(upload_param),
+                _media_log_host(upload_full_url) if upload_full_url else "",
             )
             return upload_param, upload_full_url
         except httpx.HTTPStatusError as e:
-            logger.error("HTTP error in get_upload_url: %s", e)
-            raise
+            logger.error(
+                "HTTP error in get_upload_url: status=%s host=%s",
+                e.response.status_code,
+                _media_log_host(url),
+            )
+            raise _sanitize_httpx_http_error(e, url) from None
         except httpx.RequestError as e:
-            logger.error("Network error in get_upload_url: %s", e)
-            raise
+            logger.error(
+                "Network error in get_upload_url: type=%s host=%s",
+                type(e).__name__,
+                _media_log_host(url),
+            )
+            raise _sanitize_httpx_request_error(e, url) from None
 
     async def upload_ciphertext(self, upload_url: str, ciphertext: bytes) -> str:
         """Upload encrypted media bytes to the CDN via POST.
@@ -769,12 +855,23 @@ class ILinkClient:
                 len(ciphertext), elapsed, len(encrypted_param),
             )
             return encrypted_param
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as e:
             logger.error("CDN upload timed out after %ss", config.cdn_upload_timeout)
-            raise
+            raise _sanitize_httpx_request_error(e, upload_url) from None
         except httpx.HTTPStatusError as e:
-            logger.error("CDN upload HTTP %s: %s", e.response.status_code, e)
-            raise
+            logger.error(
+                "CDN upload HTTP %s: host=%s",
+                e.response.status_code,
+                _media_log_host(upload_url),
+            )
+            raise _sanitize_httpx_http_error(e, upload_url) from None
+        except httpx.RequestError as e:
+            logger.error(
+                "CDN upload network error: type=%s host=%s",
+                type(e).__name__,
+                _media_log_host(upload_url),
+            )
+            raise _sanitize_httpx_request_error(e, upload_url) from None
 
     async def send_media(
         self,
@@ -802,15 +899,18 @@ class ILinkClient:
         Reference: hermes weixin.py _send_media ~L2110-2170
         """
         self._last_media_caption_sent = False
-        logger.info("send_media: %s for user %s", path, to_user_id)
+        logger.info("send_media: %s for user %s", _redact_live_key(path), to_user_id)
         max_out = max(int(config.max_outbound_file_bytes), 1)
         aes_key = os.urandom(16)
         # Streaming read + MD5 + AES run in a worker thread so disk I/O and
         # hashing never block the event loop. Returns an immutable ``bytes``
         # ciphertext (never bytearray) for httpx's fixed Content-Length path.
-        prepared = await asyncio.to_thread(
-            _read_hash_and_encrypt_media, path, max_out, aes_key
-        )
+        try:
+            prepared = await asyncio.to_thread(
+                _read_hash_and_encrypt_media, path, max_out, aes_key
+            )
+        except ValueError:
+            return SendResult.FAILED
         if prepared is None:
             return SendResult.FAILED
         rawsize, rawfilemd5, ciphertext = prepared
@@ -1179,21 +1279,21 @@ class ILinkClient:
                 url = full_url
             elif encrypt_query_param:
                 logger.warning(
-                    "CDN full_url %s 不在白名单内，回退到构造URL", full_url[:120]
+                    "CDN full_url host=%s 不在白名单内，回退到构造URL", _media_log_host(full_url)
                 )
                 url = f"{config.cdn_base_url}/download?encrypted_query_param={quote(encrypt_query_param)}"
             else:
-                raise ValueError(f"拒绝非微信 CDN 下载地址: {full_url[:120]}")
+                raise ValueError(f"拒绝非微信 CDN 下载地址: {_media_log_host(full_url)}")
         else:
             url = f"{config.cdn_base_url}/download?encrypted_query_param={quote(encrypt_query_param)}"
 
         if not _is_allowed_media_url(url):
-            raise ValueError(f"拒绝非微信 CDN 下载地址: {url[:120]}")
+            raise ValueError(f"拒绝非微信 CDN 下载地址: {_media_log_host(url)}")
 
         # Stream download with Accept-Encoding: identity, compression rejection,
         # and ONE monotonic total deadline across headers + every chunk.
         max_in = max(int(config.max_inbound_file_bytes), 1)
-        logger.info("Downloading encrypted media from CDN: %s", url[:80])
+        logger.info("Downloading encrypted media from CDN host=%s", _media_log_host(url))
         t0 = time.time()
         deadline = time.monotonic() + float(timeout)
 
@@ -1258,6 +1358,20 @@ class ILinkClient:
         except asyncio.TimeoutError:
             logger.error("媒体下载超时（%.0fs）", timeout)
             raise RuntimeError(f"媒体下载超时（{timeout:.0f}s）") from None
+        except httpx.HTTPStatusError as e:
+            logger.error(
+                "媒体下载 HTTP %s: host=%s",
+                e.response.status_code,
+                _media_log_host(url),
+            )
+            raise _sanitize_httpx_http_error(e, url) from None
+        except httpx.RequestError as e:
+            logger.error(
+                "媒体下载网络错误: type=%s host=%s",
+                type(e).__name__,
+                _media_log_host(url),
+            )
+            raise _sanitize_httpx_request_error(e, url) from None
         enc_len = len(buf)
         if enc_len > max_in:
             raise ValueError(

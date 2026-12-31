@@ -36,7 +36,7 @@ from .prefs import (
 )
 from .proc import terminate_process
 from .result import RunResult, RunStatus, coerce_run_result, resolve_facade_attr
-from .security import is_dangerous
+from .security import is_dangerous, sanitize_env
 from .workspace import get_session_dir, clear_initialized
 
 logger = logging.getLogger("wechatbridge.tavern_rp")
@@ -226,7 +226,8 @@ def _acquire_file_lock(
     if lock_path.is_symlink():
         return None
     try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), open_flags, 0o600)
     except OSError:
         return None
     deadline = time.monotonic() + max(0.0, float(timeout))
@@ -284,6 +285,18 @@ def _release_file_lock(fd: int | None) -> None:
             pass
 
 
+class BridgeLockError(RuntimeError):
+    """Raised when acquiring the Tavern bridge file lock fails on POSIX."""
+
+
+def _data_dir_absent_and_safe(data_dir: Path) -> bool:
+    return (
+        not data_dir.is_symlink()
+        and not any(parent.is_symlink() for parent in data_dir.parents)
+        and not os.path.lexists(data_dir)
+    )
+
+
 @contextlib.contextmanager
 def _bridge_file_lock(
     data_dir: Path,
@@ -293,6 +306,13 @@ def _bridge_file_lock(
     timeout: float = _FILE_LOCK_TIMEOUT_S,
 ):
     fd = _acquire_file_lock(data_dir, create=create, cancel_event=cancel_event, timeout=timeout)
+    if fcntl is not None and fd is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise BridgeLockError("tavern bridge file lock cancelled")
+        if not create and _data_dir_absent_and_safe(data_dir):
+            yield
+            return
+        raise BridgeLockError("failed to acquire tavern bridge file lock")
     try:
         yield
     finally:
@@ -379,6 +399,13 @@ def _ensure_tavern_runtime_impl(
             if not (root / "dist").is_dir() or not (root / "plugin.json").is_file():
                 raise ValueError("plugin unavailable")
             _private_dir(data)
+        elif (
+            not wrapper.is_symlink()
+            and not wrapper.exists()
+            and not (cfg_dir.exists() and cfg_file.exists())
+        ):
+            # Nothing mounted or configured to disable; avoid touching tavern_data_dir.
+            return str(data)
         with _bridge_file_lock(data, create=False, cancel_event=cancel_event):
             if cancel_event is not None and cancel_event.is_set():
                 return str(data)
@@ -488,8 +515,21 @@ async def call_tavern(
 
     async with _get_async_lock():
         try:
-            await asyncio.to_thread(_acquire_tracked_lock)
-            env = os.environ.copy()
+            lock_fd = await asyncio.to_thread(_acquire_tracked_lock)
+            if fcntl is not None and lock_fd is None:
+                allow_missing_status = command == "status" and _data_dir_absent_and_safe(data_dir)
+                if not allow_missing_status:
+                    return {
+                        "ok": False,
+                        "code": "BRIDGE_LOCK_FAILED",
+                        "message": "酒馆数据目录正在被其他操作占用，请稍后重试。",
+                    }
+            env = sanitize_env(session_dir)
+            allow_spreset_js = os.environ.get("WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS")
+            if allow_spreset_js == "1":
+                env["WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS"] = "1"
+            else:
+                env.pop("WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS", None)
             wrapper_root = Path(session_dir) / ".gemini/config/plugins/tavern-in-agy"
             if (wrapper_root / "dist").is_dir():
                 plugin_root = str(wrapper_root)
@@ -620,7 +660,7 @@ async def disable_rp_mode(session_dir: str) -> dict:
     finally:
         try:
             await ensure_tavern_runtime_async(session_dir, False)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, BridgeLockError) as exc:
             logger.warning("Tavern runtime cleanup failed: %s", _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
             reply = {"ok": False, "code": "BRIDGE_ERROR"}
         clear_initialized(session_dir, backend="agy")
@@ -768,7 +808,7 @@ async def _handle_rp_engine_cmd(raw_val: str, session_dir: str) -> str:
             else:
                 try:
                     await ensure_tavern_runtime_async(session_dir, True)
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, BridgeLockError) as exc:
                     logger.warning("Tavern runtime mount failed: %s", _sanitize_error_snippet(str(exc)))
                     note = "\n- 提示：酒馆运行环境挂载未完成，请检查插件配置。"
         return _card_ok("RP 引擎已切换", f"- 引擎：`{current}` → `agy`{note}")
@@ -899,7 +939,7 @@ async def handle_rp_command(args: str, session_dir: str) -> str:
             "常用指令：`/cards` · `/slots` · `/mvu` · `/last` · `/rollback [步数]` · `/retry [新内容]` · `/format` · `/rp api status`"
         )
         return _card_ok("酒馆 RP 已开启", detail)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, BridgeLockError) as exc:
         logger.warning("Tavern RP enable failed: %s", _sanitize_error_snippet(f"{exc.__class__.__name__}: {exc}"))
         return format_error("酒馆 RP", _FAILURE)
 

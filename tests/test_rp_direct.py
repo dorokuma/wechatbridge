@@ -1567,11 +1567,12 @@ class TestSpresetRuntime(DirectRpFixture):
         )
         self.assertTrue(imp.get("ok") and imp.get("hasSpreset"))
 
-        assembled = await tavern_rp.call_tavern(
-            "assemble-direct-messages",
-            session_dir=str(self.session),
-            stdin_payload={"userInput": "向她打招呼 <<<STRIP_ME>>>", "model": "group/alma"},
-        )
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS": "1"}, clear=False):
+            assembled = await tavern_rp.call_tavern(
+                "assemble-direct-messages",
+                session_dir=str(self.session),
+                stdin_payload={"userInput": "向她打招呼 <<<STRIP_ME>>>", "model": "group/alma"},
+            )
         self.assertTrue(assembled.get("ok"), assembled)
         self.assertTrue(assembled.get("hasSpreset"))
         self.assertEqual(assembled.get("prefillText"), "")
@@ -1752,19 +1753,20 @@ class TestSpresetRuntime(DirectRpFixture):
                 },
             }
         ]
-        committed = await tavern_rp.call_tavern(
-            "commit-direct-turn",
-            session_dir=str(self.session),
-            stdin_payload={
-                "storyKey": assembled["storyKey"],
-                "expectedTurnCount": 0,
-                "userInput": assembled["resolvedUserInput"],
-                "rawReply": "",
-                "thought": "",
-                "toolCalls": tool_calls,
-                "prefillText": "",
-            },
-        )
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS": "1"}, clear=False):
+            committed = await tavern_rp.call_tavern(
+                "commit-direct-turn",
+                session_dir=str(self.session),
+                stdin_payload={
+                    "storyKey": assembled["storyKey"],
+                    "expectedTurnCount": 0,
+                    "userInput": assembled["resolvedUserInput"],
+                    "rawReply": "",
+                    "thought": "",
+                    "toolCalls": tool_calls,
+                    "prefillText": "",
+                },
+            )
         self.assertTrue(committed.get("ok"), committed)
         bubbles = committed.get("formattedMessages") or [committed.get("formattedText", "")]
         joined = "\n".join(bubbles)
@@ -1788,19 +1790,20 @@ class TestSpresetRuntime(DirectRpFixture):
                 },
             }
         ]
-        empty_commit = await tavern_rp.call_tavern(
-            "commit-direct-turn",
-            session_dir=str(self.session),
-            stdin_payload={
-                "storyKey": assembled["storyKey"],
-                "expectedTurnCount": 1,
-                "userInput": "继续",
-                "rawReply": "",
-                "thought": "",
-                "toolCalls": only_think_calls,
-                "prefillText": "",
-            },
-        )
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS": "1"}, clear=False):
+            empty_commit = await tavern_rp.call_tavern(
+                "commit-direct-turn",
+                session_dir=str(self.session),
+                stdin_payload={
+                    "storyKey": assembled["storyKey"],
+                    "expectedTurnCount": 1,
+                    "userInput": "继续",
+                    "rawReply": "",
+                    "thought": "",
+                    "toolCalls": only_think_calls,
+                    "prefillText": "",
+                },
+            )
         self.assertFalse(empty_commit.get("ok"))
         self.assertEqual(empty_commit.get("code"), "EMPTY_REPLY")
 

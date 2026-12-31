@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from . import __version__
 from .config import config, ensure_runtime_dirs
 from .ilink import SendResult, ILinkClient, ILinkState, send_succeeded
+from .security import redact_sensitive_text
 from .runner_common import (
     KNOWN_BACKENDS,
     MAX_ADD_DIRS,
@@ -450,7 +451,11 @@ async def gate_and_run(
         )
         if rec is not None:
             rec.send_ok = send_succeeded(confirm_res)
-        logger.warning("[AUDIT] dangerous prompt pending confirmation: user=%s prompt=%.200s", from_user, prompt)
+        logger.warning(
+            "[AUDIT] dangerous prompt pending confirmation: user=%s prompt=%.200s",
+            from_user,
+            redact_sensitive_text(prompt, get_session_dir()),
+        )
         return None
     return await _run_llm_with_guard(client, from_user, context_token, prompt)
 
