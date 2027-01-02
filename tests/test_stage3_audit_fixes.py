@@ -3580,40 +3580,50 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(os.path.isfile(lock_file))
         self.assertEqual(os.stat(lock_file).st_mode & 0o777, 0o600)
 
-        # 2) Pre-lock interleaving: A reads V1(T1=2e12), pauses before lock while B
-        #    promotes V2(T2=3e12); once A acquires lock it must re-stat host_target
-        #    and skip overwriting V2.
+        # 2) Post-fast-path / pre-lock interleaving: A passes pre-lock fast-path
+        #    seeing V0(T0=1e12) < V1(T1=2e12), pauses right before acquiring flock
+        #    while B enters lock and promotes V2(T2=3e12); once A enters lock it
+        #    must re-stat host_target inside lock, detect host_newer, perform zero
+        #    writes, and atomically re-link dst_a -> host_token(V2).
+        import contextlib
+
         _seed_files()
-        a_read_dest = threading.Event()
+        a_before_lock = threading.Event()
         b_finished = threading.Event()
         wrote_payloads: list[bytes] = []
         results2: dict[str, bool] = {}
-        orig_read = agy._read_regular_agy_token
+        lock_state: dict[str, object] = {"entries": 0, "a_tid": None}
+        lock_guard = threading.Lock()
+        orig_lock = agy._agy_host_auth_lock
 
-        def _probe_read(path: str, *, validate: bool = False):
-            res = orig_read(path, validate=validate)
-            if path == dst_a and not a_read_dest.is_set():
-                a_read_dest.set()
+        @contextlib.contextmanager
+        def _probe_lock(target_dir: str, *args, **kwargs):
+            if threading.get_ident() == lock_state["a_tid"] and not a_before_lock.is_set():
+                a_before_lock.set()
                 b_finished.wait(timeout=2.0)
-            return res
+            with orig_lock(target_dir, *args, **kwargs):
+                with lock_guard:
+                    lock_state["entries"] = int(lock_state["entries"]) + 1
+                yield
 
         def _record_write(payload: bytes, dst: str, *, source_stat=None) -> bool:
             wrote_payloads.append(payload)
             return orig_write(payload, dst, source_stat=source_stat)
 
-        t_a2 = threading.Thread(
-            target=lambda: results2.__setitem__("a", agy._promote_session_agy_auth(dir_a)),
-            daemon=True,
-        )
-        t_b2 = threading.Thread(
-            target=lambda: results2.__setitem__("b", agy._promote_session_agy_auth(dir_b)),
-            daemon=True,
-        )
-        with mock.patch.object(agy, "_read_regular_agy_token", side_effect=_probe_read), \
+        def _run_a2():
+            lock_state["a_tid"] = threading.get_ident()
+            results2["a"] = agy._promote_session_agy_auth(dir_a)
+
+        def _run_b2():
+            results2["b"] = agy._promote_session_agy_auth(dir_b)
+
+        t_a2 = threading.Thread(target=_run_a2, daemon=True)
+        t_b2 = threading.Thread(target=_run_b2, daemon=True)
+        with mock.patch.object(agy, "_agy_host_auth_lock", side_effect=_probe_lock), \
              mock.patch.object(agy, "_atomic_write_agy_auth_bytes", side_effect=_record_write):
             try:
                 t_a2.start()
-                self.assertTrue(a_read_dest.wait(timeout=2.0))
+                self.assertTrue(a_before_lock.wait(timeout=2.0))
                 t_b2.start()
                 t_b2.join(timeout=5.0)
                 b_finished.set()
@@ -3626,12 +3636,17 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(t_b2.is_alive())
         self.assertTrue(results2.get("a"))
         self.assertTrue(results2.get("b"))
+        self.assertEqual(lock_state["entries"], 2)
+        self.assertEqual(len(wrote_payloads), 1)
+        self.assertIn(b"FAKE_ACC_SFR23_V2_4002", wrote_payloads[0])
         self.assertFalse(any(b"FAKE_ACC_SFR23_V1_4001" in p for p in wrote_payloads))
         with open(self.host_token, "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f), v2)
         self.assertEqual(os.stat(self.host_token).st_mtime_ns, t2_ns)
         self.assertTrue(os.path.islink(dst_a))
+        self.assertEqual(os.path.realpath(dst_a), os.path.realpath(self.host_token))
         self.assertTrue(os.path.islink(dst_b))
+        self.assertEqual(os.path.realpath(dst_b), os.path.realpath(self.host_token))
 
     async def test_mf_r3_1_rp_mode_and_call_tavern_reject_gemini_symlink(self):
         from wechatbridge import agy, tavern_rp
@@ -3965,6 +3980,255 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
         logs_joined = "\n".join(self.log_handler.lines)
         self.assertIn("Failed to acquire agy host auth lock", logs_joined)
         self.assertNotIn("FAKE_ACC_OBSR31_", logs_joined)
+
+    async def test_sf_r4_1_call_tavern_validates_wrapper_dist_and_precheck_antigravity_cli(self):
+        from wechatbridge import agy, tavern_rp
+
+        sdir = agy.ensure_session_dir()
+        host_plugin = Path(self.td.name) / "host_plugin_r41"
+        (host_plugin / "dist" / "core").mkdir(parents=True, exist_ok=True)
+        (host_plugin / "dist" / "agy").mkdir(parents=True, exist_ok=True)
+        (host_plugin / "plugin.json").write_text('{"name":"tavern-in-agy"}', encoding="utf-8")
+        evil_dist = Path(self.td.name) / "evil_dist_r41"
+        (evil_dist / "core").mkdir(parents=True, exist_ok=True)
+        (evil_dist / "agy").mkdir(parents=True, exist_ok=True)
+        rp_data = Path(self.td.name) / "tavern_data_r41"
+
+        wrapper_root = Path(sdir) / ".gemini" / "config" / "plugins" / "tavern-in-agy"
+        wrapper_root.mkdir(parents=True, exist_ok=True)
+        dist_path = wrapper_root / "dist"
+
+        def _clear_dist():
+            if dist_path.is_symlink():
+                dist_path.unlink()
+            elif dist_path.exists():
+                shutil.rmtree(dist_path)
+
+        base_env = {
+            "WECHATBRIDGE_TAVERN_PLUGIN_ROOT": str(host_plugin),
+            "WECHATBRIDGE_TAVERN_DATA_DIR": str(rp_data),
+        }
+
+        # 1) Tampered wrapper_root/dist symlink -> evil_dist, and real dist with
+        #    dist/core -> evil_dist or dist/agy -> evil_dist must be rejected.
+        for case in ("dist_symlink_evil", "real_dist_core_symlink", "real_dist_agy_symlink"):
+            with self.subTest(case=case):
+                _clear_dist()
+                if case == "dist_symlink_evil":
+                    dist_path.symlink_to(evil_dist)
+                elif case == "real_dist_core_symlink":
+                    dist_path.mkdir()
+                    (dist_path / "core").symlink_to(evil_dist)
+                else:
+                    dist_path.mkdir()
+                    (dist_path / "agy").symlink_to(evil_dist)
+
+                node_spawn = AsyncMock()
+                with mock.patch.dict(os.environ, base_env, clear=False), \
+                     mock.patch.object(asyncio, "create_subprocess_exec", new=node_spawn), \
+                     self.assertLogs(tavern_rp.logger, level="WARNING") as cm:
+                    for cmd, extra_args in (
+                        ("post-turn", ("--story-key", "k")),
+                        ("assemble-direct-messages", ()),
+                    ):
+                        reply = await tavern_rp.call_tavern(cmd, *extra_args, session_dir=sdir)
+                        self.assertIs(reply.get("ok"), False)
+                        self.assertEqual(reply.get("code"), "BRIDGE_ERROR")
+                self.assertEqual(node_spawn.await_count, 0)
+                self.assertTrue(any("unsafe runtime directory" in line for line in cm.output))
+
+        # 2) Symlinked wrapper_root/dist when expected host dist is missing must also fail.
+        _clear_dist()
+        dist_path.symlink_to(host_plugin / "dist")
+        missing_plugin = Path(self.td.name) / "missing_host_plugin_r41"
+        node_spawn = AsyncMock()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "WECHATBRIDGE_TAVERN_PLUGIN_ROOT": str(missing_plugin),
+                "WECHATBRIDGE_TAVERN_DATA_DIR": str(rp_data),
+            },
+            clear=False,
+        ), mock.patch.object(asyncio, "create_subprocess_exec", new=node_spawn):
+            reply = await tavern_rp.call_tavern("post-turn", "--story-key", "k", session_dir=sdir)
+        self.assertIs(reply.get("ok"), False)
+        self.assertEqual(reply.get("code"), "BRIDGE_ERROR")
+        self.assertEqual(node_spawn.await_count, 0)
+
+        # 3) Legitimate wrapper_root/dist -> host_plugin/dist is allowed through.
+        class _OkNodeProc:
+            pid = 51001
+            returncode = 0
+
+            async def communicate(self_inner, input=None):
+                return b'{"ok": true}', b""
+
+        ok_spawn = AsyncMock(return_value=_OkNodeProc())
+        with mock.patch.dict(os.environ, base_env, clear=False), \
+             mock.patch.object(asyncio, "create_subprocess_exec", new=ok_spawn):
+            reply = await tavern_rp.call_tavern("post-turn", "--story-key", "k", session_dir=sdir)
+        self.assertIs(reply.get("ok"), True)
+        self.assertEqual(ok_spawn.await_count, 1)
+        self.assertEqual(
+            ok_spawn.await_args.kwargs["env"].get("WECHATBRIDGE_TAVERN_PLUGIN_ROOT"),
+            str(wrapper_root),
+        )
+
+        # 4) OBS-R4-1: _ensure_tavern_runtime_impl prechecks antigravity-cli symlink
+        #    before creating wrapper so no half-mounted wrapper remains on disk.
+        sdir_obs = Path(self.td.name) / "sess_obs_r41"
+        gemini_obs = sdir_obs / ".gemini"
+        gemini_obs.mkdir(parents=True, mode=0o700, exist_ok=True)
+        outside_obs = Path(self.td.name) / "outside_obs_r41"
+        outside_obs.mkdir(mode=0o755, exist_ok=True)
+        (gemini_obs / "antigravity-cli").symlink_to(outside_obs)
+        with mock.patch.dict(os.environ, base_env, clear=False):
+            with self.assertRaisesRegex(ValueError, "unsafe runtime directory"):
+                tavern_rp._ensure_tavern_runtime_impl(str(sdir_obs), True)
+        self.assertFalse(os.path.lexists(gemini_obs / "config" / "plugins" / "tavern-in-agy"))
+        self.assertFalse(os.path.lexists(gemini_obs / "config"))
+
+    async def test_sf_r4_2_async_agy_lock_wait_does_not_block_event_loop(self):
+        import fcntl
+        from wechatbridge import agy
+
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        host_v1 = {"token": {"access_token": "FAKE_ACC_SFR42_HOST_1001"}}
+        sess_v2 = {"token": {"access_token": "FAKE_ACC_SFR42_SESS_2002"}}
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump(host_v1, f)
+        os.utime(self.host_token, ns=(1_000_000_000_000, 1_000_000_000_000))
+
+        sdir = agy.ensure_gemini_dir()
+        antigravity_dir = os.path.join(sdir, ".gemini", "antigravity-cli")
+        dst_token = os.path.join(antigravity_dir, "antigravity-oauth-token")
+
+        class _RefreshProc:
+            pid = 52001
+            returncode = 0
+
+            async def communicate(self_inner):
+                tmp = os.path.join(antigravity_dir, ".cli-refresh-r42.tmp")
+                with open(tmp, "w", encoding="utf-8") as tf:
+                    json.dump(sess_v2, tf)
+                os.utime(tmp, ns=(4_000_000_000_000, 4_000_000_000_000))
+                os.replace(tmp, dst_token)
+                return b"hello ok\n", b""
+
+        class _SubProc:
+            pid = 52002
+            returncode = 0
+
+            async def communicate(self_inner):
+                return b"gemini-4-argon\tGemini\n", b""
+
+        async def _run_with_heartbeat(coro):
+            stop_hb = False
+            ticks = 0
+            max_gap = 0.0
+            last = time.monotonic()
+
+            async def _hb():
+                nonlocal ticks, max_gap, last
+                while not stop_hb:
+                    await asyncio.sleep(0.01)
+                    now = time.monotonic()
+                    gap = now - last
+                    if gap > max_gap:
+                        max_gap = gap
+                    last = now
+                    ticks += 1
+
+            hb_task = asyncio.create_task(_hb())
+            try:
+                res = await coro
+            finally:
+                stop_hb = True
+                await hb_task
+            return res, ticks, max_gap
+
+        lock_path = os.path.join(self.host_agy_dir, ".antigravity-oauth-token.lock")
+        holder_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with mock.patch.object(agy, "_AGY_HOST_LOCK_TIMEOUT_S", 0.25, create=True):
+                # 1) _run_agy_impl finally promote waits on LOCK_EX off the event loop.
+                spawn = AsyncMock(return_value=_RefreshProc())
+                with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+                     mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+                    res, ticks, max_gap = await _run_with_heartbeat(
+                        agy._run_agy_impl("hi", session_dir=sdir)
+                    )
+                self.assertTrue(res.ok)
+                self.assertGreaterEqual(ticks, 8)
+                self.assertLess(max_gap, 0.10)
+
+                # 2) _ensure_gemini_dir_async offloads _ensure_gemini_dir_core lock wait.
+                self.assertFalse(os.path.islink(dst_token))
+                ensured_dir, ticks2, max_gap2 = await _run_with_heartbeat(
+                    agy._ensure_gemini_dir_async()
+                )
+                self.assertEqual(ensured_dir, sdir)
+                self.assertGreaterEqual(ticks2, 8)
+                self.assertLess(max_gap2, 0.10)
+
+                # 3) _run_agy_subcommand offloads ensure_gemini_dir + finally promote.
+                sub_spawn = AsyncMock(return_value=_SubProc())
+                with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=sub_spawn), \
+                     mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+                    sub_res, ticks3, max_gap3 = await _run_with_heartbeat(
+                        agy._run_agy_subcommand(["models"])
+                    )
+                self.assertTrue(sub_res.ok)
+                self.assertGreaterEqual(ticks3, 8)
+                self.assertLess(max_gap3, 0.10)
+        finally:
+            try:
+                fcntl.flock(holder_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(holder_fd)
+
+        # 4) Cancellation during offloaded finally promote logs warning and re-raises.
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def _blocking_promote(_dir: str) -> bool:
+            try:
+                entered.set()
+                release.wait(timeout=2.0)
+                return True
+            finally:
+                finished.set()
+
+        self.log_handler.lines.clear()
+        spawn_cancel = AsyncMock(return_value=_SubProc())
+        task = None
+        try:
+            with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn_cancel), \
+                 mock.patch.object(agy, "terminate_process", new=AsyncMock()), \
+                 mock.patch.object(agy, "_promote_session_agy_auth", side_effect=_blocking_promote):
+                task = asyncio.create_task(agy._run_agy_impl("hi", session_dir=sdir))
+                deadline = time.monotonic() + 1.0
+                while not entered.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                self.assertTrue(entered.is_set())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        finally:
+            release.set()
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+            if entered.is_set():
+                finished.wait(timeout=2.0)
+        self.assertTrue(
+            any("Cancelled while promoting session agy auth" in line for line in self.log_handler.lines)
+        )
 
 
 if __name__ == "__main__":

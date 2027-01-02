@@ -391,7 +391,7 @@ def _ensure_tavern_runtime_impl(
         if cancel_event is not None and cancel_event.is_set():
             return str(data)
         # Validate existing ancestors even when disabling.
-        for p in (session, gemini, cfg_dir, wrapper.parent):
+        for p in (session, gemini, cfg_dir, wrapper.parent, gemini / "antigravity-cli"):
             if p.is_symlink():
                 raise ValueError("unsafe runtime directory")
         if rp_enabled:
@@ -478,7 +478,7 @@ def with_node_heap_cap(options: str, *, limit_mb: int = 128) -> str:
 
 
 def _validate_tavern_session_dir(session_dir: str) -> None:
-    """Reject symlinked session ``.gemini`` runtime ancestors before spawning node."""
+    """Reject symlinked session ``.gemini`` runtime ancestors or tampered ``dist`` before spawning node."""
     if not session_dir:
         return
     gemini_dir = Path(session_dir) / ".gemini"
@@ -488,6 +488,15 @@ def _validate_tavern_session_dir(session_dir: str) -> None:
     for p in (gemini_dir, cfg_dir, plugins_dir, wrapper_root):
         if p.is_symlink():
             raise ValueError("unsafe runtime directory")
+    dist_path = wrapper_root / "dist"
+    if dist_path.is_symlink():
+        expected_dist = Path(tavern_plugin_root()) / "dist"
+        if not expected_dist.is_dir() or os.path.realpath(dist_path) != os.path.realpath(expected_dist):
+            raise ValueError("unsafe runtime directory")
+    elif dist_path.is_dir():
+        for sub in ("core", "agy"):
+            if (dist_path / sub).is_symlink():
+                raise ValueError("unsafe runtime directory")
 
 
 async def call_tavern(

@@ -933,6 +933,18 @@ def _promote_session_agy_auth(antigravity_dir: str) -> bool:
     return True
 
 
+async def _promote_session_agy_auth_async(antigravity_dir: str) -> None:
+    """Offload session OAuth token promotion (and bounded host flock wait) off the event loop."""
+    try:
+        await asyncio.to_thread(_promote_session_agy_auth, antigravity_dir)
+    except asyncio.CancelledError:
+        logger.warning(
+            "Cancelled while promoting session agy auth in %s",
+            redact_sensitive_text(antigravity_dir),
+        )
+        raise
+
+
 def _sync_agy_auth(antigravity_dir: str) -> bool:
     """Make session antigravity-oauth-token track host OAuth credentials via symlink.
 
@@ -1081,10 +1093,10 @@ _ORIG_ENSURE_GEMINI_DIR = ensure_gemini_dir
 
 
 async def _ensure_gemini_dir_async() -> str:
-    """Async variant that offloads Tavern runtime locking off the event loop."""
+    """Async variant that offloads auth sync and Tavern runtime locking off the event loop."""
     if ensure_gemini_dir is not _ORIG_ENSURE_GEMINI_DIR:
         return ensure_gemini_dir()
-    session_dir = _ensure_gemini_dir_core()
+    session_dir = await asyncio.to_thread(_ensure_gemini_dir_core)
     antigravity_dir = os.path.join(session_dir, ".gemini", "antigravity-cli")
     if not _validate_agy_dir_ancestors(antigravity_dir, session_dir):
         return session_dir
@@ -1741,7 +1753,7 @@ async def _run_agy_impl(
         )
 
     finally:
-        _promote_session_agy_auth(antigravity_dir)
+        await _promote_session_agy_auth_async(antigravity_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1755,7 +1767,7 @@ async def _run_agy_subcommand(subcmd_args: list) -> RunResult:
     Timeout is fixed at 30 seconds.
     Uses per-user session isolation matching run_agy.
     """
-    session_dir = ensure_gemini_dir()
+    session_dir = await asyncio.to_thread(ensure_gemini_dir)
     antigravity_dir = os.path.join(session_dir, ".gemini", "antigravity-cli")
     if not _validate_agy_dir_ancestors(antigravity_dir, session_dir):
         logger.error("agy gemini dir failed verification; refusing to run subcommand")
@@ -1830,7 +1842,7 @@ async def _run_agy_subcommand(subcmd_args: list) -> RunResult:
             backend="agy",
         )
     finally:
-        _promote_session_agy_auth(antigravity_dir)
+        await _promote_session_agy_auth_async(antigravity_dir)
 
 
 def _cmd_help() -> str:
