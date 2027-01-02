@@ -410,6 +410,66 @@ def _existing_dsh_session_id_paths() -> list:
     return out
 
 
+_HOST_CRED_REL_PATHS = (
+    (".codex", "auth.json"),
+    (".grok", "auth.json"),
+    (".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    (".gemini", "antigravity-oauth-token"),
+    (".pig", "agent", "auth.json"),
+    (".pig", "agent", "models.json"),
+    (".pig", "agent", "settings.json"),
+    (".pi", "agent", "auth.json"),
+    (".pi", "agent", "models.json"),
+    (".pi", "agent", "settings.json"),
+)
+
+
+def _allowed_host_cred_files(token_roots: list[str]) -> frozenset[str]:
+    """Return exact canonical host credential file paths allowed as cross-root symlink targets."""
+    files: set[str] = set()
+    for root in token_roots:
+        if not root:
+            continue
+        try:
+            root_abs = os.path.normpath(os.path.abspath(os.path.expanduser(root)))
+            root_real = os.path.realpath(root_abs)
+        except OSError:
+            continue
+        bases = (root_abs,) if root_real == root_abs else (root_abs, root_real)
+        for rel in _HOST_CRED_REL_PATHS:
+            for base in bases:
+                if not base:
+                    continue
+                cand = os.path.normpath(os.path.join(base, *rel))
+                files.add(cand)
+                try:
+                    cand_real = os.path.realpath(cand)
+                except OSError:
+                    cand_real = ""
+                if cand_real:
+                    files.add(cand_real)
+    return frozenset(files)
+
+
+def _session_secret_path_allowed(
+    sf: str, sess_real: str, allowed_host_files: frozenset[str],
+) -> bool:
+    """True iff session-scoped *sf* resolves inside *sess_real* or matches an
+    exact allowed host credential file (blocking tampered symlinks to host
+    non-credential files such as ~/.gemini/antigravity-cli/scratch/*,
+    ~/.codex/config.toml, ~/.ssh/*, or /etc/shadow).
+    """
+    try:
+        if not os.path.lexists(sf):
+            return True
+        sf_real = os.path.realpath(sf)
+    except OSError:
+        return False
+    if sess_real and path_is_under(sf_real, sess_real):
+        return True
+    return sf_real in allowed_host_files
+
+
 def _collect_secret_file_paths(sess_real: str) -> list:
     """Collect the credential / state file paths to scan (pure, read-only).
 
@@ -419,12 +479,19 @@ def _collect_secret_file_paths(sess_real: str) -> list:
     deduplicated roots are a red line and are preserved unchanged.
     """
     secret_files: list = []
+    host_home = _host_home()
+    # Dual-root (dedup) agy OAuth token + pig/pi credential scan — unchanged.
+    token_roots = [host_home]
+    env_home = os.path.expanduser("~")
+    if env_home and env_home not in token_roots:
+        token_roots.append(env_home)
     # Non-secret persona / instruction text files (grok_persona.txt,
     # pig_persona.txt, runtime_prompt.txt, AGENTS.md, GEMINI.md) are blocked
     # by filename/path checks only — never included in content-substring scans,
     # so normal documents sharing phrases with a persona are never false-blocked.
     if sess_real:
-        secret_files += [
+        allowed_host_files = _allowed_host_cred_files(token_roots)
+        session_candidates = [
             os.path.join(sess_real, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
             os.path.join(sess_real, ".gemini", "antigravity-oauth-token"),
             os.path.join(sess_real, ".grok", "auth.json"),
@@ -435,19 +502,16 @@ def _collect_secret_file_paths(sess_real: str) -> list:
             os.path.join(sess_real, ".pig", "agent", "models.json"),
             os.path.join(sess_real, ".pig", "agent", "settings.json"),
         ]
+        for sf in session_candidates:
+            if _session_secret_path_allowed(sf, sess_real, allowed_host_files):
+                secret_files.append(sf)
         secret_files.extend(_existing_dsh_session_id_paths())
-    host_home = _host_home()
     secret_files.append(os.path.join(host_dsh_home(), ".credentials.yaml"))
     secret_files.append(os.path.join(host_home, ".grok", "auth.json"))
     secret_files.append(os.path.join(host_home, ".codex", "auth.json"))
     state_path = getattr(config, "state_file_path", "") or ""
     if isinstance(state_path, str) and state_path and state_path not in secret_files:
         secret_files.append(state_path)
-    # Dual-root (dedup) agy OAuth token + pig/pi credential scan — unchanged.
-    token_roots = [host_home]
-    env_home = os.path.expanduser("~")
-    if env_home and env_home not in token_roots:
-        token_roots.append(env_home)
     for token_root in token_roots:
         secret_files.append(
             os.path.join(
@@ -538,7 +602,12 @@ def _extract_secret_tokens_from_bytes(sf: str, data: bytes) -> list[str]:
     base = os.path.basename(sf).lower()
     state_path = getattr(config, "state_file_path", "") or ""
     is_state_file = bool(state_path and sf == state_path) or base in (".ilink_state.json", "ilink_state.json")
-    is_json_cred = base in ("auth.json", "prefs.json", "credentials.json", "models.json", "settings.json") or is_state_file
+    is_agy_oauth = base == "antigravity-oauth-token" or base.startswith("antigravity-oauth-token.")
+    is_json_cred = (
+        base in ("auth.json", "prefs.json", "credentials.json", "models.json", "settings.json")
+        or is_state_file
+        or is_agy_oauth
+    )
     is_yaml_cred = base in (".credentials.yaml", "credentials.yaml", "credentials.yml") or base.endswith((".yaml", ".yml"))
 
     parsed = None
