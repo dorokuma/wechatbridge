@@ -2846,6 +2846,8 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
             clear=False,
         )
         cfg_p = mock.patch.object(cfg, "session_base_dir", self.sess_base)
+        self._orig_ensure_tavern_runtime = agy.tavern_rp.ensure_tavern_runtime
+        self._orig_ensure_tavern_runtime_async = agy.tavern_rp.ensure_tavern_runtime_async
         trp_p = mock.patch.object(agy.tavern_rp, "ensure_tavern_runtime", return_value=None)
         trp_async_p = mock.patch.object(
             agy.tavern_rp, "ensure_tavern_runtime_async", new=AsyncMock(return_value=None)
@@ -4229,6 +4231,318 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any("Cancelled while promoting session agy auth" in line for line in self.log_handler.lines)
         )
+
+    async def test_sf_r5_1_async_promote_cancel_event_and_pre_relink_dest_identity(self):
+        import fcntl
+        import logging
+        from wechatbridge import agy
+
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        sdir = agy.ensure_session_dir()
+        antigravity_dir = os.path.join(sdir, ".gemini", "antigravity-cli")
+        os.makedirs(antigravity_dir, mode=0o700, exist_ok=True)
+        dst_token = os.path.join(antigravity_dir, "antigravity-oauth-token")
+        lock_path = os.path.join(self.host_agy_dir, ".antigravity-oauth-token.lock")
+
+        v0 = {"token": {"access_token": "FAKE_ACC_SFR51_HOST_V0_7000"}}
+        v1 = {"token": {"access_token": "FAKE_ACC_SFR51_SESS_V1_7001"}}
+        v2 = {"token": {"access_token": "FAKE_ACC_SFR51_HOST_V2_7002"}}
+        v3 = {"token": {"access_token": "FAKE_ACC_SFR51_TURN2_V3_7003"}}
+
+        def _write_reg(path: str, payload: dict, ts_ns: int) -> None:
+            tmp = f"{path}.seed.{os.getpid()}.{ts_ns}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.utime(tmp, ns=(ts_ns, ts_ns))
+            os.replace(tmp, path)
+
+        orig_flock = fcntl.flock
+
+        def _acquire_holder() -> int:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            orig_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+
+        def _release_holder(fd: int | None) -> None:
+            if fd is None:
+                return
+            try:
+                orig_flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+        err_records: list[logging.LogRecord] = []
+
+        class _ErrWatch(logging.Handler):
+            def emit(self, record):
+                if record.levelno >= logging.ERROR:
+                    err_records.append(record)
+
+        err_watch = _ErrWatch()
+        agy_logger = logging.getLogger("agy_runner")
+        agy_logger.addHandler(err_watch)
+        self.addCleanup(agy_logger.removeHandler, err_watch)
+
+        in_lock_wait = threading.Event()
+
+        def _spy_flock(fd, op):
+            try:
+                return orig_flock(fd, op)
+            except BlockingIOError:
+                in_lock_wait.set()
+                raise
+
+        # (A) Cancelled _promote_session_agy_auth_async during flock wait must
+        #     abort via cancel_event: after Turn 2 replaces dest -> V3 and
+        #     holder releases LOCK_EX, neither host_token (V0) nor dest (V3)
+        #     may be clobbered by a zombie worker thread.
+        _write_reg(self.host_token, v0, 1_000_000_000_000)
+        _write_reg(dst_token, v1, 2_000_000_000_000)
+        self.log_handler.lines.clear()
+        err_records.clear()
+        in_lock_wait.clear()
+
+        holder_fd = _acquire_holder()
+        task = None
+        try:
+            with mock.patch.object(agy.fcntl, "flock", side_effect=_spy_flock):
+                task = asyncio.create_task(agy._promote_session_agy_auth_async(antigravity_dir))
+                deadline = time.monotonic() + 2.0
+                while not in_lock_wait.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                self.assertTrue(in_lock_wait.is_set(), "promote task did not enter flock polling")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                _write_reg(dst_token, v3, 4_000_000_000_000)
+                _release_holder(holder_fd)
+                holder_fd = None
+                await asyncio.sleep(0.15)
+        finally:
+            _release_holder(holder_fd)
+            holder_fd = None
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+
+        self.assertFalse(os.path.islink(dst_token), "zombie promote replaced Turn 2 V3 with symlink")
+        with open(dst_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), v3)
+        with open(self.host_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), v0)
+        self.assertEqual(err_records, [], [r.getMessage() for r in err_records])
+        self.assertTrue(
+            any("Cancelled while promoting session agy auth" in line for line in self.log_handler.lines)
+        )
+
+        # (B) Cancelled _ensure_gemini_dir_async during _ensure_gemini_dir_core ->
+        #     _sync_agy_auth -> _promote_session_agy_auth flock wait aborts cleanly.
+        _write_reg(self.host_token, v0, 1_000_000_000_000)
+        _write_reg(dst_token, v1, 2_000_000_000_000)
+        in_lock_wait.clear()
+        err_records.clear()
+        holder_fd = _acquire_holder()
+        task2 = None
+        try:
+            with mock.patch.object(agy.fcntl, "flock", side_effect=_spy_flock):
+                task2 = asyncio.create_task(agy._ensure_gemini_dir_async())
+                deadline = time.monotonic() + 2.0
+                while not in_lock_wait.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                self.assertTrue(in_lock_wait.is_set(), "_ensure_gemini_dir_async did not enter flock polling")
+                task2.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task2
+                _write_reg(dst_token, v3, 4_000_000_000_000)
+                _release_holder(holder_fd)
+                holder_fd = None
+                await asyncio.sleep(0.15)
+        finally:
+            _release_holder(holder_fd)
+            holder_fd = None
+            if task2 is not None and not task2.done():
+                task2.cancel()
+                try:
+                    await task2
+                except BaseException:
+                    pass
+
+        self.assertFalse(os.path.islink(dst_token))
+        with open(dst_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), v3)
+        with open(self.host_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), v0)
+        self.assertEqual(err_records, [], [r.getMessage() for r in err_records])
+
+        # (C) Non-cancelled promote: dest updated to V3 during lock wait must
+        #     NOT be clobbered by pre-relink symlink replacement on either the
+        #     post-write path (host stayed V0) or the host_newer path (host -> V2).
+        for case_name, update_host_to_v2 in (("post_write_relink", False), ("host_newer_relink", True)):
+            with self.subTest(case=case_name):
+                _write_reg(self.host_token, v0, 1_000_000_000_000)
+                _write_reg(dst_token, v1, 2_000_000_000_000)
+                in_lock_wait.clear()
+                holder_fd = _acquire_holder()
+                res_box: dict[str, object] = {}
+
+                def _run_sync():
+                    res_box["ok"] = agy._promote_session_agy_auth(antigravity_dir)
+
+                t = threading.Thread(target=_run_sync, daemon=True)
+                try:
+                    with mock.patch.object(agy.fcntl, "flock", side_effect=_spy_flock):
+                        t.start()
+                        self.assertTrue(in_lock_wait.wait(timeout=2.0))
+                        if update_host_to_v2:
+                            _write_reg(self.host_token, v2, 3_000_000_000_000)
+                        _write_reg(dst_token, v3, 4_000_000_000_000)
+                        _release_holder(holder_fd)
+                        holder_fd = None
+                        t.join(timeout=2.0)
+                finally:
+                    _release_holder(holder_fd)
+                    holder_fd = None
+                    t.join(timeout=2.0)
+
+                self.assertFalse(t.is_alive())
+                self.assertIs(res_box.get("ok"), False)
+                self.assertFalse(os.path.islink(dst_token), f"{case_name} overwrote V3 with symlink")
+                with open(dst_token, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), v3)
+                expected_host = v2 if update_host_to_v2 else v1
+                with open(self.host_token, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), expected_host)
+
+    async def test_sf_r5_2_run_agy_subcommand_uses_async_ensure_gemini_dir_cancel(self):
+        import fcntl
+        from wechatbridge import agy, tavern_rp
+        from wechatbridge.runner_common import save_prefs
+
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump({"token": {"access_token": "FAKE_ACC_SFR52_HOST_8000"}}, f)
+
+        sdir = agy.ensure_session_dir()
+        save_prefs({"backend": "agy", "rp_mode": True})
+
+        host_plugin = Path(self.td.name) / "host_plugin_r52"
+        (host_plugin / "dist").mkdir(parents=True, exist_ok=True)
+        (host_plugin / "plugin.json").write_text('{"name":"tavern-in-agy"}', encoding="utf-8")
+        rp_data = Path(self.td.name) / "tavern_data_r52"
+        rp_data.mkdir(mode=0o700, exist_ok=True)
+
+        lock_path = rp_data / ".bridge.lock"
+        orig_flock = fcntl.flock
+        holder_fd: int | None = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        orig_flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def _release_holder() -> None:
+            nonlocal holder_fd
+            if holder_fd is None:
+                return
+            fd_to_close = holder_fd
+            holder_fd = None
+            try:
+                orig_flock(fd_to_close, fcntl.LOCK_UN)
+            finally:
+                os.close(fd_to_close)
+
+        in_bridge_lock_wait = threading.Event()
+
+        def _spy_flock(fd, op):
+            try:
+                return orig_flock(fd, op)
+            except BlockingIOError:
+                in_bridge_lock_wait.set()
+                raise
+
+        orig_acq = tavern_rp._acquire_file_lock
+
+        def _bounded_acq(data_dir, *, create=False, cancel_event=None, timeout=1.0):
+            return orig_acq(
+                data_dir,
+                create=create,
+                cancel_event=cancel_event,
+                timeout=min(float(timeout), 1.0),
+            )
+
+        sub_spawn = AsyncMock()
+        task = None
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "WECHATBRIDGE_TAVERN_PLUGIN_ROOT": str(host_plugin),
+                    "WECHATBRIDGE_TAVERN_DATA_DIR": str(rp_data),
+                },
+                clear=False,
+            ), mock.patch.object(
+                tavern_rp, "ensure_tavern_runtime", self._orig_ensure_tavern_runtime
+            ), mock.patch.object(
+                tavern_rp, "ensure_tavern_runtime_async", self._orig_ensure_tavern_runtime_async
+            ), mock.patch.object(
+                tavern_rp, "_FILE_LOCK_TIMEOUT_S", 1.0
+            ), mock.patch.object(
+                tavern_rp, "_acquire_file_lock", side_effect=_bounded_acq
+            ), mock.patch.object(
+                tavern_rp.fcntl, "flock", side_effect=_spy_flock
+            ), mock.patch.object(
+                agy.asyncio, "create_subprocess_exec", new=sub_spawn
+            ):
+                self.assertTrue(tavern_rp.is_rp_mode_active())
+                task = asyncio.create_task(agy._run_agy_subcommand(["models"]))
+                deadline = time.monotonic() + 2.0
+                while not in_bridge_lock_wait.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                self.assertTrue(
+                    in_bridge_lock_wait.is_set(),
+                    "_run_agy_subcommand did not enter .bridge.lock contention",
+                )
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+                await asyncio.sleep(0.08)
+                acquired = tavern_rp._RUNTIME_THREAD_LOCK.acquire(blocking=False)
+                if acquired:
+                    tavern_rp._RUNTIME_THREAD_LOCK.release()
+                self.assertTrue(
+                    acquired,
+                    "cancelled _run_agy_subcommand zombie thread still holds _RUNTIME_THREAD_LOCK",
+                )
+
+                await asyncio.wait_for(
+                    tavern_rp.ensure_tavern_runtime_async(sdir, False),
+                    timeout=0.2,
+                )
+
+                _release_holder()
+                await asyncio.sleep(0.08)
+        finally:
+            _release_holder()
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+            if tavern_rp._RUNTIME_THREAD_LOCK.acquire(timeout=2.0):
+                tavern_rp._RUNTIME_THREAD_LOCK.release()
+
+        self.assertEqual(sub_spawn.await_count, 0)
+        wrapper = Path(sdir) / ".gemini" / "config" / "plugins" / "tavern-in-agy"
+        cfg_file = Path(sdir) / ".gemini" / "config" / "config.json"
+        self.assertFalse(os.path.lexists(wrapper), "stale tavern wrapper written after cancel")
+        if cfg_file.exists():
+            cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertIsNot(
+                cfg_data.get("plugins", {}).get("tavern-in-agy", {}).get("enabled"),
+                True,
+                "stale enabled:true written after cancel",
+            )
 
 
 if __name__ == "__main__":
