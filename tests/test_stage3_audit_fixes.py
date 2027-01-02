@@ -3438,6 +3438,8 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
         old_ts = time.time() - 10.0
         for p in (ext_tok_file, host_note, host_codex_cfg):
             os.utime(p, (old_ts, old_ts))
+        # Ensure st_ctime_ns updated by os.utime clears _COARSE_CLOCK_GUARD_NS (20ms).
+        time.sleep(0.05)
 
         sdir = agy.ensure_gemini_dir()
         dst_agy = os.path.join(sdir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
@@ -3448,6 +3450,13 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
         # Legitimate external-symlink host token is accepted by session whitelist & redacted.
         self.assertTrue(os.path.islink(dst_agy))
         self.assertEqual(os.path.realpath(dst_agy), os.path.realpath(ext_tok_file))
+        dst_agy_sess = os.path.join(
+            os.path.realpath(sdir), ".gemini", "antigravity-cli", "antigravity-oauth-token"
+        )
+        self.assertIn(
+            dst_agy_sess,
+            security._collect_secret_file_paths(os.path.realpath(sdir)),
+        )
         with security._CRED_CACHE_LOCK:
             security._CRED_FILE_CACHE.clear()
             security._CAND_CRED_CLEAN_CACHE.clear()
@@ -3455,6 +3464,8 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
             ext_acc,
             security.redact_sensitive_text(f"legit={ext_acc}", session_dir=sdir),
         )
+        with security._CRED_CACHE_LOCK:
+            self.assertIn(dst_agy_sess, security._CRED_FILE_CACHE)
 
         # Tamper session symlinks to non-credential files under host .gemini/antigravity-cli & .codex.
         os.unlink(dst_agy)
@@ -3621,6 +3632,339 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(os.stat(self.host_token).st_mtime_ns, t2_ns)
         self.assertTrue(os.path.islink(dst_a))
         self.assertTrue(os.path.islink(dst_b))
+
+    async def test_mf_r3_1_rp_mode_and_call_tavern_reject_gemini_symlink(self):
+        from wechatbridge import agy, tavern_rp
+        from wechatbridge.result import ErrorCategory, RunStatus
+
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump({"token": {"access_token": "FAKE_ACC_MFR31_1001"}}, f)
+
+        sdir = agy.ensure_session_dir()
+        gemini_dir = os.path.join(sdir, ".gemini")
+        antigravity_dir = os.path.join(gemini_dir, "antigravity-cli")
+        outside = os.path.join(self.td.name, "outside_rp_dir")
+        os.makedirs(outside, mode=0o755, exist_ok=True)
+        rp_data = os.path.join(self.td.name, "tavern_data_r31")
+
+        for case in ("gemini_symlink", "antigravity_cli_symlink"):
+            with self.subTest(case=case):
+                if os.path.islink(gemini_dir):
+                    os.unlink(gemini_dir)
+                elif os.path.exists(gemini_dir):
+                    shutil.rmtree(gemini_dir)
+                if case == "gemini_symlink":
+                    os.symlink(outside, gemini_dir)
+                else:
+                    os.makedirs(gemini_dir, mode=0o700, exist_ok=True)
+                    os.symlink(outside, antigravity_dir)
+
+                sync_rt = MagicMock(return_value=rp_data)
+                async_rt = AsyncMock(return_value=rp_data)
+                prepare_mock = AsyncMock(
+                    return_value={"ok": True, "storyKey": "k", "beforeCount": 0, "beforeLastTurnId": ""}
+                )
+                spawn = AsyncMock()
+                with mock.patch.object(agy.tavern_rp, "is_rp_mode_active", return_value=True), \
+                     mock.patch.object(agy.tavern_rp, "ensure_tavern_runtime", new=sync_rt), \
+                     mock.patch.object(agy.tavern_rp, "ensure_tavern_runtime_async", new=async_rt), \
+                     mock.patch.object(agy.tavern_rp, "prepare_rp_turn", new=prepare_mock), \
+                     mock.patch.object(asyncio, "create_subprocess_exec", new=spawn):
+                    agy.ensure_gemini_dir()
+                    self.assertEqual(sync_rt.call_count, 0)
+
+                    await agy._ensure_gemini_dir_async()
+                    self.assertEqual(async_rt.await_count, 0)
+
+                    res = await agy.run_agy("hello")
+                    self.assertEqual(res.status, RunStatus.ERROR)
+                    self.assertEqual(res.error_category, ErrorCategory.ENV_INIT)
+                    self.assertEqual(res.backend, "agy")
+                    self.assertEqual(prepare_mock.await_count, 0)
+                    self.assertEqual(spawn.await_count, 0)
+
+        # Direct call_tavern defense-in-depth rejects symlinked .gemini without spawning node.
+        if os.path.islink(gemini_dir):
+            os.unlink(gemini_dir)
+        elif os.path.exists(gemini_dir):
+            shutil.rmtree(gemini_dir)
+        os.symlink(outside, gemini_dir)
+
+        node_spawn = AsyncMock()
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_TAVERN_DATA_DIR": rp_data}, clear=False), \
+             mock.patch.object(asyncio, "create_subprocess_exec", new=node_spawn), \
+             self.assertLogs(tavern_rp.logger, level="WARNING") as cm:
+            reply = await tavern_rp.call_tavern("pre-turn", session_dir=sdir)
+        self.assertIs(reply.get("ok"), False)
+        self.assertEqual(reply.get("code"), "BRIDGE_ERROR")
+        self.assertEqual(node_spawn.await_count, 0)
+        self.assertTrue(any("unsafe runtime directory" in line for line in cm.output))
+
+    async def test_sf_r3_1_retry_and_fallback_recheck_ancestors_after_round1_tamper(self):
+        from wechatbridge import agy
+        from wechatbridge.result import ErrorCategory, RunStatus
+        from wechatbridge.runner_common import save_prefs
+
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump({"token": {"access_token": "FAKE_ACC_SFR31_2001"}}, f)
+
+        sdir = agy.ensure_gemini_dir()
+        gemini_dir = os.path.join(sdir, ".gemini")
+        antigravity_dir = os.path.join(gemini_dir, "antigravity-cli")
+        outside = os.path.join(self.td.name, "outside_tamper_r31")
+        os.makedirs(outside, mode=0o755, exist_ok=True)
+        rp_data = os.path.join(self.td.name, "rp_data_r31")
+
+        def _reset_valid():
+            if os.path.islink(antigravity_dir):
+                os.unlink(antigravity_dir)
+            elif os.path.exists(antigravity_dir):
+                shutil.rmtree(antigravity_dir)
+            os.makedirs(antigravity_dir, mode=0o700, exist_ok=True)
+            agy.mark_initialized(sdir, backend="agy")
+
+        def _tamper():
+            if os.path.islink(antigravity_dir):
+                os.unlink(antigravity_dir)
+            elif os.path.exists(antigravity_dir):
+                shutil.rmtree(antigravity_dir)
+            os.symlink(outside, antigravity_dir)
+
+        class _Proc:
+            def __init__(self, rc: int, out: bytes, err: bytes, pid: int, *, tamper: bool = False):
+                self.returncode = rc
+                self._out = out
+                self._err = err
+                self.pid = pid
+                self._tamper = tamper
+
+            async def communicate(self_inner):
+                if self_inner._tamper:
+                    _tamper()
+                return self_inner._out, self_inner._err
+
+        # 1) Quota fallback refuses second spawn after round-1 tamper.
+        _reset_valid()
+        save_prefs({"backend": "agy", "model": "claude-sonnet-4-6", "effort": "", "mode": ""})
+        spawn = AsyncMock(side_effect=[
+            _Proc(1, b"", b"Error: third-party quota exceeded; resets in 1h", 301, tamper=True),
+            _Proc(0, b"unexpected fallback\n", b"", 302),
+        ])
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res = await agy._run_agy_impl("hi", session_dir=sdir)
+        self.assertEqual(spawn.await_count, 1)
+        self.assertEqual(res.status, RunStatus.ERROR)
+        self.assertEqual(res.error_category, ErrorCategory.ENV_INIT)
+        self.assertEqual(res.backend, "agy")
+
+        # 2) Transient stream error retry refuses second spawn after round-1 tamper.
+        _reset_valid()
+        save_prefs({"backend": "agy", "model": "", "effort": "", "mode": ""})
+        spawn = AsyncMock(side_effect=[
+            _Proc(1, b"", b"timeout waiting for cascade", 303, tamper=True),
+            _Proc(0, b"unexpected retry\n", b"", 304),
+        ])
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res = await agy._run_agy_impl("hi", session_dir=sdir)
+        self.assertEqual(spawn.await_count, 1)
+        self.assertEqual(res.status, RunStatus.ERROR)
+        self.assertEqual(res.error_category, ErrorCategory.ENV_INIT)
+        self.assertEqual(res.backend, "agy")
+
+        # 3) Main inline-media budget retry refuses prepare_rp_turn & fresh spawn after round-1 tamper.
+        _reset_valid()
+        save_prefs({"backend": "agy", "model": "", "effort": "", "mode": ""})
+        prepare_mock = AsyncMock(return_value={"ok": True, "storyKey": "k", "beforeCount": 0})
+        spawn = AsyncMock(side_effect=[
+            _Proc(1, b"", b"Error: exceeds remaining inline media budget (cap 1048576)", 305, tamper=True),
+            _Proc(0, b"unexpected fresh\n", b"", 306),
+        ])
+        with mock.patch.object(agy.tavern_rp, "prepare_rp_turn", new=prepare_mock), \
+             mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res = await agy._run_agy_impl("hi", rp_data_dir=rp_data, session_dir=sdir)
+        self.assertEqual(prepare_mock.await_count, 0)
+        self.assertEqual(spawn.await_count, 1)
+        self.assertEqual(res.status, RunStatus.ERROR)
+        self.assertEqual(res.error_category, ErrorCategory.ENV_INIT)
+
+        # 4) Quota-fallback -> budget exceeded refuses prepare_rp_turn & fresh spawn after round-2 tamper.
+        _reset_valid()
+        save_prefs({"backend": "agy", "model": "claude-sonnet-4-6", "effort": "", "mode": ""})
+        prepare_mock = AsyncMock(return_value={"ok": True, "storyKey": "k", "beforeCount": 0})
+        spawn = AsyncMock(side_effect=[
+            _Proc(1, b"", b"Error: third-party quota exceeded; resets in 1h", 307, tamper=False),
+            _Proc(1, b"", b"Error: exceeds remaining inline media budget (cap 1048576)", 308, tamper=True),
+            _Proc(0, b"unexpected fresh\n", b"", 309),
+        ])
+        with mock.patch.object(agy.tavern_rp, "prepare_rp_turn", new=prepare_mock), \
+             mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res = await agy._run_agy_impl("hi", rp_data_dir=rp_data, session_dir=sdir)
+        self.assertEqual(prepare_mock.await_count, 0)
+        self.assertEqual(spawn.await_count, 2)
+        self.assertEqual(res.status, RunStatus.ERROR)
+        self.assertEqual(res.error_category, ErrorCategory.ENV_INIT)
+
+        # 5) Stream-retry -> budget exceeded refuses prepare_rp_turn & fresh spawn after round-2 tamper.
+        _reset_valid()
+        save_prefs({"backend": "agy", "model": "", "effort": "", "mode": ""})
+        prepare_mock = AsyncMock(return_value={"ok": True, "storyKey": "k", "beforeCount": 0})
+        spawn = AsyncMock(side_effect=[
+            _Proc(1, b"", b"timeout waiting for cascade", 310, tamper=False),
+            _Proc(1, b"", b"Error: exceeds remaining inline media budget (cap 1048576)", 311, tamper=True),
+            _Proc(0, b"unexpected fresh\n", b"", 312),
+        ])
+        with mock.patch.object(agy.tavern_rp, "prepare_rp_turn", new=prepare_mock), \
+             mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res = await agy._run_agy_impl("hi", rp_data_dir=rp_data, session_dir=sdir)
+        self.assertEqual(prepare_mock.await_count, 0)
+        self.assertEqual(spawn.await_count, 2)
+        self.assertEqual(res.status, RunStatus.ERROR)
+        self.assertEqual(res.error_category, ErrorCategory.ENV_INIT)
+
+        # 6) Direct _run_agy_fresh_session_retry rejects tampered antigravity-cli before spawn.
+        spawn = AsyncMock(return_value=_Proc(0, b"unexpected\n", b"", 313))
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res = await agy._run_agy_fresh_session_retry(
+                ["agy", "-p", "hi"],
+                env={},
+                session_dir=sdir,
+                timeout=10,
+                first_stderr="budget",
+                model="",
+                extract_and_filter=lambda _t: [],
+            )
+        self.assertEqual(spawn.await_count, 0)
+        self.assertEqual(res.status, RunStatus.ERROR)
+        self.assertEqual(res.error_category, ErrorCategory.ENV_INIT)
+
+    def test_sf_r3_2_ro_target_dir_host_newer_relinks_and_lock_timeout_is_bounded(self):
+        import errno
+        import fcntl
+        from wechatbridge import agy
+
+        sdir = agy.ensure_session_dir()
+        antigravity_dir = os.path.join(sdir, ".gemini", "antigravity-cli")
+        os.makedirs(antigravity_dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        dst_token = os.path.join(antigravity_dir, "antigravity-oauth-token")
+
+        # 1) SF-R3-2: Read-only external vault (lock open raises EROFS) still allows
+        #    host_newer fast-path to return True and atomically re-link dest -> ext_tok.
+        ro_vault = os.path.join(self.td.name, "ro_vault")
+        os.makedirs(ro_vault, mode=0o700, exist_ok=True)
+        ext_tok = os.path.join(ro_vault, "antigravity-oauth-token")
+        host_newer = {"token": {"access_token": "FAKE_ACC_SFR32_RO_NEW_5001"}}
+        sess_older = {"token": {"access_token": "FAKE_ACC_SFR32_SESS_OLD_5000"}}
+        with open(ext_tok, "w", encoding="utf-8") as f:
+            json.dump(host_newer, f)
+        os.utime(ext_tok, ns=(3_000_000_000_000, 3_000_000_000_000))
+        os.symlink(ext_tok, self.host_token)
+
+        with open(dst_token, "w", encoding="utf-8") as f:
+            json.dump(sess_older, f)
+        os.utime(dst_token, ns=(2_000_000_000_000, 2_000_000_000_000))
+
+        orig_open = os.open
+        lock_open_calls = 0
+
+        def _ro_open(path, flags, *args, **kwargs):
+            nonlocal lock_open_calls
+            if isinstance(path, (str, bytes, os.PathLike)) and os.fspath(path).endswith(
+                ".antigravity-oauth-token.lock"
+            ):
+                lock_open_calls += 1
+                raise OSError(errno.EROFS, "Read-only file system", os.fspath(path))
+            return orig_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(agy.os, "open", side_effect=_ro_open):
+            ok = agy._promote_session_agy_auth(antigravity_dir)
+        self.assertTrue(ok)
+        self.assertEqual(lock_open_calls, 0)
+        self.assertTrue(os.path.islink(dst_token))
+        self.assertEqual(os.path.realpath(dst_token), os.path.realpath(ext_tok))
+        with open(ext_tok, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), host_newer)
+
+        # 2) OBS-R3-1: _agy_host_auth_lock uses bounded non-blocking polling and raises
+        #    TimeoutError instead of freezing forever; _promote_session_agy_auth fails closed.
+        os.unlink(self.host_token)
+        os.unlink(dst_token)
+        host_older = {"token": {"access_token": "FAKE_ACC_OBSR31_OLD_6000"}}
+        sess_newer = {"token": {"access_token": "FAKE_ACC_OBSR31_NEW_6001"}}
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump(host_older, f)
+        os.utime(self.host_token, ns=(1_000_000_000_000, 1_000_000_000_000))
+        with open(dst_token, "w", encoding="utf-8") as f:
+            json.dump(sess_newer, f)
+        os.utime(dst_token, ns=(4_000_000_000_000, 4_000_000_000_000))
+
+        lock_path = os.path.join(self.host_agy_dir, ".antigravity-oauth-token.lock")
+        holder_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_state: dict[str, object] = {}
+        promote_state: dict[str, object] = {}
+        t_lock = None
+        t_promote = None
+        try:
+            def _try_lock():
+                t0 = time.monotonic()
+                try:
+                    with agy._agy_host_auth_lock(self.host_agy_dir):
+                        lock_state["acquired"] = True
+                except BaseException as exc:
+                    lock_state["exc"] = exc
+                finally:
+                    lock_state["elapsed"] = time.monotonic() - t0
+
+            def _try_promote():
+                t0 = time.monotonic()
+                promote_state["ok"] = agy._promote_session_agy_auth(antigravity_dir)
+                promote_state["elapsed"] = time.monotonic() - t0
+
+            self.log_handler.lines.clear()
+            with mock.patch.object(agy, "_AGY_HOST_LOCK_TIMEOUT_S", 0.1, create=True):
+                t_lock = threading.Thread(target=_try_lock, daemon=True)
+                t_lock.start()
+                t_lock.join(timeout=1.0)
+                lock_alive = t_lock.is_alive()
+
+                t_promote = threading.Thread(target=_try_promote, daemon=True)
+                t_promote.start()
+                t_promote.join(timeout=1.0)
+                promote_alive = t_promote.is_alive()
+        finally:
+            try:
+                fcntl.flock(holder_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(holder_fd)
+            if t_lock is not None:
+                t_lock.join(timeout=2.0)
+            if t_promote is not None:
+                t_promote.join(timeout=2.0)
+
+        self.assertFalse(lock_alive)
+        self.assertIsInstance(lock_state.get("exc"), TimeoutError)
+        self.assertLess(float(lock_state.get("elapsed", 99.0)), 1.0)
+
+        self.assertFalse(promote_alive)
+        self.assertIs(promote_state.get("ok"), False)
+        self.assertLess(float(promote_state.get("elapsed", 99.0)), 1.0)
+        self.assertFalse(os.path.islink(dst_token))
+        with open(self.host_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), host_older)
+        with open(dst_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), sess_newer)
+        logs_joined = "\n".join(self.log_handler.lines)
+        self.assertIn("Failed to acquire agy host auth lock", logs_joined)
+        self.assertNotIn("FAKE_ACC_OBSR31_", logs_joined)
 
 
 if __name__ == "__main__":

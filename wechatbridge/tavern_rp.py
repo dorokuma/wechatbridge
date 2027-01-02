@@ -477,6 +477,19 @@ def with_node_heap_cap(options: str, *, limit_mb: int = 128) -> str:
     return (options.strip() + f" --max-old-space-size={limit_mb}").strip()
 
 
+def _validate_tavern_session_dir(session_dir: str) -> None:
+    """Reject symlinked session ``.gemini`` runtime ancestors before spawning node."""
+    if not session_dir:
+        return
+    gemini_dir = Path(session_dir) / ".gemini"
+    cfg_dir = gemini_dir / "config"
+    plugins_dir = cfg_dir / "plugins"
+    wrapper_root = plugins_dir / "tavern-in-agy"
+    for p in (gemini_dir, cfg_dir, plugins_dir, wrapper_root):
+        if p.is_symlink():
+            raise ValueError("unsafe runtime directory")
+
+
 async def call_tavern(
     command: str,
     *args: str,
@@ -515,6 +528,7 @@ async def call_tavern(
 
     async with _get_async_lock():
         try:
+            _validate_tavern_session_dir(session_dir)
             lock_fd = await asyncio.to_thread(_acquire_tracked_lock)
             if fcntl is not None and lock_fd is None:
                 allow_missing_status = command == "status" and _data_dir_absent_and_safe(data_dir)
@@ -530,6 +544,7 @@ async def call_tavern(
                 env["WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS"] = "1"
             else:
                 env.pop("WECHATBRIDGE_ALLOW_UNSAFE_SPRESET_JS", None)
+            _validate_tavern_session_dir(session_dir)
             wrapper_root = Path(session_dir) / ".gemini/config/plugins/tavern-in-agy"
             if (wrapper_root / "dist").is_dir():
                 plugin_root = str(wrapper_root)
