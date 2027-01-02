@@ -264,6 +264,8 @@ async def _run_agy_default_model_fallback(
             return RunResult(text=EMPTY_REPLY, artifacts=artifacts,
                              status=RunStatus.EMPTY, backend="agy")
         display = _strip_file_links(cleaned)
+        if display:
+            display = redact_sensitive_text(display, session_dir=session_dir)
         if first:
             mark_initialized(session_dir, backend="agy")
         return RunResult(text=display, artifacts=artifacts,
@@ -272,8 +274,9 @@ async def _run_agy_default_model_fallback(
     # before returning the error -- communicate() only reaps the root, and a
     # surviving background child would keep holding the session files.
     await terminate_process(proc, graceful=False, pgid=proc.pid)
+    safe_err = redact_sensitive_text(err or out, session_dir=session_dir)
     return build_cli_error_result(
-        err or out or "process exited abnormally", backend="agy"
+        safe_err or "process exited abnormally", backend="agy"
     )
 
 
@@ -346,12 +349,14 @@ async def _run_agy_fresh_session_retry(
         # Non-zero retry: even non-empty stdout is NOT a success reply, never
         # mark initialized, never loop. Classify from the retry stderr, else
         # fall back to the first-round stderr that triggered this retry.
+        safe_r_stderr = redact_sensitive_text(r_stderr_text, session_dir=session_dir)
+        safe_first_stderr = redact_sensitive_text(first_stderr, session_dir=session_dir)
         logger.warning(
             "agy fresh-session retry exited with code %s: %.200s",
-            r_process.returncode, r_stderr_text,
+            r_process.returncode, safe_r_stderr,
         )
         err = build_cli_error_result(
-            r_stderr_text or first_stderr, backend="agy", model=model
+            safe_r_stderr or safe_first_stderr, backend="agy", model=model
         )
         return replace(err, text=notice + "\n\n" + err.text)
 
@@ -374,6 +379,8 @@ async def _run_agy_fresh_session_retry(
     if r_extra:
         r_artifacts = merge_artifact_groups(r_artifacts, r_extra)
     r_display = _strip_file_links(r_cleaned)
+    if r_display:
+        r_display = redact_sensitive_text(r_display, session_dir=session_dir)
     mark_initialized(session_dir, backend="agy")
     prefixes = [p for p in (extra_notice, notice) if p]
     if out_notices is not None and prefixes:
@@ -407,45 +414,112 @@ def _session_auth_is_regular(path: str) -> bool:
         return False
 
 
-def _validate_agy_oauth_token_file(path: str) -> bool:
-    """Strictly validate a candidate antigravity-oauth-token file before promote.
-
-    Requires a non-empty regular file (``O_NOFOLLOW``, refuses symlinks), valid
-    UTF-8 JSON ``dict``, with top-level ``"token"`` being a ``dict`` containing
-    a non-empty string ``"access_token"`` or ``"refresh_token"``. Never logs
-    token values.
-    """
-    fd = -1
+def _is_same_dir(path_a: str, path_b: str) -> bool:
+    """True if *path_a* and *path_b* refer to the same directory (realpath or samefile)."""
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_AGY_TOKEN_BYTES:
-            return False
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(path, flags)
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0 or fst.st_size > _MAX_AGY_TOKEN_BYTES:
-            return False
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_AGY_TOKEN_BYTES:
-                return False
-            chunks.append(chunk)
-        if total <= 0:
-            return False
-        data = json.loads(b"".join(chunks).decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        if os.path.realpath(path_a) == os.path.realpath(path_b):
+            return True
+    except OSError:
+        pass
+    try:
+        if os.path.exists(path_a) and os.path.exists(path_b) and os.path.samefile(path_a, path_b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _is_same_file_lstat(dest: str, host_target: str) -> bool:
+    """True if existing *dest* (via lstat) shares inode/device with *host_target* (via stat)."""
+    try:
+        if os.path.exists(dest) and os.path.exists(host_target):
+            return os.path.samestat(os.lstat(dest), os.stat(host_target))
+    except OSError:
+        pass
+    return False
+
+
+def _resolve_agy_dir_ancestors(antigravity_dir: str, session_dir: str = "") -> tuple[str, str, str]:
+    """Return ``(session_dir, gemini_dir, norm_antigravity_dir)`` without resolving symlinks."""
+    norm_agy = os.path.normpath(antigravity_dir)
+    if session_dir:
+        sess = os.path.normpath(session_dir)
+        return sess, os.path.join(sess, ".gemini"), norm_agy
+    parent = os.path.dirname(norm_agy)
+    if os.path.basename(norm_agy) == "antigravity-cli" and os.path.basename(parent) == ".gemini":
+        return os.path.dirname(parent), parent, norm_agy
+    return "", "", norm_agy
+
+
+def _is_same_home_as_host(session_dir: str) -> bool:
+    """True when *session_dir* itself is the bridge host HOME (self-protection exemption)."""
+    if not session_dir:
         return False
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    host_home = _host_home()
+    if host_home == "~":
+        host_home = os.path.expanduser("~")
+    return _is_same_dir(session_dir, host_home)
+
+
+def _validate_agy_dir_ancestors(antigravity_dir: str, session_dir: str = "") -> bool:
+    """Reject symlinked or escaping ``.gemini`` / ``antigravity-cli`` ancestors.
+
+    Checks each level with ``os.lstat`` (never following symlinks) and ensures
+    resolved ``realpath`` stays under ``realpath(session_dir)``. Same-HOME /
+    same-host-dir self-protection is exempted so a host whose own ``~/.gemini``
+    is symlinked is never blocked when running in host-home mode.
+    """
+    sess, gemini_dir, norm_agy = _resolve_agy_dir_ancestors(antigravity_dir, session_dir)
+    host_dir = os.path.normpath(os.path.dirname(_host_agy_token_path()))
+    if norm_agy == host_dir or _is_same_home_as_host(sess):
+        return True
+
+    sess_real = ""
+    if sess:
+        try:
+            sess_real = os.path.realpath(sess)
+        except OSError:
+            logger.warning(
+                "Refusing agy auth dir with unresolvable session dir %s",
+                redact_sensitive_text(sess),
+            )
+            return False
+
+    for p in [d for d in (gemini_dir, norm_agy) if d]:
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.warning(
+                "Refusing agy auth dir %s (lstat failed: %s)",
+                redact_sensitive_text(p, session_dir=sess),
+                redact_sensitive_text(str(e), session_dir=sess),
+            )
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            logger.warning(
+                "Refusing symlinked/non-dir agy auth ancestor %s",
+                redact_sensitive_text(p, session_dir=sess),
+            )
+            return False
+        if sess_real and not path_is_under(p, sess_real):
+            logger.warning(
+                "Refusing escaped agy auth ancestor %s",
+                redact_sensitive_text(p, session_dir=sess),
+            )
+            return False
+    return True
+
+
+def _is_valid_agy_oauth_token_bytes(raw_bytes: bytes) -> bool:
+    """In-memory strict JSON schema validator for antigravity-oauth-token bytes."""
+    if not raw_bytes or len(raw_bytes) > _MAX_AGY_TOKEN_BYTES:
+        return False
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
     if not isinstance(data, dict):
         return False
     tok = data.get("token")
@@ -458,50 +532,74 @@ def _validate_agy_oauth_token_file(path: str) -> bool:
     return has_access or has_refresh
 
 
-def _atomic_copy_agy_auth(src: str, dst: str) -> bool:
-    """Atomically copy regular file *src* -> *dst* with 0600 permissions.
+def _read_regular_agy_token(
+    path: str, *, validate: bool = False,
+) -> tuple[bytes, os.stat_result] | None:
+    """Read a regular antigravity-oauth-token in a single O_NOFOLLOW fd open.
 
-    Uses a random sibling temp file opened with ``O_CREAT|O_EXCL|O_NOFOLLOW``
-    and mode ``0o600``, committed via ``os.replace``. Never logs token values.
+    Returns ``(raw_bytes, fstat_result)`` or ``None`` if *path* is not a
+    non-empty regular file within ``_MAX_AGY_TOKEN_BYTES``, unreadable, or
+    (when *validate* is True) fails strict OAuth JSON schema validation.
+    Never logs token values.
     """
-    sfd = -1
-    payload = b""
+    fd = -1
     try:
-        st = os.lstat(src)
+        st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_AGY_TOKEN_BYTES:
-            return False
-        rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        sfd = os.open(src, rflags)
-        fst = os.fstat(sfd)
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0 or fst.st_size > _MAX_AGY_TOKEN_BYTES:
-            return False
+            return None
         chunks: list[bytes] = []
         total = 0
         while True:
-            chunk = os.read(sfd, 65536)
+            chunk = os.read(fd, 65536)
             if not chunk:
                 break
             total += len(chunk)
             if total > _MAX_AGY_TOKEN_BYTES:
-                return False
+                return None
             chunks.append(chunk)
         if total <= 0:
-            return False
-        payload = b"".join(chunks)
-    except OSError as e:
-        logger.error(
-            "Atomic read agy token %s failed: %s",
-            redact_sensitive_text(src),
-            redact_sensitive_text(str(e)),
-        )
-        return False
+            return None
+        raw = b"".join(chunks)
+    except OSError:
+        return None
     finally:
-        if sfd >= 0:
+        if fd >= 0:
             try:
-                os.close(sfd)
+                os.close(fd)
             except OSError:
                 pass
+    if validate and not _is_valid_agy_oauth_token_bytes(raw):
+        return None
+    return raw, fst
 
+
+def _validate_agy_oauth_token_file(path: str) -> bool:
+    """Strictly validate a candidate antigravity-oauth-token file before promote.
+
+    Requires a non-empty regular file (``O_NOFOLLOW``, refuses symlinks), valid
+    UTF-8 JSON ``dict``, with top-level ``"token"`` being a ``dict`` containing
+    a non-empty string ``"access_token"`` or ``"refresh_token"``. Never logs
+    token values.
+    """
+    return _read_regular_agy_token(path, validate=True) is not None
+
+
+def _atomic_write_agy_auth_bytes(
+    payload: bytes, dst: str, *, source_stat: os.stat_result | None = None,
+) -> bool:
+    """Atomically write *payload* to *dst* with 0600 permissions.
+
+    Uses a random sibling temp file opened with ``O_CREAT|O_EXCL|O_NOFOLLOW``
+    and mode ``0o600``, optionally preserves ``(st_atime_ns, st_mtime_ns)``
+    from *source_stat*, and commits via ``os.replace``. Never logs token values.
+    """
+    if not payload or len(payload) > _MAX_AGY_TOKEN_BYTES:
+        return False
     dst_dir = os.path.dirname(dst)
     tmp_path = os.path.join(
         dst_dir,
@@ -512,13 +610,18 @@ def _atomic_copy_agy_auth(src: str, dst: str) -> bool:
     try:
         wfd = os.open(tmp_path, wflags, 0o600)
         tmp_created = True
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
         with os.fdopen(wfd, "wb") as fout:
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
             fout.write(payload)
             fout.flush()
+        if source_stat is not None:
+            try:
+                os.utime(tmp_path, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+            except OSError:
+                pass
         os.replace(tmp_path, dst)
         tmp_created = False
         return True
@@ -537,77 +640,165 @@ def _atomic_copy_agy_auth(src: str, dst: str) -> bool:
                 pass
 
 
+def _atomic_copy_agy_auth(src: str, dst: str) -> bool:
+    """Atomically copy regular file *src* -> *dst* with 0600 permissions."""
+    read_res = _read_regular_agy_token(src, validate=False)
+    if read_res is None:
+        logger.error(
+            "Atomic read agy token %s failed",
+            redact_sensitive_text(src),
+        )
+        return False
+    payload, src_stat = read_res
+    return _atomic_write_agy_auth_bytes(payload, dst, source_stat=src_stat)
+
+
+def _atomic_replace_agy_symlink(target: str, dest: str) -> bool:
+    """Atomically replace *dest* with a symlink pointing to *target*.
+
+    Creates a random sibling symlink in ``dirname(dest)`` and commits via
+    ``os.replace`` so concurrent readers never observe an ``ENOENT`` window.
+    Falls back to atomic 0600 file copy when symlinks are unsupported.
+    """
+    dest_dir = os.path.dirname(dest)
+    tmp_link = os.path.join(
+        dest_dir,
+        f".antigravity-oauth-token.lnk.{os.getpid()}.{secrets.token_hex(8)}",
+    )
+    tmp_created = False
+    try:
+        os.symlink(target, tmp_link)
+        tmp_created = True
+        os.replace(tmp_link, dest)
+        tmp_created = False
+        return True
+    except OSError as sym_err:
+        logger.warning(
+            "Atomic symlink %s -> %s failed (%s); falling back to atomic copy",
+            redact_sensitive_text(dest),
+            redact_sensitive_text(target),
+            redact_sensitive_text(str(sym_err)),
+        )
+        if tmp_created:
+            try:
+                os.unlink(tmp_link)
+            except OSError:
+                pass
+            tmp_created = False
+        return _atomic_copy_agy_auth(target, dest)
+    finally:
+        if tmp_created:
+            try:
+                os.unlink(tmp_link)
+            except OSError:
+                pass
+
+
 def _promote_session_agy_auth(antigravity_dir: str) -> bool:
     """Promote a refreshed regular session antigravity-oauth-token back to host.
 
     agy refreshes expiring OAuth tokens via temp-file + rename, replacing the
-    session symlink with a regular file. Validate strictly, write back to host
-    atomically (0600, creating 0700 host dir if missing), and rebuild the
-    session symlink to ``realpath(host_token)``. Never unlinks the session
-    regular file when validation or atomic write fails.
+    session symlink with a regular file. Validates via a single O_NOFOLLOW fd
+    read, guards against symlinked ancestors / same-inode self-clobber / newer
+    host credentials (``mtime_ns``), writes back the exact validated bytes
+    atomically (0600, preserving source timestamps, creating 0700 host dir if
+    missing) to ``realpath(host)``, and atomically replaces ``dest`` with a
+    symlink. Also repairs a tampered/divergent session leaf symlink back to
+    host. Never unlinks an invalid regular session file on validation or write
+    failure.
     """
+    if not _validate_agy_dir_ancestors(antigravity_dir):
+        return False
     dest = os.path.join(antigravity_dir, "antigravity-oauth-token")
-    if not _session_auth_is_regular(dest):
-        return True
     host = _host_agy_token_path()
     host_dir = os.path.dirname(host)
-    try:
-        if os.path.realpath(antigravity_dir) == os.path.realpath(host_dir):
-            return True
-    except OSError:
-        pass
-    if not _validate_agy_oauth_token_file(dest):
+    if _is_same_dir(antigravity_dir, host_dir):
+        return True
+
+    host_exists = os.path.isfile(host)
+    host_target = os.path.realpath(host) if host_exists else host
+    if host_exists and _is_same_file_lstat(dest, host_target):
+        return True
+
+    # Repair tampered/divergent leaf symlink (e.g. pointed to ~/.ssh or /etc/shadow)
+    if os.path.islink(dest):
+        if host_exists:
+            try:
+                dest_real = os.path.realpath(dest)
+            except OSError:
+                dest_real = ""
+            if dest_real != host_target:
+                logger.warning(
+                    "Repairing divergent session agy token symlink %s -> %s",
+                    redact_sensitive_text(dest),
+                    redact_sensitive_text(host_target),
+                )
+                return _atomic_replace_agy_symlink(host_target, dest)
+        return True
+
+    if not _session_auth_is_regular(dest):
+        return True
+
+    dest_read = _read_regular_agy_token(dest, validate=True)
+    if dest_read is None:
         logger.warning(
             "Refusing to promote invalid/corrupt session agy token %s (host %s untouched)",
             redact_sensitive_text(dest),
             redact_sensitive_text(host),
         )
         return False
+    raw_bytes, dest_stat = dest_read
+
+    # Concurrent mtime_ns rollback guard: if host_target already exists, is
+    # strictly newer than dest, and passes strict schema validation (e.g. admin
+    # ran `agy login` mid-turn or a sibling instance promoted newer creds),
+    # never overwrite host_target — atomically re-link stale dest to host_target.
+    if host_exists:
+        host_read = _read_regular_agy_token(host_target, validate=True)
+        if host_read is not None:
+            _, host_stat = host_read
+            if host_stat.st_mtime_ns > dest_stat.st_mtime_ns:
+                logger.info(
+                    "Host agy token %s is newer than session token; re-linking without overwrite",
+                    redact_sensitive_text(host_target),
+                )
+                return _atomic_replace_agy_symlink(host_target, dest)
+
+    target_dir = os.path.dirname(host_target)
     try:
-        if not os.path.isdir(host_dir):
-            os.makedirs(host_dir, mode=0o700, exist_ok=True)
+        if not os.path.isdir(target_dir):
+            os.makedirs(target_dir, mode=0o700, exist_ok=True)
             try:
-                os.chmod(host_dir, 0o700)
+                os.chmod(target_dir, 0o700)
             except OSError:
                 pass
     except OSError as e:
         logger.error(
             "Cannot create host agy dir %s: %s",
-            redact_sensitive_text(host_dir),
+            redact_sensitive_text(target_dir),
             redact_sensitive_text(str(e)),
         )
         return False
-    if not _atomic_copy_agy_auth(dest, host):
+
+    if not _atomic_write_agy_auth_bytes(raw_bytes, host_target, source_stat=dest_stat):
         logger.error(
             "Promote session agy token failed; keeping %s (host %s untouched)",
             redact_sensitive_text(dest),
-            redact_sensitive_text(host),
+            redact_sensitive_text(host_target),
         )
         return False
+
     try:
-        host_real = os.path.realpath(host)
-        os.unlink(dest)
-        try:
-            os.symlink(host_real, dest)
-        except OSError as sym_err:
-            logger.warning(
-                "Re-link %s failed (%s); restoring atomic copy from host",
-                redact_sensitive_text(dest),
-                redact_sensitive_text(str(sym_err)),
-            )
-            return _atomic_copy_agy_auth(host_real, dest)
-        logger.info(
-            "Promoted session antigravity-oauth-token -> %s",
-            redact_sensitive_text(host_real),
-        )
-        return True
-    except OSError as e:
-        logger.error(
-            "Re-link %s after promote failed: %s",
-            redact_sensitive_text(dest),
-            redact_sensitive_text(str(e)),
-        )
+        host_real = os.path.realpath(host_target)
+    except OSError:
+        host_real = host_target
+    if not _atomic_replace_agy_symlink(host_real, dest):
         return False
+    logger.info(
+        "Promoted session antigravity-oauth-token -> %s",
+        redact_sensitive_text(host_real),
+    )
+    return True
 
 
 def _sync_agy_auth(antigravity_dir: str) -> bool:
@@ -616,109 +807,96 @@ def _sync_agy_auth(antigravity_dir: str) -> bool:
     Legacy smooth-upgrade guard when session ``token_dst`` is a regular file:
       - Host ``token_src`` missing: validate and promote ``token_dst`` to host.
       - Host ``token_src`` present: promote ONLY when ``token_dst`` is valid AND
-        ``dst_stat.st_mtime > src_stat.st_mtime``; when
-        ``src_stat.st_mtime >= dst_stat.st_mtime`` (host updated or switched
-        account via ``agy login``), delete stale regular ``token_dst`` and
-        rebuild the symlink to ``realpath(token_src)`` without overwriting host.
+        ``dst_stat.st_mtime_ns > src_stat.st_mtime_ns``; when
+        ``src_stat.st_mtime_ns >= dst_stat.st_mtime_ns`` (host updated or switched
+        account via ``agy login``), atomically replace stale regular ``token_dst``
+        with a symlink to ``realpath(token_src)`` without overwriting host.
     Falls back to atomic file copy (0600) if symlinks are unsupported.
     """
+    if not _validate_agy_dir_ancestors(antigravity_dir):
+        return False
     token_src = _host_agy_token_path()
+    host_dir = os.path.dirname(token_src)
     token_dst = os.path.join(antigravity_dir, "antigravity-oauth-token")
+    if _is_same_dir(antigravity_dir, host_dir):
+        return os.path.isfile(token_src)
+
+    host_exists = os.path.isfile(token_src)
+    host_target = os.path.realpath(token_src) if host_exists else token_src
+    if host_exists and _is_same_file_lstat(token_dst, host_target):
+        return True
+
+    if _session_auth_is_regular(token_dst):
+        if not host_exists:
+            return _promote_session_agy_auth(antigravity_dir)
+        try:
+            dst_stat = os.lstat(token_dst)
+            src_stat = os.stat(host_target)
+        except OSError as e:
+            logger.warning(
+                "Failed to stat agy auth files: %s",
+                redact_sensitive_text(str(e)),
+            )
+            return False
+        if os.path.samestat(dst_stat, src_stat):
+            return True
+        if src_stat.st_mtime_ns >= dst_stat.st_mtime_ns:
+            ok = _atomic_replace_agy_symlink(host_target, token_dst)
+            if ok:
+                logger.info(
+                    "Linked session antigravity-oauth-token -> %s",
+                    redact_sensitive_text(host_target),
+                )
+            return ok
+        return _promote_session_agy_auth(antigravity_dir)
+
+    if not host_exists:
+        return False
+
     try:
-        if os.path.realpath(antigravity_dir) == os.path.realpath(os.path.dirname(token_src)):
-            return os.path.isfile(token_src)
+        if (
+            os.path.islink(token_dst)
+            and os.path.realpath(token_dst) == host_target
+            and os.path.isfile(token_dst)
+        ):
+            return True
     except OSError:
         pass
 
-    if _session_auth_is_regular(token_dst):
-        if not os.path.isfile(token_src):
-            if not _promote_session_agy_auth(antigravity_dir):
-                return False
-        else:
-            try:
-                dst_stat = os.lstat(token_dst)
-                src_stat = os.stat(token_src)
-            except OSError as e:
-                logger.warning(
-                    "Failed to stat agy auth files: %s",
-                    redact_sensitive_text(str(e)),
-                )
-                return False
-            if os.path.samestat(dst_stat, src_stat):
-                return True
-            if src_stat.st_mtime >= dst_stat.st_mtime:
-                try:
-                    os.unlink(token_dst)
-                except OSError as e:
-                    logger.warning(
-                        "Failed to remove stale session agy token %s: %s",
-                        redact_sensitive_text(token_dst),
-                        redact_sensitive_text(str(e)),
-                    )
-                    return False
-            else:
-                if not _promote_session_agy_auth(antigravity_dir):
-                    return False
-
-    if not os.path.isfile(token_src):
-        return False
-
-    try:
-        src_real = os.path.realpath(token_src)
-        if os.path.islink(token_dst) or os.path.exists(token_dst):
-            try:
-                if (
-                    os.path.islink(token_dst)
-                    and os.path.realpath(token_dst) == src_real
-                    and os.path.isfile(token_dst)
-                ):
-                    return True
-            except OSError:
-                pass
-            try:
-                os.unlink(token_dst)
-            except OSError:
-                pass
-
-        try:
-            os.symlink(src_real, token_dst)
-            logger.info(
-                "Linked session antigravity-oauth-token -> %s",
-                redact_sensitive_text(src_real),
-            )
-            return True
-        except OSError as e:
-            logger.warning(
-                "symlink antigravity-oauth-token failed (%s), falling back to copy",
-                redact_sensitive_text(str(e)),
-            )
-            return _atomic_copy_agy_auth(src_real, token_dst)
-    except OSError as e:
-        logger.warning(
-            "Failed to sync antigravity-oauth-token into %s: %s",
-            redact_sensitive_text(antigravity_dir),
-            redact_sensitive_text(str(e)),
+    ok = _atomic_replace_agy_symlink(host_target, token_dst)
+    if ok:
+        logger.info(
+            "Linked session antigravity-oauth-token -> %s",
+            redact_sensitive_text(host_target),
         )
-        return False
+    return ok
 
 
 def _ensure_gemini_dir_core() -> str:
     """Ensure per-user .gemini directory with auth token and default persona.
 
     Creates session/.gemini/antigravity-cli/ for agy auth and conversations.
-    Symlinks host auth token (with bidirectional refresh promote) and copies
-    default GEMINI.md (persona) on first use.
-    Returns session_dir path (for use as HOME when running agy).
+    Rejects symlinked ``.gemini`` / ``antigravity-cli`` ancestors before
+    ``makedirs`` / ``chmod 0o700`` / auth sync, symlinks host auth token (with
+    bidirectional refresh promote), and copies default GEMINI.md (persona) on
+    first use. Returns session_dir path (for use as HOME when running agy).
     """
     session_dir = ensure_session_dir()
     gemini_dir = os.path.join(session_dir, ".gemini")
     antigravity_dir = os.path.join(gemini_dir, "antigravity-cli")
+    if not _validate_agy_dir_ancestors(antigravity_dir, session_dir):
+        return session_dir
     os.makedirs(antigravity_dir, exist_ok=True)
-    try:
-        os.chmod(gemini_dir, 0o700)
-        os.chmod(antigravity_dir, 0o700)
-    except OSError:
-        pass
+    # Re-verify after makedirs (mirrors pig.py:263) so a symlink planted before
+    # makedirs cannot receive chmod 0o700 or auth symlink writes.
+    if not _validate_agy_dir_ancestors(antigravity_dir, session_dir):
+        return session_dir
+    for d in (gemini_dir, antigravity_dir):
+        try:
+            if not os.path.islink(d):
+                os.chmod(d, 0o700)
+        except OSError:
+            pass
 
     _sync_agy_auth(antigravity_dir)
 
@@ -809,7 +987,11 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                 mark_initialized(session_dir, backend="agy")
             raw_msgs = post.get("formattedMessages")
             cleaned_msgs = (
-                [_strip_file_links(m) for m in raw_msgs if isinstance(m, str) and m.strip()]
+                [
+                    redact_sensitive_text(_strip_file_links(m), session_dir=session_dir)
+                    for m in raw_msgs
+                    if isinstance(m, str) and m.strip()
+                ]
                 if isinstance(raw_msgs, list)
                 else []
             )
@@ -818,7 +1000,10 @@ async def run_agy(prompt: str, timeout: int = None) -> RunResult:
                 body = cleaned_msgs[0]
                 extra_texts = tuple(cleaned_msgs[1:])
             else:
-                body = _strip_file_links(post.get("formattedText") or "")
+                body = redact_sensitive_text(
+                    _strip_file_links(post.get("formattedText") or ""),
+                    session_dir=session_dir,
+                )
                 extra_texts = ()
             if rp_notices:
                 notice_block = "\n\n".join(rp_notices)
@@ -1018,17 +1203,21 @@ async def _run_agy_impl(
         artifacts = await asyncio.to_thread(_extract_and_filter, stdout_text)
 
         # Clean display text
-        display = clean_output(stdout_text) or EMPTY_REPLY
+        cleaned = clean_output(stdout_text)
+        display = cleaned or EMPTY_REPLY
 
         # Strip file link targets / bare file:/// URIs from display so
         # server paths never leak to WeChat users (shared with dsh).
         display = _strip_file_links(display)
+        if cleaned and display:
+            display = redact_sensitive_text(display, session_dir=session_dir)
 
         if process.returncode != 0:
+            safe_stderr = redact_sensitive_text(stderr_text, session_dir=session_dir)
             logger.warning(
                 "agy exited with code %s: %.200s",
                 process.returncode,
-                stderr_text,
+                safe_stderr,
             )
             # Claude third-party quota exhausted: auto-fallback to the
             # default agy model exactly once (only for a Claude model, so we
@@ -1097,7 +1286,7 @@ async def _run_agy_impl(
                             env=env,
                             session_dir=session_dir,
                             timeout=timeout,
-                            first_stderr=getattr(fb, "raw_error", "") or stderr_text,
+                            first_stderr=getattr(fb, "raw_error", "") or safe_stderr,
                             model="",
                             extract_and_filter=_extract_and_filter,
                             extra_notice=format_notice(
@@ -1147,7 +1336,7 @@ async def _run_agy_impl(
                     env=env,
                     session_dir=session_dir,
                     timeout=timeout,
-                    first_stderr=stderr_text,
+                    first_stderr=safe_stderr,
                     model=model,
                     extract_and_filter=_extract_and_filter,
                     out_notices=rp_notices,
@@ -1193,7 +1382,7 @@ async def _run_agy_impl(
                                 backend="agy", model=model,
                             )
                         return build_cli_error_result(
-                            stderr_text, backend="agy", model=model
+                            safe_stderr, backend="agy", model=model
                         )
                     except (asyncio.CancelledError, Exception):
                         await terminate_process(retry_process, graceful=False)
@@ -1236,7 +1425,7 @@ async def _run_agy_impl(
                             env=env,
                             session_dir=session_dir,
                             timeout=timeout,
-                            first_stderr=r_stderr_text or stderr_text,
+                            first_stderr=redact_sensitive_text(r_stderr_text, session_dir=session_dir) or safe_stderr,
                             model=model,
                             extract_and_filter=_extract_and_filter,
                             out_notices=rp_notices,
@@ -1253,9 +1442,10 @@ async def _run_agy_impl(
                         )
                         if r_extra:
                             r_artifacts = merge_artifact_groups(r_artifacts, r_extra)
-                        r_display = clean_output(r_stdout_text) or EMPTY_REPLY
-                        r_display = _strip_file_links(r_display)
                         r_cleaned = clean_output(r_stdout_text)
+                        r_display = _strip_file_links(r_cleaned or EMPTY_REPLY)
+                        if r_cleaned and r_display:
+                            r_display = redact_sensitive_text(r_display, session_dir=session_dir)
                         if r_cleaned and first:
                             mark_initialized(session_dir, backend="agy")
                         return RunResult(
@@ -1273,21 +1463,22 @@ async def _run_agy_impl(
                             error_category=ErrorCategory.CASCADE_TIMEOUT,
                             backend="agy", model=model,
                         )
+                    safe_r_stderr = redact_sensitive_text(r_stderr_text, session_dir=session_dir)
                     return build_cli_error_result(
-                        r_stderr_text or stderr_text, backend="agy", model=model
+                        safe_r_stderr or safe_stderr, backend="agy", model=model
                     )
                 return build_cli_error_result(
-                    stderr_text, backend="agy", model=model
+                    safe_stderr, backend="agy", model=model
                 )
             # Non-zero exit: never treat raw stdout as a normal success reply,
             # but preserve any valid non-sensitive artifacts already emitted.
-            raw = stderr_text or stdout_text or display or "process exited abnormally"
+            safe_stdout = redact_sensitive_text(stdout_text, session_dir=session_dir)
+            raw = safe_stderr or safe_stdout or display or "process exited abnormally"
             return build_cli_error_result(
                 raw, backend="agy", model=model, artifacts=artifacts
             )
 
         # Success path only — construct status from cleaned stdout, not cards.
-        cleaned = clean_output(stdout_text)
         if cleaned and first:
             mark_initialized(session_dir, backend="agy")
 
@@ -1401,14 +1592,18 @@ async def _run_agy_subcommand(subcmd_args: list) -> RunResult:
                 " ".join(subcmd_args),
                 process.returncode,
             )
+            safe_err = redact_sensitive_text(
+                stderr_text or stdout_text, session_dir=session_dir
+            )
             return build_cli_error_result(
-                stderr_text or stdout_text or "终端指令执行失败",
+                safe_err or "终端指令执行失败",
                 backend="agy",
             )
 
         cleaned = clean_output(stdout_text)
         if not cleaned:
             return RunResult(text=EMPTY_REPLY, status=RunStatus.EMPTY, backend="agy")
+        cleaned = redact_sensitive_text(cleaned, session_dir=session_dir)
         return RunResult(text=cleaned, status=RunStatus.OK, backend="agy")
 
     except asyncio.TimeoutError:

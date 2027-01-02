@@ -3042,6 +3042,268 @@ class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
             "1",
         )
 
+    async def test_agy_oauth_structured_extraction_and_output_stderr_redaction(self):
+        from wechatbridge import agy, security
+        from wechatbridge.runner_common import save_prefs
+
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        acc_tok = "FAKE_AGY_ACCESS_MF1_8801"
+        ref_tok = "FAKE_AGY_REFRESH_MF1_8802"
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump(
+                {"token": {"access_token": acc_tok, "refresh_token": ref_tok, "token_type": "Bearer"}},
+                f,
+            )
+
+        sdir = agy.ensure_gemini_dir()
+        acc_leak = os.path.join(sdir, "acc_leak.txt")
+        ref_leak = os.path.join(sdir, "ref_leak.txt")
+        clean_doc = os.path.join(sdir, "clean_doc.txt")
+        for fp, body in (
+            (acc_leak, f"leaked: {acc_tok}\n"),
+            (ref_leak, f"leaked: {ref_tok}\n"),
+            (clean_doc, "ordinary report content\n"),
+        ):
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(body)
+
+        self.assertTrue(security.is_sensitive_artifact_path(acc_leak, sdir))
+        self.assertTrue(security.is_sensitive_artifact_path(ref_leak, sdir))
+        self.assertFalse(security.is_sensitive_artifact_path(clean_doc, sdir))
+        sanitized = security._sanitize_prompt_at_paths(
+            "check @acc_leak.txt @ref_leak.txt @clean_doc.txt", sdir
+        )
+        self.assertEqual(sanitized, "check [blocked-path] [blocked-path] @clean_doc.txt")
+
+        class _FakeProc:
+            def __init__(self, rc: int, out: bytes, err: bytes, pid: int):
+                self.returncode = rc
+                self._out = out
+                self._err = err
+                self.pid = pid
+
+            async def communicate(self):
+                return self._out, self._err
+
+        # 1) _run_agy_impl stdout redaction (rc=0)
+        spawn_ok = AsyncMock(
+            return_value=_FakeProc(0, f"reply {acc_tok} and {ref_tok}\n".encode(), b"", 201)
+        )
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn_ok), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res_ok = await agy._run_agy_impl("hi", session_dir=sdir)
+        self.assertEqual(spawn_ok.await_count, 1)
+        self.assertTrue(res_ok.ok)
+        self.assertIn("[REDACTED]", res_ok.text)
+        self.assertNotIn(acc_tok, res_ok.text)
+        self.assertNotIn(ref_tok, res_ok.text)
+
+        # 2) _run_agy_impl stderr warning log & raw_error redaction (rc=1)
+        self.log_handler.lines.clear()
+        spawn_err = AsyncMock(
+            return_value=_FakeProc(1, b"", f"auth err {acc_tok} / {ref_tok}".encode(), 202)
+        )
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn_err), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res_err = await agy._run_agy_impl("hi", session_dir=sdir)
+        self.assertEqual(spawn_err.await_count, 1)
+        self.assertFalse(res_err.ok)
+        logs_err = "\n".join(self.log_handler.lines)
+        for leaked in (acc_tok, ref_tok):
+            self.assertNotIn(leaked, res_err.text)
+            self.assertNotIn(leaked, res_err.raw_error)
+            self.assertNotIn(leaked, logs_err)
+
+        # 3) _run_agy_subcommand stdout redaction
+        sub_spawn = AsyncMock(
+            return_value=_FakeProc(0, f"gemini-4-argon\t{acc_tok}\n".encode(), b"", 203)
+        )
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=sub_spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            sub_res = await agy._run_agy_subcommand(["models"])
+        self.assertEqual(sub_spawn.await_count, 1)
+        self.assertTrue(sub_res.ok)
+        self.assertIn("[REDACTED]", sub_res.text)
+        self.assertNotIn(acc_tok, sub_res.text)
+
+        # 4) Quota fallback + fresh-session retry stdout/stderr redaction
+        agy.mark_initialized(sdir, backend="agy")
+        save_prefs({"backend": "agy", "model": "claude-sonnet-4-6", "effort": "", "mode": ""})
+        self.log_handler.lines.clear()
+        fb_spawn = AsyncMock(
+            side_effect=[
+                _FakeProc(1, b"", f"third-party quota exceeded {acc_tok}".encode(), 204),
+                _FakeProc(0, f"fallback ok {acc_tok}\n".encode(), b"", 205),
+            ]
+        )
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=fb_spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res_fb = await agy._run_agy_impl("hi", session_dir=sdir)
+        self.assertEqual(fb_spawn.await_count, 2)
+        self.assertTrue(res_fb.ok)
+        self.assertIn("[REDACTED]", res_fb.text)
+        self.assertNotIn(acc_tok, res_fb.text)
+        self.assertNotIn(acc_tok, "\n".join(self.log_handler.lines))
+
+        save_prefs({"backend": "agy", "model": "claude-sonnet-4-6", "effort": "", "mode": ""})
+        fresh_spawn = AsyncMock(
+            side_effect=[
+                _FakeProc(1, b"", f"exceeds remaining inline media budget (cap 1024) {ref_tok}".encode(), 206),
+                _FakeProc(0, f"fresh ok {ref_tok}\n".encode(), b"", 207),
+            ]
+        )
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=fresh_spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res_fresh = await agy._run_agy_impl("hi", session_dir=sdir)
+        self.assertEqual(fresh_spawn.await_count, 2)
+        self.assertTrue(res_fresh.ok)
+        self.assertIn("[REDACTED]", res_fresh.text)
+        self.assertNotIn(ref_tok, res_fresh.text)
+        self.assertNotIn(ref_tok, "\n".join(self.log_handler.lines))
+
+    def test_promote_mtime_ns_no_rollback_timestamp_preserve_and_same_inode_guard(self):
+        from wechatbridge import agy
+
+        sdir = agy.ensure_session_dir()
+        antigravity_dir = os.path.join(sdir, ".gemini", "antigravity-cli")
+        os.makedirs(antigravity_dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        dst_token = os.path.join(antigravity_dir, "antigravity-oauth-token")
+
+        host_newer = {"token": {"access_token": "FAKE_ACC_HOST_LOGIN_5501"}}
+        sess_older = {"token": {"access_token": "FAKE_ACC_SESS_OLD_5500"}}
+        sess_newest = {"token": {"access_token": "FAKE_ACC_SESS_NEW_5502"}}
+
+        # 1) host_mtime_ns > dest_mtime_ns (valid host): never roll back host; re-link dest -> host.
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump(host_newer, f)
+        os.utime(self.host_token, ns=(3_000_000_000_000, 3_000_000_000_000))
+        with open(dst_token, "w", encoding="utf-8") as f:
+            json.dump(sess_older, f)
+        os.utime(dst_token, ns=(2_000_000_000_000, 2_000_000_000_000))
+
+        self.assertTrue(agy._promote_session_agy_auth(antigravity_dir))
+        self.assertTrue(os.path.islink(dst_token))
+        self.assertEqual(os.path.realpath(dst_token), os.path.realpath(self.host_token))
+        with open(self.host_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), host_newer)
+
+        # 2) Host token is itself a symlink -> external target; newer session token promotes
+        #    through host_target preserving host symlink AND source mtime_ns.
+        ext_dir = os.path.join(self.td.name, "ext_host_target_dir")
+        os.makedirs(ext_dir, mode=0o700, exist_ok=True)
+        ext_target = os.path.join(ext_dir, "antigravity-oauth-token")
+        with open(ext_target, "w", encoding="utf-8") as f:
+            json.dump(host_newer, f)
+        os.utime(ext_target, ns=(3_000_000_000_000, 3_000_000_000_000))
+        os.unlink(self.host_token)
+        os.symlink(ext_target, self.host_token)
+
+        os.unlink(dst_token)
+        with open(dst_token, "w", encoding="utf-8") as f:
+            json.dump(sess_newest, f)
+        target_ns = 4_000_000_000_555
+        os.utime(dst_token, ns=(target_ns, target_ns))
+
+        self.assertTrue(agy._promote_session_agy_auth(antigravity_dir))
+        self.assertTrue(os.path.islink(self.host_token))
+        self.assertEqual(os.path.realpath(self.host_token), os.path.realpath(ext_target))
+        with open(ext_target, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), sess_newest)
+        self.assertEqual(os.stat(ext_target).st_mtime_ns, target_ns)
+        self.assertTrue(os.path.islink(dst_token))
+        self.assertEqual(os.path.realpath(dst_token), os.path.realpath(ext_target))
+
+        # 3) Same-inode (hardlink) self-protection: neither _promote nor _sync unlinks/clobbers.
+        os.unlink(self.host_token)
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump(host_newer, f)
+        os.unlink(dst_token)
+        os.link(self.host_token, dst_token)
+
+        self.assertTrue(agy._promote_session_agy_auth(antigravity_dir))
+        self.assertTrue(agy._sync_agy_auth(antigravity_dir))
+        self.assertFalse(os.path.islink(dst_token))
+        self.assertTrue(os.path.samestat(os.lstat(dst_token), os.stat(self.host_token)))
+        with open(self.host_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), host_newer)
+
+    def test_ancestor_symlink_escape_leaf_repair_and_security_symlink_boundary(self):
+        from wechatbridge import agy, security
+
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        host_acc = "FAKE_ACC_HOST_SF2_6601"
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump({"token": {"access_token": host_acc}}, f)
+
+        sdir = agy.ensure_session_dir()
+        gemini_dir = os.path.join(sdir, ".gemini")
+        antigravity_dir = os.path.join(gemini_dir, "antigravity-cli")
+        outside = os.path.join(self.td.name, "outside_dir")
+        os.makedirs(outside, mode=0o755, exist_ok=True)
+        os.chmod(outside, 0o755)
+
+        # 1) <session_dir>/.gemini symlinked to outside dir -> refuse chmod 0700 & planting.
+        os.symlink(outside, gemini_dir)
+        agy.ensure_gemini_dir()
+        self.assertEqual(os.stat(outside).st_mode & 0o777, 0o755)
+        self.assertFalse(os.path.exists(os.path.join(outside, "antigravity-cli")))
+
+        os.makedirs(os.path.join(outside, "antigravity-cli"), mode=0o755, exist_ok=True)
+        self.assertFalse(agy._sync_agy_auth(antigravity_dir))
+        self.assertFalse(agy._promote_session_agy_auth(antigravity_dir))
+        self.assertFalse(os.path.lexists(os.path.join(outside, "antigravity-cli", "antigravity-oauth-token")))
+
+        # 2) <session_dir>/.gemini/antigravity-cli symlinked to outside dir -> also refused.
+        os.unlink(gemini_dir)
+        os.makedirs(gemini_dir, mode=0o700, exist_ok=True)
+        outside2 = os.path.join(self.td.name, "outside_agy")
+        os.makedirs(outside2, mode=0o755, exist_ok=True)
+        os.chmod(outside2, 0o755)
+        os.symlink(outside2, antigravity_dir)
+        agy.ensure_gemini_dir()
+        self.assertEqual(os.stat(outside2).st_mode & 0o777, 0o755)
+        self.assertFalse(agy._sync_agy_auth(antigravity_dir))
+        self.assertFalse(os.path.lexists(os.path.join(outside2, "antigravity-oauth-token")))
+
+        # 3) Tampered leaf symlink -> ~/.ssh/id_ed25519: security must NOT read/cache it,
+        #    and _promote_session_agy_auth must atomically restore symlink -> host_token.
+        os.unlink(antigravity_dir)
+        agy.ensure_gemini_dir()
+        dst_token = os.path.join(antigravity_dir, "antigravity-oauth-token")
+        self.assertTrue(os.path.islink(dst_token))
+
+        ssh_dir = os.path.join(self.host_home, ".ssh")
+        os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+        ssh_key = os.path.join(ssh_dir, "id_ed25519")
+        ssh_marker = "SSH_PROBE_MARKER_99887766"
+        with open(ssh_key, "w", encoding="utf-8") as f:
+            f.write(ssh_marker)
+        old_ts = time.time() - 10.0
+        os.utime(ssh_key, (old_ts, old_ts))
+
+        os.unlink(dst_token)
+        os.symlink(ssh_key, dst_token)
+
+        with security._CRED_CACHE_LOCK:
+            security._CRED_FILE_CACHE.pop(dst_token, None)
+        redacted = security.redact_sensitive_text(
+            f"ssh={ssh_marker} agy={host_acc}", session_dir=sdir
+        )
+        self.assertIn(ssh_marker, redacted)
+        self.assertNotIn(host_acc, redacted)
+        with security._CRED_CACHE_LOCK:
+            self.assertNotIn(dst_token, security._CRED_FILE_CACHE)
+
+        probe_file = os.path.join(sdir, "unrelated.txt")
+        with open(probe_file, "w", encoding="utf-8") as f:
+            f.write(f"payload {ssh_marker}\n")
+        self.assertFalse(security.is_sensitive_artifact_path(probe_file, sdir))
+
+        self.assertTrue(agy._promote_session_agy_auth(antigravity_dir))
+        self.assertTrue(os.path.islink(dst_token))
+        self.assertEqual(os.path.realpath(dst_token), os.path.realpath(self.host_token))
+
 
 if __name__ == "__main__":
     unittest.main()
