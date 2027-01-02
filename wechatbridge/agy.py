@@ -3,6 +3,7 @@ agy CLI runner with per-user session isolation, output cleanup, and timeout prot
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -15,6 +16,11 @@ import sys
 import tempfile
 import time
 from urllib.parse import unquote
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows/non-POSIX
+    fcntl = None
 
 from .config import config
 from . import tavern_rp
@@ -694,18 +700,55 @@ def _atomic_replace_agy_symlink(target: str, dest: str) -> bool:
                 pass
 
 
+@contextlib.contextmanager
+def _agy_host_auth_lock(target_dir: str):
+    """Acquire a cross-process exclusive flock in *target_dir* for host token writes.
+
+    Opens ``.antigravity-oauth-token.lock`` with ``O_CREAT|O_RDWR|O_NOFOLLOW``
+    (0600) and locks with ``fcntl.flock(LOCK_EX)``. Never unlinks the lock file
+    on release so concurrent processes never diverge onto distinct inodes.
+    Degrades safely to a no-op when ``fcntl`` is unavailable (e.g. Windows).
+    """
+    if fcntl is None:
+        yield
+        return
+    lock_path = os.path.join(target_dir, ".antigravity-oauth-token.lock")
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, lock_flags, 0o600)
+    locked = False
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _promote_session_agy_auth(antigravity_dir: str) -> bool:
     """Promote a refreshed regular session antigravity-oauth-token back to host.
 
     agy refreshes expiring OAuth tokens via temp-file + rename, replacing the
     session symlink with a regular file. Validates via a single O_NOFOLLOW fd
     read, guards against symlinked ancestors / same-inode self-clobber / newer
-    host credentials (``mtime_ns``), writes back the exact validated bytes
-    atomically (0600, preserving source timestamps, creating 0700 host dir if
-    missing) to ``realpath(host)``, and atomically replaces ``dest`` with a
-    symlink. Also repairs a tampered/divergent session leaf symlink back to
-    host. Never unlinks an invalid regular session file on validation or write
-    failure.
+    host credentials (``mtime_ns`` checked under cross-process ``flock``),
+    writes back the exact validated bytes atomically (0600, preserving source
+    timestamps, creating 0700 host dir if missing) to ``realpath(host)``, and
+    atomically replaces ``dest`` with a symlink. Also repairs a tampered or
+    divergent session leaf symlink back to host. Never unlinks an invalid
+    regular session file on validation or write failure.
     """
     if not _validate_agy_dir_ancestors(antigravity_dir):
         return False
@@ -749,21 +792,6 @@ def _promote_session_agy_auth(antigravity_dir: str) -> bool:
         return False
     raw_bytes, dest_stat = dest_read
 
-    # Concurrent mtime_ns rollback guard: if host_target already exists, is
-    # strictly newer than dest, and passes strict schema validation (e.g. admin
-    # ran `agy login` mid-turn or a sibling instance promoted newer creds),
-    # never overwrite host_target — atomically re-link stale dest to host_target.
-    if host_exists:
-        host_read = _read_regular_agy_token(host_target, validate=True)
-        if host_read is not None:
-            _, host_stat = host_read
-            if host_stat.st_mtime_ns > dest_stat.st_mtime_ns:
-                logger.info(
-                    "Host agy token %s is newer than session token; re-linking without overwrite",
-                    redact_sensitive_text(host_target),
-                )
-                return _atomic_replace_agy_symlink(host_target, dest)
-
     target_dir = os.path.dirname(host_target)
     try:
         if not os.path.isdir(target_dir):
@@ -780,13 +808,41 @@ def _promote_session_agy_auth(antigravity_dir: str) -> bool:
         )
         return False
 
-    if not _atomic_write_agy_auth_bytes(raw_bytes, host_target, source_stat=dest_stat):
+    # Concurrent mtime_ns rollback guard + atomic host write serialized under
+    # cross-process LOCK_EX so sibling instances or `agy login` cannot interleave
+    # between mtime_ns check and os.replace.
+    host_newer = False
+    try:
+        with _agy_host_auth_lock(target_dir):
+            host_read = _read_regular_agy_token(host_target, validate=True)
+            if host_read is not None:
+                _, host_stat = host_read
+                if host_stat.st_mtime_ns > dest_stat.st_mtime_ns:
+                    host_newer = True
+            if not host_newer:
+                if not _atomic_write_agy_auth_bytes(
+                    raw_bytes, host_target, source_stat=dest_stat
+                ):
+                    logger.error(
+                        "Promote session agy token failed; keeping %s (host %s untouched)",
+                        redact_sensitive_text(dest),
+                        redact_sensitive_text(host_target),
+                    )
+                    return False
+    except OSError as e:
         logger.error(
-            "Promote session agy token failed; keeping %s (host %s untouched)",
-            redact_sensitive_text(dest),
-            redact_sensitive_text(host_target),
+            "Failed to acquire agy host auth lock in %s: %s",
+            redact_sensitive_text(target_dir),
+            redact_sensitive_text(str(e)),
         )
         return False
+
+    if host_newer:
+        logger.info(
+            "Host agy token %s is newer than session token; re-linking without overwrite",
+            redact_sensitive_text(host_target),
+        )
+        return _atomic_replace_agy_symlink(host_target, dest)
 
     try:
         host_real = os.path.realpath(host_target)
@@ -806,11 +862,14 @@ def _sync_agy_auth(antigravity_dir: str) -> bool:
 
     Legacy smooth-upgrade guard when session ``token_dst`` is a regular file:
       - Host ``token_src`` missing: validate and promote ``token_dst`` to host.
-      - Host ``token_src`` present: promote ONLY when ``token_dst`` is valid AND
-        ``dst_stat.st_mtime_ns > src_stat.st_mtime_ns``; when
-        ``src_stat.st_mtime_ns >= dst_stat.st_mtime_ns`` (host updated or switched
-        account via ``agy login``), atomically replace stale regular ``token_dst``
-        with a symlink to ``realpath(token_src)`` without overwriting host.
+      - Host ``token_src`` present: when ``src_stat.st_mtime_ns >= dst_stat.st_mtime_ns``,
+        verify ``host_target`` first — if host is empty/corrupt while ``token_dst``
+        is valid OAuth JSON, promote ``token_dst`` to repair host before symlinking;
+        if host is 0-byte and ``token_dst`` is non-empty, refuse to clobber
+        ``token_dst``; otherwise atomically replace ``token_dst`` with a symlink to
+        ``realpath(token_src)``. When ``dst_stat.st_mtime_ns > src_stat.st_mtime_ns``,
+        promote only if ``token_dst`` passes strict validation (never unlinking an
+        invalid regular ``token_dst``).
     Falls back to atomic file copy (0600) if symlinks are unsupported.
     """
     if not _validate_agy_dir_ancestors(antigravity_dir):
@@ -841,6 +900,21 @@ def _sync_agy_auth(antigravity_dir: str) -> bool:
         if os.path.samestat(dst_stat, src_stat):
             return True
         if src_stat.st_mtime_ns >= dst_stat.st_mtime_ns:
+            host_valid = _read_regular_agy_token(host_target, validate=True) is not None
+            if not host_valid:
+                if _read_regular_agy_token(token_dst, validate=True) is not None:
+                    logger.warning(
+                        "Host agy token %s is empty/invalid; promoting valid session token instead of overwriting",
+                        redact_sensitive_text(host_target),
+                    )
+                    return _promote_session_agy_auth(antigravity_dir)
+                if src_stat.st_size <= 0 and dst_stat.st_size > 0:
+                    logger.warning(
+                        "Refusing to replace non-empty session agy token %s with empty host token %s",
+                        redact_sensitive_text(token_dst),
+                        redact_sensitive_text(host_target),
+                    )
+                    return False
             ok = _atomic_replace_agy_symlink(host_target, token_dst)
             if ok:
                 logger.info(
@@ -1076,6 +1150,17 @@ async def _run_agy_impl(
 
     t0 = time.time()
     session_dir = session_dir or await _ensure_gemini_dir_async()
+    antigravity_dir = os.path.join(session_dir, ".gemini", "antigravity-cli")
+    if not _validate_agy_dir_ancestors(antigravity_dir, session_dir):
+        logger.error("agy gemini dir failed verification; refusing to run")
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "助手环境初始化失败，请到服务器检查 `.gemini` 环境后重试。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="agy",
+        )
 
     # Audit logging
     if rp_data_dir:
@@ -1155,7 +1240,6 @@ async def _run_agy_impl(
     # 用于成功退出后的产物回退扫描。
     snapshot_before = await asyncio.to_thread(_snapshot_regular_files, [session_dir])
 
-    antigravity_dir = os.path.join(session_dir, ".gemini", "antigravity-cli")
     process = None
     try:
         env = sanitize_env(session_dir)
@@ -1566,6 +1650,16 @@ async def _run_agy_subcommand(subcmd_args: list) -> RunResult:
     """
     session_dir = ensure_gemini_dir()
     antigravity_dir = os.path.join(session_dir, ".gemini", "antigravity-cli")
+    if not _validate_agy_dir_ancestors(antigravity_dir, session_dir):
+        logger.error("agy gemini dir failed verification; refusing to run subcommand")
+        return RunResult(
+            text=format_error(
+                "执行出错",
+                "助手环境初始化失败，请到服务器检查 `.gemini` 环境后重试。",
+            ),
+            status=RunStatus.ERROR, error_category=ErrorCategory.ENV_INIT,
+            backend="agy",
+        )
     cmd = [config.agy_binary_path] + subcmd_args
     process = None
     try:

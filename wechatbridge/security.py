@@ -410,45 +410,54 @@ def _existing_dsh_session_id_paths() -> list:
     return out
 
 
-def _allowed_host_cred_dirs(token_roots: list[str]) -> tuple[str, ...]:
-    """Return canonical host credential directories allowed as cross-root symlink targets."""
-    dirs: list[str] = []
-    seen: set[str] = set()
+_HOST_CRED_REL_PATHS = (
+    (".codex", "auth.json"),
+    (".grok", "auth.json"),
+    (".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    (".gemini", "antigravity-oauth-token"),
+    (".pig", "agent", "auth.json"),
+    (".pig", "agent", "models.json"),
+    (".pig", "agent", "settings.json"),
+    (".pi", "agent", "auth.json"),
+    (".pi", "agent", "models.json"),
+    (".pi", "agent", "settings.json"),
+)
+
+
+def _allowed_host_cred_files(token_roots: list[str]) -> frozenset[str]:
+    """Return exact canonical host credential file paths allowed as cross-root symlink targets."""
+    files: set[str] = set()
     for root in token_roots:
         if not root:
             continue
         try:
-            root_real = os.path.realpath(root)
+            root_abs = os.path.normpath(os.path.abspath(os.path.expanduser(root)))
+            root_real = os.path.realpath(root_abs)
         except OSError:
             continue
-        if not root_real:
-            continue
-        for rel in (
-            (".codex",),
-            (".grok",),
-            (".gemini", "antigravity-cli"),
-            (".pig",),
-            (".pi",),
-        ):
-            cand = os.path.join(root_real, *rel)
-            if cand not in seen:
-                seen.add(cand)
-                dirs.append(cand)
-            try:
-                cand_real = os.path.realpath(cand)
-            except OSError:
-                cand_real = ""
-            if cand_real and cand_real not in seen:
-                seen.add(cand_real)
-                dirs.append(cand_real)
-    return tuple(dirs)
+        bases = (root_abs,) if root_real == root_abs else (root_abs, root_real)
+        for rel in _HOST_CRED_REL_PATHS:
+            for base in bases:
+                if not base:
+                    continue
+                cand = os.path.normpath(os.path.join(base, *rel))
+                files.add(cand)
+                try:
+                    cand_real = os.path.realpath(cand)
+                except OSError:
+                    cand_real = ""
+                if cand_real:
+                    files.add(cand_real)
+    return frozenset(files)
 
 
 def _session_secret_path_allowed(
-    sf: str, sess_real: str, allowed_host_dirs: tuple[str, ...],
+    sf: str, sess_real: str, allowed_host_files: frozenset[str],
 ) -> bool:
-    """True iff session-scoped *sf* resolves inside *sess_real* or an exact
-    host credential directory (blocking tampered symlinks to ~/.ssh, /etc/shadow, etc.).
+    """True iff session-scoped *sf* resolves inside *sess_real* or matches an
+    exact allowed host credential file (blocking tampered symlinks to host
+    non-credential files such as ~/.gemini/antigravity-cli/scratch/*,
+    ~/.codex/config.toml, ~/.ssh/*, or /etc/shadow).
     """
     try:
         if not os.path.lexists(sf):
@@ -458,7 +467,7 @@ def _session_secret_path_allowed(
         return False
     if sess_real and path_is_under(sf_real, sess_real):
         return True
-    return any(path_is_under(sf_real, d) for d in allowed_host_dirs)
+    return sf_real in allowed_host_files
 
 
 def _collect_secret_file_paths(sess_real: str) -> list:
@@ -481,7 +490,7 @@ def _collect_secret_file_paths(sess_real: str) -> list:
     # by filename/path checks only — never included in content-substring scans,
     # so normal documents sharing phrases with a persona are never false-blocked.
     if sess_real:
-        allowed_host_dirs = _allowed_host_cred_dirs(token_roots)
+        allowed_host_files = _allowed_host_cred_files(token_roots)
         session_candidates = [
             os.path.join(sess_real, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
             os.path.join(sess_real, ".gemini", "antigravity-oauth-token"),
@@ -494,7 +503,7 @@ def _collect_secret_file_paths(sess_real: str) -> list:
             os.path.join(sess_real, ".pig", "agent", "settings.json"),
         ]
         for sf in session_candidates:
-            if _session_secret_path_allowed(sf, sess_real, allowed_host_dirs):
+            if _session_secret_path_allowed(sf, sess_real, allowed_host_files):
                 secret_files.append(sf)
         secret_files.extend(_existing_dsh_session_id_paths())
     secret_files.append(os.path.join(host_dsh_home(), ".credentials.yaml"))
