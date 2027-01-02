@@ -4346,7 +4346,8 @@ class TestAuditHardeningFixes(unittest.IsolatedAsyncioTestCase):
                 return os.path.join(fake_host_home, p[2:])
             return p
 
-        with mock.patch("os.path.expanduser", side_effect=_fake_expanduser):
+        with mock.patch.dict(os.environ, {"WECHATBRIDGE_HOST_HOME": ""}, clear=False), \
+             mock.patch("os.path.expanduser", side_effect=_fake_expanduser):
             sdir = agy_mod.ensure_gemini_dir()
             dst_token = os.path.join(sdir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
             with open(dst_token) as f:

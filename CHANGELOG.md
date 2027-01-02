@@ -5,6 +5,13 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.26.4] - 2027-01-02
+
+### Security & Fixed
+
+- **`agy` 会话 OAuth 凭据软链双向原子同步与存量平滑升级守卫**：`wechatbridge/agy.py` 通过 `security._host_home()` 定位宿主 `antigravity-oauth-token`，新增 `_validate_agy_oauth_token_file`（`O_NOFOLLOW` 拒绝软链、严格校验合法 JSON `dict` 及顶层 `"token"` 含非空 `"access_token"` 或 `"refresh_token"`，零凭据内容入日志）、`_promote_session_agy_auth` 与 `_sync_agy_auth`；将会话标准凭据形态改为指向宿主真实路径的符号链接（宿主 `agy login` 换号跨存量会话零延迟生效，不支持软链平台回退 `0600` 原子复制）；当会话内 `agy` 通过 `temp + rename` 刷新临期 token 为普通文件时，在 `_run_agy_impl` 与 `_run_agy_subcommand` 的 `finally` 中以随机临时文件 + `O_CREAT|O_EXCL|O_NOFOLLOW` + `0600` + `os.replace` 原子回流宿主并重建软链（校验或回写失败时保留会话文件不丢数据）；`_sync_agy_auth` 对存量普通文件增加 `mtime` 平滑升级守卫，当宿主凭据已存在且 `src_mtime >= dst_mtime` 时直接替换为指向宿主的软链，杜绝旧版本遗留副本反向覆盖宿主新登录凭据。
+- **`agy` 强制文件凭据存储与禁用后台共享常驻 Server**：`wechatbridge/agy.py` 在 `_run_agy_impl`（含默认模型配额回退、流重试与新会话重试路径）及 `_run_agy_subcommand` 子进程环境中注入 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，阻断 `uid=0` 跨会话穿透宿主 keyring；在 `_run_agy_impl` 构造 `agy` 命令参数时加入 `--no-server`，杜绝附着或拉起后台常驻 shared language server 缓存旧内存 `TokenSource`；`tests/test_stage3_audit_fixes.py` 新增回归单测覆盖软链建立、刷新回流、存量 `mtime` 守卫、损坏 JSON 拦截及 `--no-server`/`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 参数注入。
+
 ## [1.26.3] - 2026-12-31
 
 ### Security & Fixed

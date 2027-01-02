@@ -2822,5 +2822,226 @@ console.log(JSON.stringify(out));
         self.assertIn("qrcode_img_content", msg)
 
 
+# ===========================================================================
+# agy OAuth symlink bidirectional sync, mtime upgrade guard & --no-server
+# ===========================================================================
+class TestAgyOAuthSyncAndNoServer(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import logging
+        from wechatbridge import agy
+        from wechatbridge.config import config as cfg
+
+        self.td = tempfile.TemporaryDirectory(prefix="wcb-agy-oauth-")
+        self.addCleanup(self.td.cleanup)
+        self.host_home = os.path.join(self.td.name, "host_home")
+        self.sess_base = os.path.join(self.td.name, "sessions")
+        os.makedirs(self.host_home, mode=0o700, exist_ok=True)
+        os.makedirs(self.sess_base, mode=0o700, exist_ok=True)
+        self.host_agy_dir = os.path.join(self.host_home, ".gemini", "antigravity-cli")
+        self.host_token = os.path.join(self.host_agy_dir, "antigravity-oauth-token")
+
+        env_p = mock.patch.dict(
+            os.environ,
+            {"WECHATBRIDGE_HOST_HOME": self.host_home, "HOME": self.host_home},
+            clear=False,
+        )
+        cfg_p = mock.patch.object(cfg, "session_base_dir", self.sess_base)
+        trp_p = mock.patch.object(agy.tavern_rp, "ensure_tavern_runtime", return_value=None)
+        trp_async_p = mock.patch.object(
+            agy.tavern_rp, "ensure_tavern_runtime_async", new=AsyncMock(return_value=None)
+        )
+        for p in (env_p, cfg_p, trp_p, trp_async_p):
+            p.start()
+            self.addCleanup(p.stop)
+
+        class _ListHandler(logging.Handler):
+            def __init__(self):
+                super().__init__()
+                self.lines: list[str] = []
+
+            def emit(self, record):
+                self.lines.append(self.format(record))
+
+        self.log_handler = _ListHandler()
+        agy_logger = logging.getLogger("agy_runner")
+        orig_level = agy_logger.level
+        agy_logger.setLevel(logging.INFO)
+        agy_logger.addHandler(self.log_handler)
+        self.addCleanup(agy_logger.removeHandler, self.log_handler)
+        self.addCleanup(agy_logger.setLevel, orig_level)
+
+    async def test_sync_symlink_and_run_agy_promotes_cli_refresh(self):
+        from wechatbridge import agy
+
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        v1 = {"token": {"access_token": "FAKE_ACC_HOST_V1_9911", "refresh_token": "FAKE_REF_HOST_V1_9911"}}
+        with open(self.host_token, "w", encoding="utf-8") as f:
+            json.dump(v1, f)
+
+        other_home = os.path.join(self.td.name, "other_home")
+        os.makedirs(other_home, mode=0o700, exist_ok=True)
+        with mock.patch.dict(os.environ, {"HOME": other_home}, clear=False):
+            sdir = agy.ensure_gemini_dir()
+
+        antigravity_dir = os.path.join(sdir, ".gemini", "antigravity-cli")
+        dst_token = os.path.join(antigravity_dir, "antigravity-oauth-token")
+        self.assertTrue(os.path.islink(dst_token))
+        self.assertEqual(os.path.realpath(dst_token), os.path.realpath(self.host_token))
+
+        v2 = {"token": {"access_token": "FAKE_ACC_SESS_V2_9922", "refresh_token": "FAKE_REF_SESS_V2_9922"}}
+        v3 = {"token": {"access_token": "FAKE_ACC_SESS_V3_9933", "refresh_token": "FAKE_REF_SESS_V3_9933"}}
+
+        def _make_refreshing_proc(new_payload: dict, *, rc: int, out: bytes, err: bytes):
+            class _Proc:
+                pid = 43210
+                returncode = rc
+
+                async def communicate(self_inner):
+                    tmp = os.path.join(antigravity_dir, ".cli-refresh.tmp")
+                    with open(tmp, "w", encoding="utf-8") as tf:
+                        json.dump(new_payload, tf)
+                    os.replace(tmp, dst_token)
+                    return out, err
+
+            return _Proc()
+
+        for payload, rc, out, err in (
+            (v2, 0, b"hello ok\n", b""),
+            (v3, 1, b"", b"upstream exit 1"),
+        ):
+            spawn = AsyncMock(return_value=_make_refreshing_proc(payload, rc=rc, out=out, err=err))
+            with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+                 mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+                res = await agy._run_agy_impl("ping", session_dir=sdir)
+            self.assertEqual(spawn.await_count, 1)
+            self.assertEqual(res.ok, rc == 0)
+            self.assertTrue(os.path.islink(dst_token))
+            self.assertEqual(os.path.realpath(dst_token), os.path.realpath(self.host_token))
+            with open(self.host_token, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), payload)
+            self.assertEqual(os.stat(self.host_token).st_mode & 0o777, 0o600)
+            self.assertFalse(any(".tmp" in n for n in os.listdir(self.host_agy_dir)))
+
+        joined_logs = "\n".join(self.log_handler.lines)
+        self.assertNotIn("FAKE_ACC_", joined_logs)
+        self.assertNotIn("FAKE_REF_", joined_logs)
+
+    def test_legacy_mtime_guard_and_corrupt_token_validation(self):
+        from wechatbridge import agy
+
+        sdir = agy.ensure_session_dir()
+        antigravity_dir = os.path.join(sdir, ".gemini", "antigravity-cli")
+        os.makedirs(antigravity_dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.host_agy_dir, mode=0o700, exist_ok=True)
+        dst_token = os.path.join(antigravity_dir, "antigravity-oauth-token")
+
+        host_new = {"token": {"access_token": "FAKE_ACC_HOST_NEW_2222", "refresh_token": "FAKE_REF_HOST_NEW_2222"}}
+        legacy_stale = {"token": {"access_token": "FAKE_ACC_STALE_1111", "refresh_token": "FAKE_REF_STALE_1111"}}
+
+        # 1) Legacy regular file with dst_mtime < src_mtime AND dst_mtime == src_mtime:
+        #    never overwrites host_new; directly converts dst_token to symlink -> host_token.
+        for dst_ts in (1500.0, 2000.0):
+            if os.path.lexists(dst_token):
+                os.unlink(dst_token)
+            with open(self.host_token, "w", encoding="utf-8") as f:
+                json.dump(host_new, f)
+            os.utime(self.host_token, (2000.0, 2000.0))
+            with open(dst_token, "w", encoding="utf-8") as f:
+                json.dump(legacy_stale, f)
+            os.utime(dst_token, (dst_ts, dst_ts))
+
+            self.assertTrue(agy._sync_agy_auth(antigravity_dir))
+            self.assertTrue(os.path.islink(dst_token))
+            self.assertEqual(os.path.realpath(dst_token), os.path.realpath(self.host_token))
+            with open(self.host_token, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), host_new)
+
+        # 2) Missing host dir/token + valid regular session token -> promotes & creates 0700 dir / 0600 file.
+        os.unlink(dst_token)
+        shutil.rmtree(self.host_agy_dir)
+        valid_sess = {"token": {"access_token": "FAKE_ACC_PROMOTE_3333"}}
+        with open(dst_token, "w", encoding="utf-8") as f:
+            json.dump(valid_sess, f)
+        self.assertTrue(agy._sync_agy_auth(antigravity_dir))
+        self.assertEqual(os.stat(self.host_agy_dir).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(self.host_token).st_mode & 0o777, 0o600)
+        self.assertTrue(os.path.islink(dst_token))
+        with open(self.host_token, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), valid_sess)
+
+        # 3) Corrupt / empty / invalid-schema regular files (even with newer mtime) and symlinks are rejected.
+        os.utime(self.host_token, (2000.0, 2000.0))
+        link_probe = os.path.join(self.td.name, "symlink-probe")
+        os.symlink(self.host_token, link_probe)
+        self.assertFalse(agy._validate_agy_oauth_token_file(link_probe))
+
+        for bad_bytes in (
+            b"",
+            b'{"corrupt_secret": "FAKE_CORRUPT_7777"',
+            b'["not-a-dict"]',
+            b'{"token": "not-a-dict"}',
+            b'{"token": {"access_token": "   ", "refresh_token": ""}}',
+        ):
+            if os.path.lexists(dst_token):
+                os.unlink(dst_token)
+            with open(dst_token, "wb") as f:
+                f.write(bad_bytes)
+            os.utime(dst_token, (5000.0, 5000.0))
+            self.assertFalse(agy._validate_agy_oauth_token_file(dst_token))
+            self.assertFalse(agy._sync_agy_auth(antigravity_dir))
+            self.assertFalse(os.path.islink(dst_token))
+            self.assertTrue(os.path.isfile(dst_token))
+            with open(self.host_token, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), valid_sess)
+
+        self.assertNotIn("FAKE_CORRUPT_7777", "\n".join(self.log_handler.lines))
+
+    async def test_run_agy_passes_no_server_and_force_file_token_storage(self):
+        from wechatbridge import agy
+        from wechatbridge.runner_common import save_prefs
+
+        sdir = agy.ensure_gemini_dir()
+        agy.mark_initialized(sdir, backend="agy")
+        save_prefs({"backend": "agy", "model": "claude-sonnet-4-6", "effort": "", "mode": ""})
+
+        class _FakeProc:
+            def __init__(self, rc: int, out: bytes, err: bytes, pid: int):
+                self.returncode = rc
+                self._out = out
+                self._err = err
+                self.pid = pid
+
+            async def communicate(self):
+                return self._out, self._err
+
+        procs = [
+            _FakeProc(1, b"", b"Error: third-party quota exceeded; resets in 1h", 101),
+            _FakeProc(1, b"", b"Error: exceeds remaining inline media budget (cap 1048576)", 102),
+            _FakeProc(0, b"recovered answer\n", b"", 103),
+        ]
+        spawn = AsyncMock(side_effect=procs)
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            res = await agy._run_agy_impl("测试指令", session_dir=sdir)
+
+        self.assertTrue(res.ok)
+        self.assertEqual(spawn.await_count, 3)
+        for call in spawn.await_args_list:
+            self.assertEqual(call.args[0], agy.config.agy_binary_path)
+            self.assertEqual(call.args[1], "--no-server")
+            self.assertEqual(call.kwargs["env"].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
+
+        sub_spawn = AsyncMock(return_value=_FakeProc(0, b"gemini-4-argon\tGemini\n", b"", 104))
+        with mock.patch.object(agy.asyncio, "create_subprocess_exec", new=sub_spawn), \
+             mock.patch.object(agy, "terminate_process", new=AsyncMock()):
+            sub_res = await agy._run_agy_subcommand(["models"])
+        self.assertTrue(sub_res.ok)
+        self.assertEqual(sub_spawn.await_count, 1)
+        self.assertEqual(
+            sub_spawn.await_args.kwargs["env"].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+            "1",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
